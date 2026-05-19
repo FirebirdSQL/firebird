@@ -354,10 +354,18 @@ int SrpServer::authenticate(CheckStatusWrapper* status, IServerBlock* sb, IWrite
 		unsigned int length;
 		const unsigned char* val = sb->getData(&length);
 		HANDSHAKE_DEBUG(fprintf(stderr, "Srv: SRP: phase2, data length is %d\n", length));
+		BigInteger serverProof = server->clientProof(account.c_str(), salt.c_str(), sessionKey);
+
+		// The client may send a packet that is too long for BigInteger to parse it.
+		// We need to compare the size to filter out obviously incorrect data.
+		// Example: source data is FF - 2 digits, but it's also 1 byte, so we need to multiply the serverProof size by 2
+		// in order to understand the approximate size and compare it before parsing.
+		if (serverProof.length() * 2 < length)
+			return AUTH_FAILED;
+
 		string proof;
 		proof.assign(val, length);
 		BigInteger clientProof(proof.c_str());
-		BigInteger serverProof = server->clientProof(account.c_str(), salt.c_str(), sessionKey);
 		HANDSHAKE_DEBUG(fprintf(stderr, "Client Proof Received, Length = %d\n", clientProof.length()));
 		dumpIt("Srv: Client Proof", clientProof);
 		dumpIt("Srv: Server Proof", serverProof);
