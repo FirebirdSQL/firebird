@@ -11093,7 +11093,7 @@ SetGeneratorNode* SetGeneratorNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	CMP_post_access(tdbb, csb, generator.secName.schema, 0, SCL_usage, obj_schemas,
 		QualifiedName(generator.name.schema));
 
-	CMP_post_access(tdbb, csb, generator.secName.object, 0, SCL_usage, obj_generators, generator.name);
+	CMP_post_access(tdbb, csb, generator.secName.object, 0, SCL_alter, obj_generators, generator.name);
 
 	return this;
 }
