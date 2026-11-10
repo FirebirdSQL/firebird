@@ -8588,7 +8588,7 @@ SetGeneratorNode* SetGeneratorNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	doPass1(tdbb, csb, value.getAddress());
 
 	CMP_post_access(tdbb, csb, generator.secName, 0,
-					SCL_usage, obj_generators, generator.name);
+					SCL_alter, obj_generators, generator.name);
 
 	return this;
 }
