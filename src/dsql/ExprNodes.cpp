@@ -6046,6 +6046,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	MetaName name;
 	SSHORT id;
 	const StreamType stream = csb->csb_rpt[context].csb_stream;
+	const CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
 	bool is_column = false;
 	bool byId = false;
 
@@ -6057,8 +6058,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	}
 	else if (blrOp == blr_field)
 	{
-		CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
-		jrd_prc* procedure = tail->csb_procedure(tdbb);
+		const jrd_prc* procedure = tail->csb_procedure(tdbb);
 
 		if (procedure)
 		{
@@ -6129,7 +6129,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 	if (is_column)
 	{
-		const jrd_rel* const temp_rel = csb->csb_rpt[stream].csb_relation(tdbb);
+		const jrd_rel* const temp_rel = tail->csb_relation(tdbb);
 
 		if (temp_rel)
 		{
@@ -6142,6 +6142,8 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 					return NullNode::instance();
 			}
 		}
+		else if (!(tail->csb_flags & csb_used))
+			PAR_error(csb, Arg::Gds(isc_ctxnotdef));
 	}
 
 	return PAR_gen_field(tdbb, stream, id, byId);
