@@ -10586,7 +10586,11 @@ DmlNode* ScalarNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* c
 void ScalarNode::getDesc(thread_db* /*tdbb*/, CompilerScratch* csb, dsc* desc)
 {
 	FieldNode* fieldNode = nodeAs<FieldNode>(field);
-	fb_assert(fieldNode);
+	if (!fieldNode)
+	{
+		IBERROR(199);	// msg 199 expected field node
+		return;
+	}
 
 	jrd_rel* relation = csb->csb_rpt[fieldNode->fieldStream].csb_relation;
 	const jrd_fld* field = MET_get_field(relation, fieldNode->fieldId);
