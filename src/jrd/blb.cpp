@@ -589,7 +589,7 @@ void BLB_gen_bpb_from_descs(const dsc* fromDesc, const dsc* toDesc, UCharBuffer&
 
 
 blb* blb::get_array(thread_db* tdbb, jrd_tra* transaction, const bid* blob_id,
-				   Ods::InternalArrayDesc* desc)
+				   Ods::InternalArrayDesc* desc, USHORT desc_length)
 {
 /**************************************
  *
@@ -607,7 +607,8 @@ blb* blb::get_array(thread_db* tdbb, jrd_tra* transaction, const bid* blob_id,
 
 	blb* blob = open2(tdbb, transaction, blob_id, 0, 0);
 
-	if (blob->blb_length < sizeof(Ods::InternalArrayDesc))
+	if (blob->blb_length < sizeof(Ods::InternalArrayDesc) ||
+		blob->blb_length > desc_length)
 	{
 		blob->BLB_close(tdbb);
 		IBERROR(193);			// msg 193 null or invalid array
@@ -901,7 +902,7 @@ SLONG blb::get_slice(thread_db* tdbb,
 
 	SLONG stuff[IAD_LEN(16) / 4];
 	Ods::InternalArrayDesc* desc = (Ods::InternalArrayDesc*) stuff;
-	blb* blob = get_array(tdbb, transaction, blob_id, desc);
+	blb* blob = get_array(tdbb, transaction, blob_id, desc, sizeof(stuff));
 	SLONG length = desc->iad_total_length;
 
 	// Get someplace to put data
@@ -1813,7 +1814,7 @@ void blb::put_slice(thread_db*	tdbb,
 			// CVC: maybe char temp[IAD_LEN(16)]; may work but it won't be aligned.
 			SLONG temp[IAD_LEN(16) / 4];
 			Ods::InternalArrayDesc* p_ads = reinterpret_cast<Ods::InternalArrayDesc*>(temp);
-			blb* blob = get_array(tdbb, transaction, blob_id, p_ads);
+			blb* blob = get_array(tdbb, transaction, blob_id, p_ads, sizeof(temp));
 			array =	alloc_array(transaction, p_ads);
 			array->arr_effective_length = blob->blb_length - array->arr_desc.iad_length;
 			blob->BLB_get_data(tdbb, array->arr_data, array->arr_desc.iad_total_length);
@@ -1921,7 +1922,7 @@ void blb::scalar(thread_db*		tdbb,
 	SET_TDBB(tdbb);
 
 	Ods::InternalArrayDesc* array_desc = (Ods::InternalArrayDesc*) stuff;
-	blb* blob = get_array(tdbb, transaction, blob_id, array_desc);
+	blb* blob = get_array(tdbb, transaction, blob_id, array_desc, sizeof(stuff));
 
 	// Get someplace to put data.
 	// We need DOUBLE_ALIGNed buffer, that's why some tricks

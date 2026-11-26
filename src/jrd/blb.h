@@ -102,8 +102,8 @@ public:
 	void	BLB_check_well_formed(thread_db*, const dsc* desc);
 	bool	BLB_close(thread_db*);
 	static blb*	create(thread_db*, jrd_tra*, bid*);
-	static blb*	create2(thread_db*, jrd_tra*, bid*, USHORT, const UCHAR*, bool = false);
-	static Jrd::blb* get_array(Jrd::thread_db*, Jrd::jrd_tra*, const Jrd::bid*, Ods::InternalArrayDesc*);
+	static blb* create2(thread_db*, jrd_tra*, bid*, USHORT, const UCHAR*, bool = false);
+	static blb* get_array(thread_db*, jrd_tra*, const bid*, Ods::InternalArrayDesc*, USHORT);
 	ULONG	BLB_get_data(thread_db*, UCHAR*, SLONG, bool = true);
 	USHORT	BLB_get_segment(thread_db*, void*, USHORT);
 	static SLONG get_slice(Jrd::thread_db*, Jrd::jrd_tra*, const Jrd::bid*, const UCHAR*, USHORT,
