@@ -66,13 +66,39 @@ class blb : public pool_alloc<type_blb>
 {
 public:
 	blb(MemoryPool& pool, USHORT page_size)
-		: blb_interface(NULL),
+		: blb_relation(NULL), blb_interface(NULL),
 		  blb_buffer(pool, page_size / sizeof(SLONG)),
 		  blb_has_buffer(true)
 	{
 	}
 
-	jrd_rel*	blb_relation;		// Relation, if known
+	class BufferArrayDesc
+	{
+	public:
+		static const USHORT MAX_DIMENSIONS = 16;
+		static const USHORT CAPACITY = IAD_LEN(MAX_DIMENSIONS);
+
+		Ods::InternalArrayDesc* operator->() { return get(); }
+		const Ods::InternalArrayDesc* operator->() const { return get(); }
+
+		Ods::InternalArrayDesc* get()
+		{
+			return reinterpret_cast<Ods::InternalArrayDesc*>(memory);
+		}
+
+		const Ods::InternalArrayDesc* get() const
+		{
+			return reinterpret_cast<const Ods::InternalArrayDesc*>(memory);
+		}
+
+		UCHAR* data() { return reinterpret_cast<UCHAR*>(memory); }
+		const UCHAR* data() const { return reinterpret_cast<const UCHAR*>(memory); }
+
+	private:
+		SLONG memory[CAPACITY / sizeof(SLONG)];
+	};
+
+	jrd_rel* blb_relation;			// Relation, if known
 	JBlob* blb_interface;
 
 	ULONG blb_length;				// Total length of data sans segments
@@ -101,7 +127,7 @@ public:
 	bool	BLB_close(thread_db*);
 	static blb*	create(thread_db*, jrd_tra*, bid*);
 	static blb* create2(thread_db*, jrd_tra*, bid*, USHORT, const UCHAR*, bool = false);
-	static blb* get_array(thread_db*, jrd_tra*, const bid*, Ods::InternalArrayDesc*, USHORT);
+	static blb* get_array(thread_db*, jrd_tra*, const bid*, BufferArrayDesc&);
 	ULONG	BLB_get_data(thread_db*, UCHAR*, SLONG, bool = true);
 	USHORT	BLB_get_segment(thread_db*, void*, USHORT);
 	static SLONG get_slice(Jrd::thread_db*, Jrd::jrd_tra*, const Jrd::bid*, const UCHAR*, USHORT,
