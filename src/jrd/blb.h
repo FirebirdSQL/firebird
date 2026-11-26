@@ -105,7 +105,7 @@ public:
 	bool	BLB_close(thread_db*);
 	static blb*	create(thread_db*, jrd_tra*, bid*);
 	static blb* create2(thread_db*, jrd_tra*, bid*, USHORT, const UCHAR*, bool = false);
-	static blb* get_array(thread_db*, jrd_tra*, const bid*, Ods::InternalArrayDesc*);
+	static blb* get_array(thread_db*, jrd_tra*, const bid*, Ods::InternalArrayDesc*, USHORT);
 	ULONG	BLB_get_data(thread_db*, UCHAR*, SLONG, bool = true);
 	USHORT	BLB_get_segment(thread_db*, void*, USHORT);
 	static SLONG get_slice(thread_db*, jrd_tra*, const bid*, const UCHAR*, USHORT,
