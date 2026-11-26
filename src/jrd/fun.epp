@@ -936,7 +936,7 @@ static ULONG get_scalar_array(thread_db* tdbb,
 	SLONG stuff[IAD_LEN(16) / 4];
 	Ods::InternalArrayDesc* array_desc = (Ods::InternalArrayDesc*) stuff;
 	blb* blob = blb::get_array(tdbb, tdbb->getRequest()->req_transaction,
-							   (bid*) value->dsc_address, array_desc);
+							   (bid*) value->dsc_address, array_desc, sizeof(stuff));
 
 	AutoPtr<UCHAR, ArrayDelete> data(FB_NEW_POOL(pool) UCHAR[array_desc->iad_total_length]);
 	blob->BLB_get_data(tdbb, data, array_desc->iad_total_length);
