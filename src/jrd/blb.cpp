@@ -610,11 +610,11 @@ blb* blb::get_array(thread_db* tdbb, jrd_tra* transaction, const bid* blob_id, B
 		IBERROR(193);			// msg 193 null or invalid array
 	}
 
-	blob->BLB_get_segment(tdbb, desc.data(), sizeof(Ods::InternalArrayDesc));
+	blob->BLB_get_segment(tdbb, desc, sizeof(Ods::InternalArrayDesc));
 
 	const USHORT n = desc->iad_length - sizeof(Ods::InternalArrayDesc);
 	if (n) {
-		blob->BLB_get_segment(tdbb, desc.data() + sizeof(Ods::InternalArrayDesc), n);
+		blob->BLB_get_segment(tdbb, static_cast<char*>(desc) + sizeof(Ods::InternalArrayDesc), n);
 	}
 
 	return blob;
@@ -918,9 +918,9 @@ SLONG blb::get_slice(thread_db* tdbb,
 
 	if (info.sdl_info_dimensions)
 	{
-		const SLONG from = SDL_compute_subscript(tdbb->tdbb_status_vector, desc.get(),
+		const SLONG from = SDL_compute_subscript(tdbb->tdbb_status_vector, desc,
 								  				 info.sdl_info_dimensions, info.sdl_info_lower);
-		const SLONG to = SDL_compute_subscript(tdbb->tdbb_status_vector, desc.get(),
+		const SLONG to = SDL_compute_subscript(tdbb->tdbb_status_vector, desc,
 								  			   info.sdl_info_dimensions, info.sdl_info_upper);
 		if (from != -1 && to != -1)
 		{
@@ -946,7 +946,7 @@ SLONG blb::get_slice(thread_db* tdbb,
 	arg.slice_base = data + offset;
 
 	ISC_STATUS status = SDL_walk(tdbb->tdbb_status_vector, sdl,
-								 data, desc.get(), variables, slice_callback, &arg);
+								 data, desc, variables, slice_callback, &arg);
 
 	if (status) {
 		ERR_punt();
@@ -1805,7 +1805,7 @@ void blb::put_slice(thread_db*	tdbb,
 			// CVC: maybe char temp[IAD_LEN(16)]; may work but it won't be aligned.
 			BufferArrayDesc desc;
 			blb* blob = get_array(tdbb, transaction, blob_id, desc);
-			array =	alloc_array(transaction, desc.get());
+			array =	alloc_array(transaction, desc);
 			array->arr_effective_length = blob->blb_length - array->arr_desc.iad_length;
 			blob->BLB_get_data(tdbb, array->arr_data, array->arr_desc.iad_total_length);
 			arg.slice_high_water = array->arr_data + array->arr_effective_length;
@@ -1919,7 +1919,7 @@ void blb::scalar(thread_db*		tdbb,
 	desc.dsc_address = reinterpret_cast<UCHAR*>(temp.getBuffer((desc.dsc_length / sizeof(double)) +
 												(desc.dsc_length % sizeof(double) ? 1 : 0)));
 
-	const SLONG number = SDL_compute_subscript(tdbb->tdbb_status_vector, array_desc.get(), count, subscripts);
+	const SLONG number = SDL_compute_subscript(tdbb->tdbb_status_vector, array_desc, count, subscripts);
 	if (number < 0)
 	{
 		blob->BLB_close(tdbb);
