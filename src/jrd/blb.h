@@ -78,24 +78,18 @@ public:
 		static const USHORT MAX_DIMENSIONS = 16;
 		static const USHORT CAPACITY = IAD_LEN(MAX_DIMENSIONS);
 
-		Ods::InternalArrayDesc* operator->() { return get(); }
-		const Ods::InternalArrayDesc* operator->() const { return get(); }
+		Ods::InternalArrayDesc* operator->() { return &desc; }
+		const Ods::InternalArrayDesc* operator->() const { return &desc; }
 
-		Ods::InternalArrayDesc* get()
-		{
-			return reinterpret_cast<Ods::InternalArrayDesc*>(memory);
-		}
-
-		const Ods::InternalArrayDesc* get() const
-		{
-			return reinterpret_cast<const Ods::InternalArrayDesc*>(memory);
-		}
-
-		UCHAR* data() { return reinterpret_cast<UCHAR*>(memory); }
-		const UCHAR* data() const { return reinterpret_cast<const UCHAR*>(memory); }
+		operator Ods::InternalArrayDesc*() { return &desc; }
+		char* getMemory() { return memory; }
 
 	private:
-		SLONG memory[CAPACITY / sizeof(SLONG)];
+		union
+		{
+			char memory[CAPACITY];
+			Ods::InternalArrayDesc desc;
+		};
 	};
 
 	jrd_rel* blb_relation;			// Relation, if known
