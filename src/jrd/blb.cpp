@@ -2189,7 +2189,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 	//           6. If all pages have been processed but there is still input data left, update the <record>.
 
 
-	fb_assert ((blb_flags & BLB_temporary) && !(blb_flags & BLB_closed)); // Can update only new blob
+	fb_assert((blb_flags & BLB_temporary) && !(blb_flags & BLB_closed)); // Can update only new blob
 	fb_assert(position + length <= blb_length); // Update only existing data
 
 	if (blb_level == 0) // No pages, just a buffer (<record>)
@@ -3391,7 +3391,7 @@ void blb::BLB_cancel()
 
 FB_SIZE_T blb::read(thread_db* tdbb, const offset_t position, void* buffer, const ULONG length)
 {
-	// Mode 0 - from start
+	// Mode SEEK_SET - from start
 	BLB_lseek(0, position);
 	return BLB_get_data(tdbb, reinterpret_cast<UCHAR*>(buffer), length, false);
 }
