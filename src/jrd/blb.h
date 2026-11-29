@@ -140,7 +140,7 @@ public:
 		return destination;
 	}
 
-	// Read form specified position
+	// Read from specified position
 	FB_SIZE_T read(thread_db* tdbb, const offset_t position, void* buffer, const ULONG length);
 
 	// Write data at any position in a temporary (new) blob
