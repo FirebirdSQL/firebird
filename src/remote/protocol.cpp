@@ -911,12 +911,17 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 				statement->rsr_batch_size = size = FB_ALIGN(statement->rsr_format->fmt_length, FB_ALIGNMENT);
 			if (xdrs->x_op == XDR_DECODE)
 			{
-				b->p_batch_data.cstr_length = (count ? count : 1) * size;
+				const ULONG safe_count = count ? count : 1;
+				const FB_UINT64 product = (FB_UINT64)safe_count * size;
+				if (product > MAX_ULONG)
+					return P_FALSE(xdrs, p);
+
+				b->p_batch_data.cstr_length = (ULONG)product;
 				b->p_batch_data.alloc(xdrs);
 			}
 
 			RMessage* message = statement->rsr_buffer;
-			if (!message)
+			if (!message || !b->p_batch_data.cstr_address)
 				return P_FALSE(xdrs, p);
 			statement->rsr_buffer = message->msg_next;
 			message->msg_address = b->p_batch_data.cstr_address;
@@ -2497,7 +2502,8 @@ private:
 			flow.newBlob(*blobSize, *bpbSize);
 			localStrm.curBpb.clear();
 
-			if (!flow.bpbSize)
+			// A zero BLOB ID continues the preceding BLOB; keep its decoded kind.
+			if (!flow.bpbSize && (batchBlobId->gds_quad_high || batchBlobId->gds_quad_low))
 				localStrm.segmented = statement->rsr_batch_flags & (1 << Jrd::DsqlBatch::FLAG_DEFAULT_SEGMENTED);
 
 			continue;

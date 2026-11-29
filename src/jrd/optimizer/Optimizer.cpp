@@ -40,6 +40,8 @@
 #include "firebird.h"
 #include <stdio.h>
 #include <string.h>
+#include <functional>
+
 #include "../jrd/jrd.h"
 #include "../jrd/align.h"
 #include "../jrd/val.h"
@@ -642,7 +644,9 @@ Optimizer::Optimizer(thread_db* aTdbb, CompilerScratch* aCsb, RseNode* aRse,
 
 	for (const auto stream : rseStreams)
 	{
-		if (csb->csb_rpt[stream].csb_relation)
+		if (csb->csb_rpt[stream].csb_local_table_number.has_value())
+			compileLocalTable(stream);
+		else if (csb->csb_rpt[stream].csb_relation)
 			compileRelation(stream);
 	}
 }
@@ -925,13 +929,22 @@ RecordSource* Optimizer::compile(BoolExprNodeStack* parentStack)
 			StreamList localStreams;
 			rsb->findUsedStreams(localStreams);
 
-			bool computable = false;
+			bool independent = false;
 
 			// AB: Save all outer-part streams
 			if (isInnerJoin() || !innerSubStream)
 			{
-				if (node->computable(csb, INVALID_STREAM, false))
-					computable = true;
+				const auto rseNode = nodeAs<RseNode>(node);
+				const bool lateralRse = rseNode && rseNode->isLateral();
+
+				// A lateral RSE that references any of the preceding (outer)
+				// streams must never be treated as an independent river,
+				// so don't even try checking its computability
+				if (!(lateralRse && rsb->isDependent(outerStreams)) &&
+					node->computable(csb, INVALID_STREAM, false))
+				{
+					independent = true;
+				}
 
 				// Apply local booleans, if any. Note that it's done
 				// only for inner joins and outer streams of left joins.
@@ -942,7 +955,7 @@ RecordSource* Optimizer::compile(BoolExprNodeStack* parentStack)
 			const auto river = FB_NEW_POOL(getPool()) River(csb, rsb, node, localStreams);
 			river->deactivate(csb);
 
-			if (computable)
+			if (independent)
 			{
 				outerStreams.join(localStreams);
 				rivers.add(river);
@@ -1044,7 +1057,6 @@ RecordSource* Optimizer::compile(BoolExprNodeStack* parentStack)
 					// dependent rivers from hashing or sort/merging that happens below.
 
 					rivers.add(FB_NEW_POOL(getPool()) CrossJoin(this, rivers, JoinType::INNER));
-					rivers.back()->activate(csb);
 				}
 
 				// Now process streams dependent on rivers that are dependent themselves
@@ -1183,6 +1195,9 @@ RecordSource* Optimizer::compile(BoolExprNodeStack* parentStack)
 			const auto tail = &csb->csb_rpt[compileStream];
 			tail->csb_flags |= csb_update;
 
+			if (tail->csb_local_table_number.has_value())
+				continue;
+
 			fb_assert(tail->csb_relation);
 
 			const SLONG ssRelationId = tail->csb_view ? tail->csb_view()->rel_id : 0;
@@ -1298,9 +1313,10 @@ void Optimizer::compileRelation(StreamType stream)
 
 	if (needIndices && !relation()->getExtFile() && !relation()->isVirtual())
 	{
-		const auto relPages = relation()->getPages(tdbb);
+		const auto relPages = relation(tdbb)->getPages(tdbb);
+
 		IndexDescList idxList;
-		BTR_all(tdbb, relation(), idxList, relPages, csb->csb_g_flags & csb_internal);
+		BTR_all(tdbb, relation(tdbb), idxList, csb->csb_g_flags & csb_internal);
 
 		MetaId n = idxList.getCount();
 		while (n--)
@@ -1327,7 +1343,7 @@ void Optimizer::compileRelation(StreamType stream)
 				if (idx.idx_selectivity <= 0.0f)
 				{
 					SelectivityList	selectivity;
-					BTR_selectivity(tdbb, relation(), idx.idx_id, selectivity);
+					BTR_selectivity(tdbb, relation(tdbb), idx.idx_id, selectivity);
 					if (selectivity[0] > 0.0f)
 						updated = true;
 				}
@@ -1336,7 +1352,7 @@ void Optimizer::compileRelation(StreamType stream)
 			if (updated)
 			{
 				idxList.clear();
-				BTR_all(tdbb, relation(), idxList, relPages, csb->csb_g_flags & csb_internal);
+				BTR_all(tdbb, relation(tdbb), idxList, csb->csb_g_flags & csb_internal);
 			}
 		}
 
@@ -1349,25 +1365,80 @@ void Optimizer::compileRelation(StreamType stream)
 }
 
 
+void Optimizer::compileLocalTable(StreamType stream)
+{
+	compileStreams.add(stream);
+
+	const auto tail = &csb->csb_rpt[stream];
+	// Declared LTT data is stored in a frame-scoped instance. No instance is active
+	// during optimization, so use the default estimate instead of reading relation pages.
+	tail->csb_cardinality = DEFAULT_CARDINALITY;
+	tail->csb_idx = nullptr;
+
+	if (!tail->csb_local_table_number.has_value())
+		return;
+
+	const auto tableNumber = tail->csb_local_table_number.value();
+
+	if (tableNumber >= csb->csb_localTables.getCount() || !csb->csb_localTables[tableNumber])
+		return;
+
+	const auto localTable = csb->csb_localTables[tableNumber];
+
+	if (!localTable->useLtt)
+		return;
+
+	if (!tail->csb_relation)
+	{
+		const auto relation = localTable->getRelation(tdbb, nullptr)->getPermanent();
+		tail->csb_relation = csb->csb_resources->relations.registerResource(relation);
+	}
+
+	const bool needIndices = conjuncts.hasData() || (rse->rse_sorted || rse->rse_aggregate) ||
+		(tail->csb_plan && tail->csb_plan->accessType);
+
+	if (!needIndices)
+		return;
+
+	const auto relation = tail->csb_relation;
+	IndexDescList idxList;
+	for (FB_SIZE_T indexId = 0; indexId < localTable->indexes.getCount(); ++indexId)
+	{
+		index_desc idx;
+		localTable->getIndexDescription(tdbb, indexId, &idx);
+		idx.idx_fraction = MAXIMUM_SELECTIVITY;
+		idxList.add(idx);
+	}
+
+	if (idxList.hasData())
+		tail->csb_idx = FB_NEW_POOL(getPool()) IndexDescList(getPool(), idxList);
+
+	if (tail->csb_plan)
+		markIndices(tail, relation()->getId());
+}
+
+
 //
-// Decompose a boolean into a stack of conjuctions.
+// Decompose a boolean into a stack of conjunctions.
+//
+// If the boolean already transformed, don't transform it again.
 //
 
-unsigned Optimizer::decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& stack)
+unsigned Optimizer::decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& stack, bool transformed)
 {
 	if (const auto binaryNode = nodeAs<BinaryBoolNode>(boolNode))
 	{
 		if (binaryNode->blrOp == blr_and)
 		{
-			auto count = decomposeBoolean(binaryNode->arg1, stack);
-			count += decomposeBoolean(binaryNode->arg2, stack);
+			auto count = decomposeBoolean(binaryNode->arg1, stack, transformed);
+			count += decomposeBoolean(binaryNode->arg2, stack, transformed);
 			return count;
 		}
-		else if (binaryNode->blrOp == blr_or)
+		else if ((binaryNode->blrOp == blr_or) && !transformed)
 		{
 			BoolExprNodeStack or_stack;
 
-			if (decomposeBoolean(binaryNode->arg1, or_stack) >= 2)
+			if (decomposeBoolean(binaryNode->arg1, or_stack, transformed) >= 2)
 			{
 				binaryNode->arg1 = or_stack.pop();
 
@@ -1384,7 +1455,7 @@ unsigned Optimizer::decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& 
 
 			or_stack.clear();
 
-			if (decomposeBoolean(binaryNode->arg2, or_stack) >= 2)
+			if (decomposeBoolean(binaryNode->arg2, or_stack, transformed) >= 2)
 			{
 				binaryNode->arg2 = or_stack.pop();
 
@@ -1406,6 +1477,8 @@ unsigned Optimizer::decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& 
 
 		if (cmpNode->blrOp == blr_between)
 		{
+			fb_assert(!transformed);
+
 			auto newCmpNode = FB_NEW_POOL(getPool()) ComparativeBoolNode(getPool(), blr_geq);
 			newCmpNode->arg1 = cmpNode->arg1;
 			newCmpNode->arg2 = cmpNode->arg2;
@@ -1426,7 +1499,7 @@ unsigned Optimizer::decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& 
 
 		ValueExprNode* arg;
 
-		if ((cmpNode->blrOp == blr_like || cmpNode->blrOp == blr_similar) &&
+		if ((cmpNode->blrOp == blr_like || cmpNode->blrOp == blr_similar) && !transformed &&
 			(arg = optimizeLikeSimilar(cmpNode)))
 		{
 			const auto newCmpNode =
@@ -1444,6 +1517,54 @@ unsigned Optimizer::decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& 
 	stack.push(boolNode);
 
 	return 1;
+}
+
+
+//
+// Transform boolean expression into form better suitable for later matching against
+// another expression being optimized. Used with conditional indices.
+//
+
+BoolExprNode* Optimizer::transformBoolean(thread_db* tdbb, CompilerScratch* csb)
+{
+	fb_assert(csb->csb_node->getKind() == DmlNode::KIND_BOOLEAN);
+
+	std::function<BoolExprNode*(BoolExprNode* boolNode)> transformBoolExpr =
+		[&](BoolExprNode* boolNode) -> BoolExprNode*
+	{
+		if (const auto binaryNode = nodeAs<BinaryBoolNode>(boolNode))
+		{
+			binaryNode->arg1 = transformBoolExpr(binaryNode->arg1);
+			binaryNode->arg2 = transformBoolExpr(binaryNode->arg2);
+			return binaryNode;
+		}
+
+		if (const auto cmpNode = nodeAs<ComparativeBoolNode>(boolNode))
+		{
+			// turn a between into (a greater than or equal) AND (a less than  or equal)
+
+			if (cmpNode->blrOp == blr_between)
+			{
+				MemoryPool& pool = csb->csb_pool;
+
+				const auto geq = FB_NEW_POOL(pool) ComparativeBoolNode(pool, blr_geq);
+				geq->arg1 = cmpNode->arg1;
+				geq->arg2 = cmpNode->arg2;
+
+				const auto leq = FB_NEW_POOL(pool) ComparativeBoolNode(pool, blr_leq);
+				leq->arg1 = CMP_clone_node_opt(tdbb, csb, cmpNode->arg1);
+				leq->arg2 = cmpNode->arg3;
+
+				return FB_NEW_POOL(pool) BinaryBoolNode(pool, blr_and, geq, leq);
+			}
+		}
+
+		return boolNode;
+	};
+
+	auto* node = static_cast<BoolExprNode*>(csb->csb_node);
+	csb->csb_node = transformBoolExpr(node);
+	return node;
 }
 
 
@@ -1977,9 +2098,9 @@ void Optimizer::checkIndices()
 		if (plan->type != PlanNode::TYPE_RETRIEVE)
 			continue;
 
-		auto* const relation = tail->csb_relation();
+		auto* const relation = tail->csb_relation ? tail->csb_relation() : nullptr;
 		if (!relation)
-			return;
+			continue;
 
 		// If there were no indices fetched at all but the user specified some,
 		// error out using the first index specified
@@ -2653,8 +2774,11 @@ void Optimizer::formRivers(const StreamList& streams,
 		// the stream into the river
 		fb_assert(planNode->type == PlanNode::TYPE_RETRIEVE);
 
-		if (!nodeIs<RelationSourceNode>(planNode->recordSourceNode))
+		if (!nodeIs<RelationSourceNode>(planNode->recordSourceNode) &&
+			!nodeIs<LocalTableSourceNode>(planNode->recordSourceNode))
+		{
 			continue;
+		}
 
 		const auto stream = planNode->recordSourceNode->getStream();
 
@@ -2999,6 +3123,9 @@ RecordSource* Optimizer::generateRetrieval(StreamType stream,
 	const auto relation = tail->csb_relation;
 	fb_assert(relation);
 
+	const auto localTable = tail->csb_local_table_number.has_value() ?
+		csb->csb_localTables[tail->csb_local_table_number.value()] : nullptr;
+
 	const string alias = makeAlias(stream);
 	tail->activate();
 
@@ -3173,7 +3300,16 @@ RecordSource* Optimizer::generateRetrieval(StreamType stream,
 		}
 	}
 
-	return boolean ? FB_NEW_POOL(getPool()) FilteredStream(csb, rsb, boolean, filterSelectivity) : rsb;
+	if (localTable && localTable->useLtt)
+	{
+		rsb = FB_NEW_POOL(getPool()) LocalTableRecordSource(csb, stream, rsb, localTable,
+			tail->csb_outer_local_table);
+	}
+
+	if (boolean)
+		rsb = FB_NEW_POOL(getPool()) FilteredStream(csb, rsb, boolean, filterSelectivity);
+
+	return rsb;
 }
 
 

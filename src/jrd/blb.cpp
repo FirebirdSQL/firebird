@@ -568,7 +568,8 @@ void BLB_garbage_collect(thread_db* tdbb,
 						bmGoing.set(number.getValue());
 						cntGoing++;
 					}
-					else
+					else if (!(relation->getPermanent()->rel_flags & REL_temp_frame) ||
+						blob->bid_internal.bid_relation_id)
 					{
 						// hvlad: blob_id in descriptor is not from our relation. Yes, it is
 						// garbage in user data but we can handle it without bugcheck - just
@@ -611,7 +612,8 @@ void BLB_garbage_collect(thread_db* tdbb,
 								return;
 						}
 					}
-					else
+					else if (!(relation->getPermanent()->rel_flags & REL_temp_frame) ||
+						blob->bid_internal.bid_relation_id)
 					{
 						gds__log("staying blob (%ld:%ld) is not owned by relation (id = %d), ignored",
 							blob->bid_quad.bid_quad_high, blob->bid_quad.bid_quad_low, relation->getId());
@@ -1183,7 +1185,7 @@ void blb::move(thread_db* tdbb, dsc* from_desc, dsc* to_desc,
 			BLB_gen_bpb_from_descs(from_desc, to_desc, bpb);
 
 			Database* dbb = tdbb->getDatabase();
-			const USHORT pageSpace = dbb->readOnly() ?
+			const ULONG pageSpace = dbb->readOnly() ?
 				dbb->dbb_page_manager.getTempPageSpaceID(tdbb) : DB_PAGE_SPACE;
 
 			copy_blob(tdbb, source, destination, bpb.getCount(), bpb.begin(), pageSpace);
@@ -1196,11 +1198,10 @@ void blb::move(thread_db* tdbb, dsc* from_desc, dsc* to_desc,
 
 	Request* request = tdbb->getRequest();
 
-	if (relation->getPermanent()->isVirtual()) {
+	if (relation->getPermanent()->isVirtual())
 		ERR_post(Arg::Gds(isc_read_only));
-	}
 
-	RelationPages* relPages = relation->getPermanent()->getPages(tdbb);
+	const auto relPages = relation->getPages(tdbb);
 
 	// If either the source value is null or the blob id itself is null
 	// (all zeros), then the blob is null.
@@ -1213,8 +1214,67 @@ void blb::move(thread_db* tdbb, dsc* from_desc, dsc* to_desc,
 	}
 
 	record->clearNull(fieldId);
-	jrd_tra* transaction = request->req_transaction;
+	jrd_tra* transaction = request ? request->req_transaction : tdbb->getTransaction();
 	transaction = transaction->getOuter();
+
+	// Declared LTT records live only in an execution frame, while their BLOB
+	// values must be usable outside that frame. Keep the value as a transaction
+	// temporary BLOB instead of storing a frame-scoped permanent ID.
+	if (MetadataCache::isDeclaredLTT(relation->getId()))
+	{
+		bool directMove = false;
+
+		if (!needFilter && !source->bid_internal.bid_relation_id &&
+			transaction->tra_blobs->locate(source->bid_temp_id()))
+		{
+			const auto sourceIndex = &transaction->tra_blobs->current();
+
+			if (!sourceIndex->bli_materialized)
+			{
+				const auto sourceBlob = sourceIndex->bli_blob_object;
+
+				if (!sourceBlob || !(sourceBlob->blb_flags & BLB_closed))
+				{
+					if (sourceBlob && (sourceBlob->blb_flags & BLB_close_on_read))
+						sourceBlob->BLB_close(tdbb);
+					else
+						ERR_post(Arg::Gds(isc_bad_segstr_id));
+				}
+
+				directMove = true;
+			}
+		}
+
+		if (directMove)
+			*destination = *source;
+		else
+		{
+			UCharBuffer bpb;
+			if (needFilter)
+				BLB_gen_bpb_from_descs(from_desc, to_desc, bpb);
+
+			const auto dbb = tdbb->getDatabase();
+			const USHORT pageSpace = dbb->dbb_page_manager.getTempPageSpaceID(tdbb);
+			blb* const blob = copy_blob(tdbb, source, destination,
+				bpb.getCount(), bpb.begin(), pageSpace);
+
+			blob->blb_flags |= BLB_dltt;
+			blob->blb_sub_type = to_desc->getBlobSubType();
+			blob->blb_charset = to_desc->getCharSet();
+		}
+
+		fb_assert(!destination->bid_internal.bid_relation_id);
+		fb_assert(transaction);
+
+		if (!transaction->tra_blobs->locate(destination->bid_temp_id()))
+			BUGCHECK(305); // msg 305 Blobs accounting is inconsistent
+
+		BlobIndex* const blobIndex = &transaction->tra_blobs->current();
+		fb_assert(!blobIndex->bli_materialized);
+		fb_assert(blobIndex->bli_blob_object);
+
+		return;
+	}
 
 	// If the target is a view, this must be from a view update trigger.
 	// Just pass the blob id thru.
@@ -1230,7 +1290,7 @@ void blb::move(thread_db* tdbb, dsc* from_desc, dsc* to_desc,
 			BLB_gen_bpb_from_descs(from_desc, to_desc, bpb);
 
 			Database* dbb = tdbb->getDatabase();
-			const USHORT pageSpace = dbb->readOnly() ?
+			const ULONG pageSpace = dbb->readOnly() ?
 				dbb->dbb_page_manager.getTempPageSpaceID(tdbb) : DB_PAGE_SPACE;
 
 			copy_blob(tdbb, source, destination, bpb.getCount(), bpb.begin(), pageSpace);
@@ -1260,7 +1320,7 @@ void blb::move(thread_db* tdbb, dsc* from_desc, dsc* to_desc,
 		if (source->bid_internal.bid_relation_id || needFilter)
 		{
 			blob = copy_blob(tdbb, source, destination,
-							 bpb.getCount(), bpb.begin(), relPages->rel_pg_space_id);
+							 bpb.getCount(), bpb.begin(), relPages->getPageSpaceId());
 		}
 		else if ((to_desc->dsc_dtype == dtype_array) && (array = find_array(transaction, source)) &&
 			(blob = store_array(tdbb, transaction, source)))
@@ -1310,11 +1370,11 @@ void blb::move(thread_db* tdbb, dsc* from_desc, dsc* to_desc,
 						ERR_post(Arg::Gds(isc_bad_segstr_id));
 				}
 
-				if (blob->blb_level && (blob->blb_pg_space_id != relPages->rel_pg_space_id))
+				if (blob->blb_level && (blob->blb_pg_space_id != relPages->getPageSpaceId()))
 				{
 					const ULONG oldTempID = blob->blb_temp_id;
 					blb* newBlob = copy_blob(tdbb, source, destination,
-						bpb.getCount(), bpb.begin(), relPages->rel_pg_space_id);
+						bpb.getCount(), bpb.begin(), relPages->getPageSpaceId());
 
 					transaction->tra_blobs->locate(newBlob->blb_temp_id);
 					BlobIndex* newBlobIndex = &transaction->tra_blobs->current();
@@ -1373,23 +1433,40 @@ void blb::move(thread_db* tdbb, dsc* from_desc, dsc* to_desc,
 
 		blobIndex->bli_materialized = true;
 		blobIndex->bli_blob_id = *destination;
-		// Assign temporary BLOB ownership to top-level request if it is not assigned yet
-		Request* own_request;
-		if (blobIndex->bli_request) {
-			own_request = blobIndex->bli_request;
-		}
-		else
+
+		if (request)
 		{
-			own_request = request;
-			while (own_request->req_caller)
-				own_request = own_request->req_caller;
-			blobIndex->bli_request = own_request;
-			own_request->req_blobs.add(blob->blb_temp_id);
+			// Assign temporary BLOB ownership to top-level request if it is not assigned yet
+			Request* own_request;
+			if (blobIndex->bli_request) {
+				own_request = blobIndex->bli_request;
+			}
+			else
+			{
+				own_request = request;
+				while (own_request->req_caller)
+					own_request = own_request->req_caller;
+				blobIndex->bli_request = own_request;
+				own_request->req_blobs.add(blob->blb_temp_id);
+			}
+			// Not sure that this ownership is entirely correct for arrays, but
+			// even if I make mistake here widening array lifetime this should not hurt much
+			if (array)
+				array->arr_request = own_request;
 		}
-		// Not sure that this ownership is entirely correct for arrays, but
-		// even if I make mistake here widening array lifetime this should not hurt much
-		if (array)
-			array->arr_request = own_request;
+		else if (array)
+		{
+			// Direct-VIO burp path (no request exists). The array payload has
+			// already been copied into the blob by store_array and the blob
+			// stored above, so the ArrayField is no longer needed. Release it
+			// immediately to keep memory bounded to the current batch instead
+			// of accumulating full array buffers until transaction end (the
+			// request-owned path releases at request end; here there is no
+			// request, so without this the 1MB message-batch limit would not
+			// bound engine allocations).
+			release_array(array);
+			array = nullptr;
+		}
 	}
 
 	const bool purgeBlob = !materialized_blob ||
@@ -1548,7 +1625,7 @@ blb* blb::open2(thread_db* tdbb,
 		if (!blob->blb_relation)
 			ERR_post(Arg::Gds(isc_bad_segstr_id));
 
-		blob->blb_pg_space_id = blob->blb_relation->getPages(tdbb)->rel_pg_space_id;
+		blob->blb_pg_space_id = blob->blb_relation->getPages(tdbb)->getPageSpaceId();
 		DPM_get_blob(tdbb, blob, blob->blb_relation, blobId.get_permanent_number(), false, 0);
 
 #ifdef CHECK_BLOB_FIELD_ACCESS_FOR_SELECT
@@ -2005,6 +2082,23 @@ void blb::release_array(ArrayField* array)
 }
 
 
+void blb::releaseRequestlessArrays(jrd_tra* transaction)
+{
+	if (!transaction)
+		return;
+
+	for (ArrayField** ptr = &transaction->tra_arrays; *ptr;)
+	{
+		const auto array = *ptr;
+
+		if (!array->arr_request)
+			release_array(array);
+		else
+			ptr = &(*ptr)->arr_next;
+	}
+}
+
+
 void blb::scalar(thread_db*		tdbb,
 				jrd_tra*		transaction,
 				const bid*		blob_id,
@@ -2381,7 +2475,7 @@ static ISC_STATUS blob_filter(USHORT action, BlobControl* control)
 
 blb* blb::copy_blob(thread_db* tdbb, const bid* source, bid* destination,
 					  USHORT bpb_length, const UCHAR* bpb,
-					  USHORT destPageSpaceID)
+					  ULONG destPageSpaceID)
 {
 /**************************************
  *
@@ -2448,11 +2542,11 @@ void blb::delete_blob(thread_db* tdbb, ULONG prior_page)
 	Database* const dbb = tdbb->getDatabase();
 	CHECK_DBB(dbb);
 
-	const USHORT pageSpaceID = blb_pg_space_id;
+	const ULONG pageSpaceID = blb_pg_space_id;
 
 	if (dbb->readOnly())
 	{
-		const USHORT tempSpaceID = dbb->dbb_page_manager.getTempPageSpaceID(tdbb);
+		const ULONG tempSpaceID = dbb->dbb_page_manager.getTempPageSpaceID(tdbb);
 
 		if (pageSpaceID != tempSpaceID)
 		{
@@ -2545,7 +2639,7 @@ void blb::delete_blob_id(thread_db* tdbb, const bid* blob_id, ULONG prior_page, 
 	// Fetch blob
 
 	blb* blob = allocate_blob(tdbb, attachment->getSysTransaction());
-	blob->blb_pg_space_id = relation->getPages(tdbb)->rel_pg_space_id;
+	blob->blb_pg_space_id = relation->getPages(tdbb)->getPageSpaceId();
 	prior_page = DPM_get_blob(tdbb, blob, relation, blob_id->get_permanent_number(), true, prior_page);
 
 	if (!(blob->blb_flags & BLB_damaged))
@@ -2729,7 +2823,7 @@ void blb::insert_page(thread_db* tdbb)
 	// Allocate a page for the now full blob data page.  Move the page
 	// image to the buffer, and release the page.
 
-	const USHORT pageSpaceID = blb_pg_space_id;
+	const ULONG pageSpaceID = blb_pg_space_id;
 
 	WIN window(pageSpaceID, -1);
 	blob_page* page = (blob_page*) DPM_allocate(tdbb, &window);
@@ -2859,6 +2953,9 @@ static void move_from_string(thread_db* tdbb, const dsc* from_desc, dsc* to_desc
 	bid temp_bid;
 	temp_bid.clear();
 	blb* blob = blb::create2(tdbb, transaction, &temp_bid, bpb.getCount(), bpb.begin());
+
+	if (relation && MetadataCache::isDeclaredLTT(relation->getId()))
+		blob->blb_flags |= BLB_dltt;
 
 	dsc blob_desc;
 

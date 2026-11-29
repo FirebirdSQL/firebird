@@ -78,6 +78,7 @@
 #include "../jrd/DbCreators.h"
 #include "../jrd/BulkInsert.h"
 #include "../common/os/fbsyslog.h"
+#include "../jrd/Tablespace.h"
 #include "../jrd/Resources.h"
 #include "firebird/impl/msg_helper.h"
 
@@ -100,7 +101,6 @@ static void expand_view_lock(thread_db* tdbb, jrd_tra*, jrd_rel*, UCHAR lock_typ
 static tx_inv_page* fetch_inventory_page(thread_db*, WIN* window, ULONG sequence, USHORT lock_level);
 static constexpr const char* get_lockname_v3(const UCHAR lock) noexcept;
 static ULONG inventory_page(thread_db*, ULONG);
-static int limbo_transaction(thread_db*, TraNumber id);
 static void restart_requests(thread_db*, jrd_tra*);
 static void start_sweeper(thread_db*);
 //static THREAD_ENTRY_DECLARE sweep_database(THREAD_ENTRY_PARAM);
@@ -548,7 +548,7 @@ void TRA_commit(thread_db* tdbb, jrd_tra* transaction, const bool retaining_flag
 
 	// Perform any post commit work
 
-	DFW_perform_post_commit_work(transaction);
+	DFW_perform_post_commit_work(tdbb, transaction);
 
 	// notify any waiting locks that this transaction is committing;
 	// there could be no lock if this transaction is being reconnected
@@ -582,12 +582,12 @@ void TRA_extend_tip(thread_db* tdbb, ULONG sequence) //, WIN* precedence_window)
 
 	// Start by fetching prior transaction page, if any
 	tx_inv_page* prior_tip = NULL;
-	WIN prior_window(DB_PAGE_SPACE, -1);
+	WIN prior_window(DB_PAGE_SPACE);
 	if (sequence)
 		prior_tip = fetch_inventory_page(tdbb, &prior_window, (sequence - 1), LCK_write);
 
 	// Allocate and format new page
-	WIN window(DB_PAGE_SPACE, -1);
+	WIN window(DB_PAGE_SPACE);
 	tx_inv_page* tip = (tx_inv_page*) DPM_allocate(tdbb, &window);
 	tip->tip_header.pag_type = pag_transactions;
 
@@ -611,7 +611,7 @@ void TRA_extend_tip(thread_db* tdbb, ULONG sequence) //, WIN* precedence_window)
 
 	// Write into pages relation
 
-	DPM_pages(tdbb, 0, pag_transactions, sequence, pageNumber);
+	DPM_pages(tdbb, 0, pag_transactions, sequence, window.win_page);
 }
 
 
@@ -637,7 +637,7 @@ int TRA_fetch_state(thread_db* tdbb, TraNumber number)
 
 	const ULONG trans_per_tip = dbb->dbb_page_manager.transPerTIP;
 	const ULONG tip_seq = number / trans_per_tip;
-	WIN window(DB_PAGE_SPACE, -1);
+	WIN window(DB_PAGE_SPACE);
 	const tx_inv_page* tip = fetch_inventory_page(tdbb, &window, tip_seq, LCK_read);
 
 	// calculate the state of the desired transaction
@@ -681,7 +681,7 @@ void TRA_get_inventory(thread_db* tdbb, UCHAR* bit_vector, TraNumber base, TraNu
 
 	// fetch the first inventory page
 
-	WIN window(DB_PAGE_SPACE, -1);
+	WIN window(DB_PAGE_SPACE);
 	const tx_inv_page* tip = fetch_inventory_page(tdbb, &window, sequence++, LCK_read);
 
 	// move the first page into the bit vector
@@ -949,6 +949,14 @@ void TRA_update_counters(thread_db* tdbb, Database* dbb)
 			header->hdr_oldest_snapshot = dbb->dbb_oldest_snapshot;
 	}
 
+	// Update dbb counters used to correctly finalize TIP cache.
+
+	if (dbb->dbb_next_transaction < next_transaction)
+		dbb->dbb_next_transaction = next_transaction;
+
+	if (dbb->dbb_oldest_transaction < oldest_transaction)
+		dbb->dbb_oldest_transaction = oldest_transaction;
+
 	CCH_RELEASE(tdbb, &window);
 }
 
@@ -967,9 +975,9 @@ void jrd_tra::postResources(thread_db* tdbb, const Resources* resources)
  **************************************/
 	SET_TDBB(tdbb);
 
-	for (auto& rel : resources->relations)
+	for (auto& relation : resources->relations)
 	{
-		if (auto* ext = rel()->getExtFile())
+		if (auto* ext = relation()->getExtFile())
 		{
 			FB_SIZE_T pos;
 			if (!traExtRel.find(ext, pos))
@@ -979,11 +987,11 @@ void jrd_tra::postResources(thread_db* tdbb, const Resources* resources)
 			}
 		}
 
-		if (rel()->rel_flags & REL_temp_ltt)
+		if (relation()->rel_flags & REL_temp_ltt)
 		{
 			FB_SIZE_T pos;
-			if (!traLttRel.find(rel(), pos))
-				traLttRel.insert(pos, rel());
+			if (!traLttRel.find(relation(), pos))
+				traLttRel.insert(pos, relation());
 		}
 	}
 }
@@ -1136,8 +1144,74 @@ jrd_tra* TRA_reconnect(thread_db* tdbb, const UCHAR* id, USHORT length)
 	if (number > dbb->dbb_next_transaction)
 		PAG_header(tdbb, true);
 
-	const int state = (number > dbb->dbb_next_transaction) ?
-		255 : limbo_transaction(tdbb, number);
+	MemoryPool* const pool = dbb->createPool();
+	jrd_tra* trans;
+	Lock* lock;
+
+	{	// scope
+		Jrd::ContextPoolHolder context(tdbb, pool);
+		trans = jrd_tra::create(pool, attachment, NULL);
+		trans->tra_number = number;
+
+		// Lock data is not zero to show other attachments that the transaction
+		// is in use: they must not mark it dead or take it as finished.
+		lock = FB_NEW_RPT(*pool, 0) Lock(tdbb, sizeof(TraNumber), LCK_tra, trans);
+		lock->setKey(number);
+		lock->lck_data = number;
+		trans->tra_lock = lock;
+	}
+
+	// Release the lock and the transaction if the reconnect fails
+	bool reconnected = false;
+
+	Cleanup cleanup([&]
+	{
+		if (!reconnected)
+		{
+			if (lock->lck_id)
+				LCK_release(tdbb, lock);
+
+			jrd_tra::destroy(attachment, trans);
+		}
+	});
+
+	int state = 255;
+	bool locked = false;
+
+	if (number <= dbb->dbb_next_transaction)
+	{
+		// Take the transaction lock. It prevents concurrent reconnect to the
+		// same transaction and makes other attachments see the transaction as
+		// active until it is committed or rolled back.
+		// Other attachments take this lock for a short time when they check the
+		// state of the transaction, so make a few attempts with timeouts of
+		// 1, 2, 4 and 8 seconds. After every attempt read the actual state from
+		// TIP: if the transaction is not in limbo anymore, there is nothing to
+		// wait for.
+
+		for (SSHORT timeout = 1; timeout < 10; timeout *= 2)
+		{
+			{	// scope
+				ThreadStatusGuard temp_status(tdbb);
+				locked = LCK_lock(tdbb, lock, LCK_write, -timeout);
+			}
+
+			state = TRA_fetch_state(tdbb, number);
+
+			if (locked || state != tra_limbo)
+				break;
+		}
+	}
+
+	if (state == tra_limbo && !locked)
+	{
+		// The transaction is in limbo, but somebody else uses it: its owner is
+		// still attached or another attachment has reconnected to it
+
+		// Cannot use Arg::Num here because transaction number is 64-bit unsigned integer
+		ERR_post(Arg::Gds(isc_random) << Arg::Str("cannot reconnect, transaction is in use") <<
+				 Arg::Gds(isc_tra_state) << Arg::Int64(number) << Arg::Str("in limbo"));
+	}
 
 	if (state != tra_limbo)
 	{
@@ -1168,13 +1242,10 @@ jrd_tra* TRA_reconnect(thread_db* tdbb, const UCHAR* id, USHORT length)
 				 Arg::Gds(isc_tra_state) << Arg::Int64(number) << Arg::Str(text));
 	}
 
-	MemoryPool* const pool = dbb->createPool();
-	Jrd::ContextPoolHolder context(tdbb, pool);
-	jrd_tra* const trans = jrd_tra::create(pool, attachment, NULL);
-	trans->tra_number = number;
 	trans->tra_flags |= TRA_prepared | TRA_reconnected | TRA_write;
 
 	trans->linkToAttachment(attachment);
+	reconnected = true;
 
 	return trans;
 }
@@ -1251,6 +1322,9 @@ void TRA_release_transaction(thread_db* tdbb, jrd_tra* transaction, Jrd::TraceTr
 
 	MetadataCache::release_temp_tables(tdbb, transaction);
 
+	// Release tablespaces used by this transaction
+	transaction->releaseTablespaces(tdbb);
+
 	// Release the locks associated with the transaction
 
 	if (transaction->tra_alter_db_lock)
@@ -1265,6 +1339,16 @@ void TRA_release_transaction(thread_db* tdbb, jrd_tra* transaction, Jrd::TraceTr
 			if (*lock)
 				LCK_release(tdbb, *lock);
 		}
+	}
+
+	// Release the snapshot before the transaction lock. The lock data protects
+	// the snapshot, see shared snapshot handling in transaction_start().
+
+	if (!(transaction->tra_flags & TRA_read_committed) &&
+		!(transaction->tra_flags & TRA_reconnected))
+	{
+		dbb->dbb_tip_cache->endSnapshot(tdbb, transaction->tra_snapshot_handle,
+			transaction->tra_attachment->att_attachment_id);
 	}
 
 	++transaction->tra_use_count;
@@ -1306,13 +1390,6 @@ void TRA_release_transaction(thread_db* tdbb, jrd_tra* transaction, Jrd::TraceTr
 	while (transaction->tra_open_cursors.hasData())
 		DsqlCursor::close(tdbb, transaction->tra_open_cursors.pop());
 
-	if (!(transaction->tra_flags & TRA_read_committed) &&
-		!(transaction->tra_flags & TRA_reconnected))
-	{
-		dbb->dbb_tip_cache->endSnapshot(tdbb, transaction->tra_snapshot_handle,
-			transaction->tra_attachment->att_attachment_id);
-	}
-
 	// Release the transaction and its pool
 
 	tdbb->setTransaction(NULL);
@@ -1339,6 +1416,7 @@ void TRA_rollback(thread_db* tdbb, jrd_tra* transaction, const bool retaining_fl
  *
  **************************************/
 	SET_TDBB(tdbb);
+	const auto dbb = tdbb->getDatabase();
 
 	TraceTransactionEnd trace(transaction, false, retaining_flag);
 
@@ -1431,9 +1509,9 @@ void TRA_rollback(thread_db* tdbb, jrd_tra* transaction, const bool retaining_fl
 		state = tra_committed;
 	}
 
-	if (!(tdbb->getDatabase()->dbb_flags & DBB_dropping))
+	if (!(dbb->dbb_flags & DBB_dropping))
 	{
-		const jrd_tra* const sysTran = tdbb->getAttachment()->getSysTransaction();
+		const auto sysTran = tdbb->getAttachment()->getSysTransaction();
 		if (sysTran->tra_flags & TRA_write)
 			transaction_flush(tdbb, FLUSH_SYSTEM, 0);
 	}
@@ -1449,6 +1527,9 @@ void TRA_rollback(thread_db* tdbb, jrd_tra* transaction, const bool retaining_fl
 
 	REPL_trans_rollback(tdbb, transaction);
 	TRA_set_state(tdbb, transaction, transaction->tra_number, state);
+
+	// Undo any uncommitted changes in the tablespace cache
+	dbb->dbb_tablespaces.rollback(tdbb, transaction);
 
 	TRA_release_transaction(tdbb, transaction, &trace);
 }
@@ -1490,7 +1571,7 @@ void TRA_set_state(thread_db* tdbb, jrd_tra* transaction, TraNumber number, int 
 	const ULONG byte = TRANS_OFFSET(number % trans_per_tip);
 	const USHORT shift = TRANS_SHIFT(number);
 
-	WIN window(DB_PAGE_SPACE, -1);
+	WIN window(DB_PAGE_SPACE);
 	tx_inv_page* tip = fetch_inventory_page(tdbb, &window, sequence, LCK_write);
 
 	UCHAR* address = tip->tip_transactions + byte;
@@ -1958,47 +2039,31 @@ int TRA_wait(thread_db* tdbb, jrd_tra* trans, TraNumber number, tra_wait_t wait)
 	// Create, wait on, and release lock on target transaction.  If
 	// we can't get the lock due to deadlock
 
-	if (wait != tra_no_wait)
+	if (wait == tra_no_wait)
+		return TRA_get_state(tdbb, number);
+
+	Lock temp_lock(tdbb, sizeof(TraNumber), LCK_tra);
+	temp_lock.setKey(number);
+
+	const SSHORT timeout = (wait == tra_wait) ? trans->getLockWait() : 0;
+
+	if (!LCK_lock(tdbb, &temp_lock, LCK_read, timeout))
 	{
-		Lock temp_lock(tdbb, sizeof(TraNumber), LCK_tra);
-		temp_lock.setKey(number);
+		fb_utils::init_status(tdbb->tdbb_status_vector);
+		return tra_active;
+	}
 
-		const SSHORT timeout = (wait == tra_wait) ? trans->getLockWait() : 0;
-
-		if (!LCK_lock(tdbb, &temp_lock, LCK_read, timeout))
-		{
-			fb_utils::init_status(tdbb->tdbb_status_vector);
-			return tra_active;
-		}
-
+	Cleanup releaseLock([&]
+	{
 		LCK_release(tdbb, &temp_lock);
-	}
+	});
 
-	int state = TRA_get_state(tdbb, number);
+	// We hold the lock: the transaction has no owner now and nobody can reconnect
+	// to it (transaction in limbo could be reconnected by gfix, for example).
+	// Get the state while the lock is held. If the transaction is still marked
+	// active on disk, it is marked dead there. The TIP cache is updated as well.
 
-	if (wait != tra_no_wait && state == tra_committed)
-		return state;
-
-	if (state == tra_precommitted)
-		return state;
-
-	// If the recorded state of the transaction is active, we know better.  If
-	// it were active, he'd be alive now.  Mark him dead.
-
-	if (state == tra_active)
-	{
-		state = tra_dead;
-		REPL_trans_cleanup(tdbb, number);
-		TRA_set_state(tdbb, 0, number, tra_dead);
-	}
-
-	// If the transaction disappeared into limbo, died, for constructively
-	// died, tweak the transaction state snapshot to reflect the new state.
-	// This is guaranteed safe.
-
-	TPC_set_state(tdbb, number, state);
-
-	return state;
+	return TPC_locked_state(tdbb, number);
 }
 
 
@@ -2231,7 +2296,7 @@ static void expand_view_lock(thread_db* tdbb, jrd_tra* transaction, jrd_rel* rel
 	}
 
 	// set up the lock on the relation/view
-	Lock* lock = RLCK_transaction_relation_lock(tdbb, transaction, getPermanent(relation));
+	Lock* lock = RLCK_transaction_relation_lock(tdbb, transaction, relation->getPermanent());
 	lock->lck_logical = lock_type;
 
 	if (!found)
@@ -2338,7 +2403,7 @@ static ULONG inventory_page(thread_db* tdbb, ULONG sequence)
 
 	while (sequence >= dbb->getKnownPagesCount(pag_transactions))
 	{
-		DPM_scan_pages(tdbb);
+		DPM_scan_pages(tdbb, pag_transactions);
 
 		const ULONG tipCount = dbb->getKnownPagesCount(pag_transactions);
 		if (sequence < tipCount)
@@ -2357,48 +2422,10 @@ static ULONG inventory_page(thread_db* tdbb, ULONG sequence)
 		// Type check it
 		tip = (tx_inv_page*) CCH_FETCH(tdbb, &window, LCK_read, pag_transactions);
 		CCH_RELEASE(tdbb, &window);
-		DPM_pages(tdbb, 0, pag_transactions, tipCount, window.win_page.getPageNum());
+		DPM_pages(tdbb, 0, pag_transactions, tipCount, window.win_page);
 	}
 
 	return dbb->getKnownPage(pag_transactions, sequence);
-}
-
-
-static int limbo_transaction(thread_db* tdbb, TraNumber id)
-{
-/**************************************
- *
- *	l i m b o _ t r a n s a c t i o n
- *
- **************************************
- *
- * Functional description
- *
- *	limbo_state is called when reconnecting
- *	to an existing transaction to assure that
- *	the transaction is actually in limbo.
- *	It returns the transaction state.
- *
- **************************************/
-	SET_TDBB(tdbb);
-	const Database* dbb = tdbb->getDatabase();
-	CHECK_DBB(dbb);
-
-	const ULONG trans_per_tip = dbb->dbb_page_manager.transPerTIP;
-
-	const ULONG page = id / trans_per_tip;
-	const ULONG number = id % trans_per_tip;
-
-	WIN window(DB_PAGE_SPACE, -1);
-	const tx_inv_page* tip = fetch_inventory_page(tdbb, &window, page, LCK_write);
-
-	const ULONG trans_offset = TRANS_OFFSET(number);
-	const UCHAR* byte = tip->tip_transactions + trans_offset;
-	const USHORT shift = TRANS_SHIFT(number);
-	const int state = (*byte >> shift) & TRA_MASK;
-	CCH_RELEASE(tdbb, &window);
-
-	return state;
 }
 
 
@@ -2463,24 +2490,24 @@ void MetadataCache::release_temp_tables(thread_db* tdbb, jrd_tra* transaction)
  *
  **************************************/
 	// Release GTTs (Global Temporary Tables) with transaction lifetime
-	for (auto* relation : MetadataCache::get(tdbb)->mdc_relations)
+	for (const auto relation : MetadataCache::get(tdbb)->mdc_relations)
 	{
 		if (relation->rel_flags & REL_temp_tran)
-			relation->delPages(tdbb, transaction->tra_number);
+			relation->deletePages(tdbb, transaction->tra_number);
 	}
 
 	// Release LTTs (Local Temporary Tables) with transaction lifetime
-	Attachment* att = tdbb->getAttachment();
+	const auto att = tdbb->getAttachment();
 
 	for (const auto& lttEntry : att->att_local_temporary_tables)
 	{
-		const auto ltt = lttEntry.second;
-
-		if (ltt && ltt->relation)
+		if (const auto ltt = lttEntry.second)
 		{
-			auto *rel = ltt->relation->getPermanent();
-			if (rel->rel_flags & REL_temp_tran)
-				rel->delPages(tdbb, transaction->tra_number);
+			if (const auto relation = ltt->relation)
+			{
+				if (relation->checkFlags(REL_temp_tran))
+					relation->getPermanent()->deletePages(tdbb, transaction->tra_number);
+			}
 		}
 	}
 }
@@ -2502,21 +2529,28 @@ void MetadataCache::retain_temp_tables(thread_db* tdbb, jrd_tra* transaction, Tr
  **************************************/
 
 	// Retain GTTs (Global Temporary Tables) with transaction lifetime
-	for (auto* relation : MetadataCache::get(tdbb)->mdc_relations)
+	for (const auto relation : MetadataCache::get(tdbb)->mdc_relations)
 	{
 		if (relation->rel_flags & REL_temp_tran)
 			relation->retainPages(tdbb, transaction->tra_number, new_number);
 	}
 
 	// Retain LTTs (Local Temporary Tables) with transaction lifetime
-	Attachment* att = tdbb->getAttachment();
+	const auto att = tdbb->getAttachment();
 
 	for (const auto& lttEntry : att->att_local_temporary_tables)
 	{
-		const auto ltt = lttEntry.second;
+		if (const auto ltt = lttEntry.second)
+		{
+			if (const auto relation = ltt->relation)
+			{
+				const auto relPerm = ltt->relation->getPermanent();
+				fb_assert(relPerm);
 
-		if (ltt && ltt->relation && (ltt->relation->getPermanent()->rel_flags & REL_temp_tran))
-			ltt->relation->getPermanent()->retainPages(tdbb, transaction->tra_number, new_number);
+				if (relPerm->rel_flags & REL_temp_tran)
+					relPerm->retainPages(tdbb, transaction->tra_number, new_number);
+			}
+		}
 	}
 }
 
@@ -2582,7 +2616,7 @@ static void retain_context(thread_db* tdbb, jrd_tra* transaction, bool commit, i
 
 	// Create a new transaction lock, inheriting oldest active from transaction being committed.
 
-	WIN window(DB_PAGE_SPACE, -1);
+	WIN window(DB_PAGE_SPACE);
 	TraNumber new_number;
 #ifdef SUPERSERVER_V2
 	new_number = bump_transaction_id(tdbb, &window);
@@ -2638,6 +2672,12 @@ static void retain_context(thread_db* tdbb, jrd_tra* transaction, bool commit, i
 
 		// Set the state on the inventory page
 		TRA_set_state(tdbb, transaction, old_number, state);
+
+		if (!commit)
+		{
+			// Undo any uncommitted changes in the tablespace cache
+			dbb->dbb_tablespaces.rollback(tdbb, transaction);
+		}
 	}
 
 	MetadataCache::retain_temp_tables(tdbb, transaction, new_number);
@@ -2659,7 +2699,7 @@ static void retain_context(thread_db* tdbb, jrd_tra* transaction, bool commit, i
 	// Perform any post commit work OR delete entries from deferred list
 
 	if (commit)
-		DFW_perform_post_commit_work(transaction);
+		DFW_perform_post_commit_work(tdbb, transaction);
 	else
 		DFW_delete_deferred(transaction, -1);
 
@@ -3550,7 +3590,10 @@ static void transaction_start(thread_db* tdbb, jrd_tra* trans)
 	SET_TDBB(tdbb);
 	Database* const dbb = tdbb->getDatabase();
 	Jrd::Attachment* const attachment = tdbb->getAttachment();
-	WIN window(DB_PAGE_SPACE, -1);
+	WIN window(DB_PAGE_SPACE);
+
+	const bool sharedSnapshot =
+		!(trans->tra_flags & TRA_read_committed) && trans->tra_snapshot_number;
 
 	Lock* lock = FB_NEW_RPT(*tdbb->getDefaultPool(), 0) Lock(tdbb, sizeof(TraNumber), LCK_tra);
 
@@ -3628,7 +3671,8 @@ static void transaction_start(thread_db* tdbb, jrd_tra* trans)
 	// Link the transaction to the attachment block before releasing
 	// header page for handling signals.
 
-	trans->linkToAttachment(attachment);
+	if (!(trans->tra_flags & TRA_meta))
+		trans->linkToAttachment(attachment);
 
 	try
 	{
@@ -3643,82 +3687,51 @@ static void transaction_start(thread_db* tdbb, jrd_tra* trans)
 			trans->tra_flags |= (TRA_readonly | TRA_precommitted);
 		}
 
-		// Next, take a snapshot of all transactions between the oldest interesting
-		// transaction and the current.  Don't bother to get a snapshot for
-		// read-committed transactions; they use the snapshot off the dbb block
-		// since they need to know what is currently committed.
-
-		if (!(trans->tra_flags & TRA_read_committed))
-		{
-			trans->tra_snapshot_handle = dbb->dbb_tip_cache->beginSnapshot(
-				tdbb, attachment->att_attachment_id, trans->tra_snapshot_number);
-		}
-
 		// Next task is to find the oldest active transaction on the system.  This
 		// is needed for garbage collection.  Things are made ever so slightly
 		// more complicated by the fact that existing transaction may have oldest
 		// actives older than they are.
+		// Take into account in-limbo transactions too.
 
 		Lock temp_lock(tdbb, sizeof(TraNumber), LCK_tra, trans);
 
 		trans->tra_oldest_active = number;
 		oldest_active = number;
 		bool cleanup = !(number % TRA_ACTIVE_CLEANUP);
-		int oldest_state;
+		int oldest_state = tra_active;
 
 		for (; active < number; active++)
 		{
 			//oldest_state = TPC_cache_state(tdbb, active);
-			constexpr ULONG mask = (1 << tra_active);
+			constexpr ULONG mask = (1 << tra_active) | (1 << tra_limbo);
 			active = TPC_find_states(tdbb, active, number, mask, oldest_state);
 			if (!active)
 			{
 				active = number;
 				break;
 			}
-			fb_assert(oldest_state == tra_active);
+			fb_assert(oldest_state == tra_active || oldest_state == tra_limbo);
 
-			if (oldest_state == tra_active)
+			if (oldest_state == tra_active || oldest_state == tra_limbo)
 			{
 				temp_lock.setKey(active);
-				TraNumber data = LCK_read_data(tdbb, &temp_lock);
+				const TraNumber data = LCK_read_data(tdbb, &temp_lock);
 				if (!data)
 				{
 					if (cleanup)
 					{
 						if (TRA_wait(tdbb, trans, active, tra_no_wait) == tra_committed)
+						{
 							cleanup = false;
-						continue;
+							continue;
+						}
 					}
-
-					data = active;
 				}
 
 				oldest_active = active;
 				break;
 			}
 		}
-
-		// Calculate attachment-local oldest active and oldest snapshot numbers
-		// looking at current attachment's transactions only. Calculated values
-		// are used to determine garbage collection threshold for attachment-local
-		// data such as temporary tables (GTT's).
-
-		trans->tra_att_oldest_active = number;
-		TraNumber att_oldest_active = number;
-		TraNumber att_oldest_snapshot = number;
-
-		for (jrd_tra* tx_att = attachment->att_transactions; tx_att; tx_att = tx_att->tra_next)
-		{
-			att_oldest_active = MIN(att_oldest_active, tx_att->tra_number);
-			att_oldest_snapshot = MIN(att_oldest_snapshot, tx_att->tra_att_oldest_active);
-		}
-
-		trans->tra_att_oldest_active = ((trans->tra_flags & TRA_read_committed) &&
-			!(trans->tra_flags & TRA_read_consistency)) ? number : att_oldest_active;
-
-		if (attachment->att_oldest_snapshot < att_oldest_snapshot)
-			attachment->att_oldest_snapshot = att_oldest_snapshot;
 
 		// Put the TID of the oldest active transaction (just calculated)
 		// in the new transaction's lock.
@@ -3736,9 +3749,69 @@ static void transaction_start(thread_db* tdbb, jrd_tra* trans)
 		// Query the minimum lock data for all active transaction locks.
 		// This will be the oldest active snapshot used for regulating garbage collection.
 
-		const TraNumber data = LCK_query_data(tdbb, LCK_tra, LCK_MIN);
+		TraNumber data = LCK_query_data(tdbb, LCK_tra, LCK_MIN);
+
+		if (oldest_state == tra_limbo)
+		{
+			// Preserve versions created by in-limbo transaction
+			if (!data || data > oldest_active)
+				data = oldest_active;
+		}
+
 		if (data && data < trans->tra_oldest_active)
 			trans->tra_oldest_active = data;
+
+		// A transaction started AT SNAPSHOT NUMBER shares a snapshot taken earlier by
+		// another transaction. The OIT and OAT read from the header page can already be
+		// past transactions that were active when that snapshot was taken and committed
+		// after it, so they must not be used to consider such transactions as committed.
+		//
+		// The lock data of every transaction that uses the snapshot is not greater than
+		// the oldest transaction that was active when the snapshot was taken. While such
+		// a lock exists, the OST can't move past that transaction. Thus the TIP cache keeps
+		// the commit numbers (see TipCache::updateOldestTransaction) and the garbage
+		// collection keeps the record versions that the snapshot needs, even when the OIT
+		// has moved further.
+		//
+		// The snapshot is attached at the end of this routine. If it still exists then,
+		// a transaction that uses it holds its lock now (the lock is released after the
+		// snapshot, see TRA_release_transaction), and the minimum lock data just queried
+		// accounts for it. Put this value into our own lock, to keep protecting
+		// the snapshot after its owner ends.
+
+		fb_assert(sharedSnapshot || !trans->tra_snapshot_number);
+
+		if (sharedSnapshot && lock->lck_data != (SINT64) trans->tra_oldest_active)
+			LCK_write_data(tdbb, lock, trans->tra_oldest_active);
+
+		// Calculate attachment-local oldest active and oldest snapshot numbers
+		// looking at current attachment's transactions only. Calculated values
+		// are used to determine garbage collection threshold for attachment-local
+		// data such as temporary tables (GTT's).
+		// A shared snapshot needs the same boundary here as in the transaction lock,
+		// else the record versions of GTT that it must see can be garbage collected.
+
+		const TraNumber att_boundary = sharedSnapshot ? trans->tra_oldest_active : number;
+
+		trans->tra_att_oldest_active = att_boundary;
+		TraNumber att_oldest_active = number;
+		TraNumber att_oldest_snapshot = number;
+
+		for (jrd_tra* tx_att = attachment->att_transactions; tx_att; tx_att = tx_att->tra_next)
+		{
+			att_oldest_active = MIN(att_oldest_active, tx_att->tra_number);
+			att_oldest_snapshot = MIN(att_oldest_snapshot, tx_att->tra_att_oldest_active);
+		}
+
+		trans->tra_att_oldest_active = ((trans->tra_flags & TRA_read_committed) &&
+			!(trans->tra_flags & TRA_read_consistency)) ? number : MIN(att_oldest_active, att_boundary);
+
+		// A shared snapshot can need record versions below the current threshold of
+		// the attachment, so the threshold is lowered for it. Record versions that
+		// were garbage collected before this moment are lost for the snapshot anyway.
+
+		if (sharedSnapshot || attachment->att_oldest_snapshot < att_oldest_snapshot)
+			attachment->att_oldest_snapshot = att_oldest_snapshot;
 
 		// Finally, scan transactions looking for the oldest interesting transaction -- the oldest
 		// non-commited transaction.  This will not be updated immediately, but saved until the
@@ -3767,6 +3840,12 @@ static void transaction_start(thread_db* tdbb, jrd_tra* trans)
 
 		if (--oldest > dbb->dbb_oldest_transaction)
 			dbb->dbb_oldest_transaction = oldest;
+
+		// Transactions below the shared snapshot boundary are committed in that snapshot.
+		// Transactions above it must be checked against the snapshot commit number.
+
+		if (sharedSnapshot && trans->tra_oldest_active < trans->tra_oldest)
+			trans->tra_oldest = trans->tra_oldest_active;
 
 		if (oldest_active > dbb->dbb_oldest_active)
 			dbb->dbb_oldest_active = oldest_active;
@@ -3810,12 +3889,6 @@ static void transaction_start(thread_db* tdbb, jrd_tra* trans)
 		if (!(trans->tra_flags & TRA_system) && !(trans->tra_flags & TRA_no_auto_undo))
 			trans->startSavepoint(true);
 
-		// if the user asked us to restart all requests in this attachment,
-		// do so now using the new transaction
-
-		if (trans->tra_flags & TRA_restart_requests)
-			restart_requests(tdbb, trans);
-
 		// If the transaction is read-only and read committed, it can be
 		// precommitted because it can't modify any records.
 		// 2014-08-26 NS XXX: with latest changes in TIP cache semantics and read
@@ -3831,8 +3904,25 @@ static void transaction_start(thread_db* tdbb, jrd_tra* trans)
 			trans->tra_flags |= TRA_precommitted;
 		}
 
+		// Next, take a snapshot of all transactions between the oldest interesting
+		// transaction and the current.  Don't bother to get a snapshot for
+		// read-committed transactions; they use the snapshot off the dbb block
+		// since they need to know what is currently committed.
+
+		if (!(trans->tra_flags & TRA_read_committed))
+		{
+			trans->tra_snapshot_handle = dbb->dbb_tip_cache->beginSnapshot(
+				tdbb, attachment->att_attachment_id, trans->tra_snapshot_number);
+		}
+
 		if (dbb->isReplicating(tdbb))
 			trans->tra_flags |= TRA_replicating;
+
+		// if the user asked us to restart all requests in this attachment,
+		// do so now using the new transaction
+
+		if (trans->tra_flags & TRA_restart_requests)
+			restart_requests(tdbb, trans);
 	}
 	catch (const Firebird::Exception&)
 	{
@@ -3973,10 +4063,12 @@ Record* jrd_tra::findNextUndo(VerbAction* stopAction, jrd_rel* relation, SINT64 
  **************************************/
 {
 	UndoItem* result = NULL;
+	const auto tempInstanceId = (relation->getPermanent()->rel_flags & REL_temp_frame) ?
+		stopAction->vct_temp_instance_id : 0;
 
 	for (Savepoint::Iterator iter(tra_save_point); *iter; ++iter)
 	{
-		VerbAction* const action = (*iter)->getAction(relation);
+		VerbAction* const action = (*iter)->getAction(relation, tempInstanceId);
 
 		if (action == stopAction)
 			return result ? result->setupRecord(this) : NULL;
@@ -3989,7 +4081,7 @@ Record* jrd_tra::findNextUndo(VerbAction* stopAction, jrd_rel* relation, SINT64 
 	return NULL;
 }
 
-void jrd_tra::listStayingUndo(jrd_rel* relation, SINT64 number, RecordStack &staying)
+void jrd_tra::listStayingUndo(thread_db* tdbb, jrd_rel* relation, SINT64 number, RecordStack &staying)
 /**************************************
  *
  *	l i s t S t a y i n g U n d o
@@ -4002,9 +4094,11 @@ void jrd_tra::listStayingUndo(jrd_rel* relation, SINT64 number, RecordStack &sta
  *
  **************************************/
 {
+	const auto tempInstanceId = relation->getTempInstanceId(tdbb);
+
 	for (Savepoint::Iterator iter(tra_save_point); *iter; ++iter)
 	{
-		VerbAction* const action = (*iter)->getAction(relation);
+		VerbAction* const action = (*iter)->getAction(relation, tempInstanceId);
 
 		if (action && action->vct_undo && action->vct_undo->locate(number))
 			staying.push(action->vct_undo->current().setupRecord(this));
@@ -4104,6 +4198,20 @@ void jrd_tra::rollbackToSavepoint(thread_db* tdbb, SavNumber number)
 	{
 		// Undo the savepoint
 		rollbackSavepoint(tdbb);
+	}
+}
+
+
+void jrd_tra::discardTempFrameActions(const jrd_rel* relation, FB_UINT64 tempInstanceId)
+{
+	fb_assert(relation);
+	fb_assert(relation->getPermanent()->rel_flags & REL_temp_frame);
+	fb_assert(tempInstanceId);
+
+	for (auto transaction = this; transaction; transaction = transaction->tra_outer)
+	{
+		for (Savepoint::Iterator iter(transaction->tra_save_point); *iter; ++iter)
+			(*iter)->discardTempFrameActions(relation, tempInstanceId);
 	}
 }
 
@@ -4309,7 +4417,7 @@ TraceSweepEvent::~TraceSweepEvent()
 }
 
 
-void TraceSweepEvent::beginSweepRelation(const jrd_rel* relation)
+void TraceSweepEvent::beginSweepRelation(const RelationPermanent* relation)
 {
 	if (!m_need_trace)
 		return;
@@ -4397,8 +4505,8 @@ void TraceSweepEvent::report(ntrace_process_state_t state)
 		m_need_trace = false;
 }
 
-SecDbContext::SecDbContext(IAttachment* a, ITransaction* t) noexcept
-	: att(a), tra(t), savePoint(0)
+SecDbContext::SecDbContext(MemoryPool& p, IAttachment* a, ITransaction* t) noexcept
+	: att(a), tra(t), savePoint(p)
 { }
 
 SecDbContext::~SecDbContext()
@@ -4426,7 +4534,7 @@ SecDbContext* jrd_tra::setSecDbContext(IAttachment* att, ITransaction* tra)
 {
 	fb_assert(!tra_sec_db_context);
 
-	tra_sec_db_context = FB_NEW_POOL(*getDefaultMemoryPool()) SecDbContext(att, tra);
+	tra_sec_db_context = FB_NEW_POOL(*getDefaultMemoryPool()) SecDbContext(getPool(), att, tra);
 	return tra_sec_db_context;
 }
 
@@ -4434,5 +4542,38 @@ void jrd_tra::eraseSecDbContext() noexcept
 {
 	delete tra_sec_db_context;
 	tra_sec_db_context = NULL;
+}
+
+void SecDbContext::setSavePoint()
+{
+	fb_assert(savePoint.isEmpty());
+	FbLocalStatus status;
+
+	savePoint.printf("ExecInSecurityDb%d", savePointNumber++);
+	att->execute(&status, tra, 0, ("SAVEPOINT " + savePoint).c_str(), SQL_DIALECT_V6, NULL, NULL, NULL, NULL);
+	check(&status);
+}
+
+void SecDbContext::releaseSavePoint()
+{
+	if (savePoint.hasData())
+	{
+		FbLocalStatus status;
+		att->execute(&status, tra, 0, ("RELEASE SAVEPOINT " + savePoint).c_str(),
+			SQL_DIALECT_V6, NULL, NULL, NULL, NULL);
+		check(&status);
+		rollbackSavePoint();
+	}
+}
+
+void SecDbContext::rollbackSavePoint() noexcept
+{
+	if (savePoint.hasData())
+	{
+		FbLocalStatus status;
+		att->execute(&status, tra, 0, ("ROLLBACK TO SAVEPOINT " + savePoint).c_str(),
+			SQL_DIALECT_V6, NULL, NULL, NULL, NULL);
+		savePoint.erase();
+	}
 }
 

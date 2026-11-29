@@ -6683,7 +6683,8 @@ void FieldNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	if (dsqlIndices)
 		dsqlScratch->appendUChar(blr_index);
 
-	if (DDL_ids(dsqlScratch))
+	if (DDL_ids(dsqlScratch) ||
+		(dsqlContext->ctx_relation && (dsqlContext->ctx_relation->rel_flags & REL_ltt_declared)))
 	{
 		dsqlScratch->appendUChar(blr_fid);
 		GEN_stuff_context(dsqlScratch, dsqlContext);
@@ -6867,17 +6868,6 @@ ValueExprNode* FieldNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 				throw;
 		}
 	}
-
-	// if this is a modify or store, check REFERENCES access to any foreign keys
-
-	/* CVC: This is against the SQL standard. REFERENCES should be enforced only at the
-		time the FK is defined in DDL, not when a DML is going to be executed.
-	if (((tail->csb_flags & csb_modify) || (tail->csb_flags & csb_store)) &&
-		!(relation->rel_view_rse || relation->rel_file))
-	{
-		IDX_check_access(tdbb, csb, tail->csb_view, relation);
-	}
-	*/
 
 	// Unless this is a validation expression, post the required privilege access
 	// to the current relation and field
@@ -8783,6 +8773,9 @@ string DerivedFieldNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* DerivedFieldNode::dsqlPass(DsqlCompilerScratch* /*dsqlScratch*/)
 {
+	// The value is already resolved by pass1 (derived fields are created while
+	// compiling a derived table / CTE), so it must not be passed again. Doing so
+	// would re-resolve field and dbkey references in a wrong context scope.
 	return this;
 }
 
@@ -10186,6 +10179,11 @@ string RecordKeyNode::internalPrint(NodePrinter& printer) const
 // Resolve a dbkey to an available context.
 ValueExprNode* RecordKeyNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
+	// Already resolved during the initial pass. The relation context it refers to
+	// is no longer on the current scope stack, so re-resolving it would fail.
+	if (dsqlRelation)
+		return this;
+
 	DsqlContextStack contexts;
 	ValueExprNode* node = nullptr;
 
@@ -11428,7 +11426,9 @@ bool SubQueryNode::dsqlSubSelectFinder(SubSelectFinder& /*visitor*/)
 
 bool SubQueryNode::dsqlFieldFinder(FieldFinder& visitor)
 {
-	return visitor.visit(rse);	// Pass only the rse.
+	// Fields inside a sub-select are not related to the scope level being checked,
+	// see AggNode::dsqlAggregate2Finder() and SubQueryNode::dsqlAggregateFinder().
+	return !visitor.ignoreSubSelects && visitor.visit(rse);	// Pass only the rse.
 }
 
 ValueExprNode* SubQueryNode::dsqlFieldRemapper(FieldRemapper& visitor)

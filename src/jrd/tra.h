@@ -74,12 +74,19 @@ class BulkInsert;
 class SecDbContext
 {
 public:
-	SecDbContext(Firebird::IAttachment* a, Firebird::ITransaction* t) noexcept;
+	SecDbContext(MemoryPool& p, Firebird::IAttachment* a, Firebird::ITransaction* t) noexcept;
 	~SecDbContext();
 
 	Firebird::IAttachment* att;
 	Firebird::ITransaction* tra;
-	int savePoint;
+
+	void setSavePoint();
+	void releaseSavePoint();
+	void rollbackSavePoint() noexcept;
+
+private:
+	int savePointNumber = 0;
+	Firebird::string savePoint;
 };
 
 // Blobs active in transaction identified by bli_temp_id. Please keep this
@@ -199,6 +206,7 @@ public:
 		tra_dbcreators_list(nullptr),
 		tra_autonomous_pool(NULL),
 		tra_autonomous_cnt(0),
+		tra_tablespaces(*p),
 		tra_dependencies(*p)
 	{
 	}
@@ -285,6 +293,7 @@ public:
 	TransactionBitmap*	tra_commit_sub_trans;	// committed sub-transactions
 	Savepoint*	tra_save_point;			// list of savepoints
 	Savepoint*	tra_save_free;			// free savepoints
+	VerbAction* tra_action_free;		// free verb actions
 	SavNumber tra_save_point_number;	// next save point number to use
 	ULONG tra_flags;
 	DeferredJob*	tra_deferred_job;	// work deferred to commit time
@@ -332,6 +341,8 @@ private:
 	USHORT tra_autonomous_cnt;
 	static constexpr USHORT TRA_AUTONOMOUS_PER_POOL = 64;
 	BulkInsert* tra_bulkInsert = nullptr;
+
+	Tablespace::UsageList tra_tablespaces;
 
 public:
 	Firebird::Array<WildDependency> tra_dependencies;
@@ -392,6 +403,23 @@ public:
 		return record;
 	}
 
+	VerbAction* getVerbAction()
+	{
+		auto action = tra_action_free;
+		if (action)
+			tra_action_free = action->vct_next;
+		else
+			action = FB_NEW_POOL(*tra_pool) VerbAction();
+
+		return action;
+	}
+
+	void freeVerbAction(VerbAction* action)
+	{
+		action->vct_next = tra_action_free;
+		tra_action_free = action;
+	}
+
 	void unlinkFromAttachment();
 	void linkToAttachment(Attachment* attachment) noexcept;
 	static void tra_abort(const char* reason);
@@ -403,10 +431,11 @@ public:
 	void eraseSecDbContext() noexcept;
 	MappingList* getMappingList();
 	Record* findNextUndo(VerbAction* before_this, jrd_rel* relation, SINT64 number);
-	void listStayingUndo(jrd_rel* relation, SINT64 number, RecordStack &staying);
+	void listStayingUndo(thread_db* tdbb, jrd_rel* relation, SINT64 number, RecordStack &staying);
 	Savepoint* startSavepoint(bool root = false);
 	void rollbackSavepoint(thread_db* tdbb, bool preserveLocks = false);
 	void rollbackToSavepoint(thread_db* tdbb, SavNumber number);
+	void discardTempFrameActions(const jrd_rel* relation, FB_UINT64 tempInstanceId);
 	void releaseSavepoint(thread_db* tdbb);
 	DbCreatorsList* getDbCreatorsList();
 	void checkBlob(thread_db* tdbb, const bid* blob_id, jrd_fld* fld, bool punt);
@@ -419,6 +448,21 @@ public:
 			tra_gen_ids = FB_NEW_POOL(*tra_pool) GenIdCache(*tra_pool);
 
 		return tra_gen_ids;
+	}
+
+	bool isTablespaceLocked(ULONG pageSpaceId) const
+	{
+		return tra_tablespaces.exist(pageSpaceId);
+	}
+
+	void lockTablespace(thread_db* tdbb, ULONG pageSpaceId)
+	{
+		tra_tablespaces.add(tdbb, pageSpaceId);
+	}
+
+	void releaseTablespaces(thread_db* tdbb)
+	{
+		tra_tablespaces.releaseAll(tdbb);
 	}
 
 	// Get existing or create new BulkInsert for the relation.
@@ -464,7 +508,8 @@ inline constexpr ULONG TRA_meta					= 0x1000000L;	// transaction is used to load
 
 // flags derived from TPB, see also transaction_options() at tra.cpp
 inline constexpr ULONG TRA_OPTIONS_MASK = (TRA_degree3 | TRA_readonly | TRA_ignore_limbo | TRA_read_committed |
-	TRA_autocommit | TRA_rec_version | TRA_read_consistency | TRA_no_auto_undo | TRA_restart_requests | TRA_auto_release_temp_blobid);
+	TRA_autocommit | TRA_rec_version | TRA_read_consistency | TRA_no_auto_undo | TRA_restart_requests |
+	TRA_auto_release_temp_blobid | TRA_meta);
 
 inline constexpr int TRA_MASK				= 3;
 //inline constexpr int TRA_BITS_PER_TRANS	= 2;
@@ -554,6 +599,9 @@ enum dfw_t : int {
 	dfw_store_view_context_type,
 	dfw_set_generator,
 	dfw_change_repl_state,
+	dfw_create_tablespace,
+	dfw_delete_tablespace,
+	dfw_modify_tablespace,
 
 	// deferred works argument types
 	dfw_arg_proc_name,		// procedure name for dfw_delete_prm, mandatory

@@ -44,6 +44,7 @@ class RecordBuffer;
 class RelationSourceNode;
 class SelectNode;
 class GeneratorItem;
+struct index_desc;
 
 
 class ExceptionItem final : public Firebird::PermanentStorage, public Printable
@@ -227,15 +228,11 @@ public:
 		  statements(pool),
 		  onlyAssignments(false)
 	{
+		flags |= FLAG_NOT_PROFILED;
 	}
 
 public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
-
-	bool isProfileAware() const override
-	{
-		return false;
-	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	CompoundStmtNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
@@ -373,6 +370,34 @@ public:
 class DeclareLocalTableNode final : public TypedNode<StmtNode, StmtNode::TYPE_DECLARE_LOCAL_TABLE>
 {
 public:
+	struct Segment
+	{
+		USHORT fieldId;
+		SSHORT length;
+	};
+
+	struct Index
+	{
+		explicit Index(MemoryPool& pool)
+			: name(pool),
+			  segments(pool)
+		{
+		}
+
+		Index(MemoryPool& pool, const Index& other)
+			: name(pool, other.name),
+			  segments(pool, other.segments),
+			  unique(other.unique),
+			  descending(other.descending)
+		{
+		}
+
+		MetaName name;
+		Firebird::Array<Segment> segments;
+		bool unique = false;
+		bool descending = false;
+	};
+
 	struct Impure
 	{
 		RecordBuffer* recordBuffer;
@@ -380,7 +405,11 @@ public:
 
 public:
 	explicit DeclareLocalTableNode(MemoryPool& pool)
-		: TypedNode<StmtNode, StmtNode::TYPE_DECLARE_LOCAL_TABLE>(pool)
+		: TypedNode<StmtNode, StmtNode::TYPE_DECLARE_LOCAL_TABLE>(pool),
+		  dsqlName(pool),
+		  notNullFields(pool),
+		  fieldNames(pool),
+		  indexes(pool)
 	{
 	}
 
@@ -401,11 +430,27 @@ public:
 	const StmtNode* execute(thread_db* tdbb, Request* request, ExeState* exeState) const override;
 
 public:
+	static void validateRecord(const DeclareLocalTableNode* table, const Record* record);
+
 	Impure* getImpure(thread_db* tdbb, Request* request, bool createWhenDead = true) const;
+	jrd_rel* getRelation(thread_db* tdbb, Request* request) const;
+	void getIndexDescription(thread_db* tdbb, FB_SIZE_T indexId, index_desc* idx) const;
+	void createFrameIndexes(thread_db* tdbb, Request* request) const;
+	void createFrameIndex(thread_db* tdbb, FB_SIZE_T indexId, jrd_tra* transaction) const;
+	void reset(thread_db* tdbb, Request* request) const;
+	void destroyRelation(thread_db* tdbb) const;
 
 public:
+	MetaName dsqlName;
+	NestConst<CreateRelationNode> dsqlTable;
+	dsql_rel* dsqlRelation = nullptr;
 	NestConst<Format> format;
+	Firebird::Array<UCHAR> notNullFields;
+	Firebird::Array<MetaName> fieldNames;
+	Firebird::ObjectsArray<Index> indexes;
+	mutable jrd_rel* relation = nullptr;
 	USHORT tableNumber = 0;
+	bool useLtt = false;
 };
 
 
@@ -417,15 +462,11 @@ public:
 		  name(pool, aName),
 		  dsqlSignature(pool, aName)
 	{
+		flags |= FLAG_NOT_PROFILED;
 	}
 
 public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
-
-	bool isProfileAware() const override
-	{
-		return false;
-	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	DeclareSubFuncNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
@@ -480,15 +521,11 @@ public:
 		  name(pool, aName),
 		  dsqlSignature(pool, aName)
 	{
+		flags |= FLAG_NOT_PROFILED;
 	}
 
 public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
-
-	bool isProfileAware() const override
-	{
-		return false;
-	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	DeclareSubProcNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
@@ -581,7 +618,7 @@ private:
 	const StmtNode* erase(thread_db* tdbb, Request* request, WhichTrigger whichTrig) const;
 
 public:
-	NestConst<RelationSourceNode> dsqlRelation;
+	NestConst<RecordSourceNode> dsqlRelation;
 	NestConst<BoolExprNode> dsqlBoolean;
 	NestConst<PlanNode> dsqlPlan;
 	NestConst<ValueListNode> dsqlOrder;
@@ -597,6 +634,8 @@ public:
 	NestConst<ForNode> forNode;			// parent implicit cursor, if present
 	StreamType stream = 0;
 	unsigned marks = 0;					// see StmtNode::IUD_MARK_xxx
+	std::optional<USHORT> localTableNumber;
+	bool localTableOuterDecl = false;
 };
 
 
@@ -692,6 +731,7 @@ public:
 		  useCallerPrivs(false),
 		  traScope(EDS::traNotSet)	// not defined
 	{
+		flags |= FLAG_PROFILE_ON_RETURN;
 	}
 
 public:
@@ -702,6 +742,7 @@ public:
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
 	ExecStatementNode* pass1(thread_db* tdbb, CompilerScratch* csb) override;
 	ExecStatementNode* pass2(thread_db* tdbb, CompilerScratch* csb) override;
+
 	const StmtNode* execute(thread_db* tdbb, Request* request, ExeState* exeState) const override;
 
 private:
@@ -913,6 +954,7 @@ public:
 		  dsqlForceSingular(false),
 		  withLock(false)
 	{
+		flags |= FLAG_PROFILE_ON_RETURN;
 	}
 
 public:
@@ -923,6 +965,7 @@ public:
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
 	StmtNode* pass1(thread_db* tdbb, CompilerScratch* csb) override;
 	StmtNode* pass2(thread_db* tdbb, CompilerScratch* csb) override;
+
 	const StmtNode* execute(thread_db* tdbb, Request* request, ExeState* exeState) const override;
 
 	bool isWriteLockMode(Request* request) const;
@@ -1296,6 +1339,8 @@ public:
 	unsigned marks = 0;						// see StmtNode::IUD_MARK_xxx
 	USHORT dsqlRseFlags = 0;
 	std::optional<USHORT> dsqlReturningLocalTableNumber;
+	std::optional<USHORT> localTableNumber;
+	bool localTableOuterDecl = false;
 };
 
 

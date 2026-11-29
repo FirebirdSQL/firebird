@@ -32,12 +32,16 @@
 #include <cctype>
 #include <string.h>
 #include <type_traits>
+#if !defined(WIN_NT) && defined(HAVE_CLOCK_GETTIME)
+#include <time.h>
+#endif
 
 #include "../common/classes/fb_string.h"
 #include "../common/classes/array.h"
 #include "iberror.h"
 #include "firebird/Interface.h"
 #include "memory_routines.h"
+#include "../jrd/constants.h"
 
 namespace fb_utils
 {
@@ -207,8 +211,21 @@ namespace fb_utils
 	};
 	FetchPassResult fetchPassword(const Firebird::PathName& name, const char*& password);
 
+	inline constexpr SINT64 BILLION = 1'000'000'000;
+
 	// Returns current value of performance counter
-	SINT64 query_performance_counter();
+#if !defined(WIN_NT) && defined(HAVE_CLOCK_GETTIME)
+	inline SINT64 query_performance_counter() noexcept
+	{
+		struct timespec tp;
+		if (clock_gettime(CLOCK_MONOTONIC_RAW, &tp) != 0)
+			return 0;
+
+		return static_cast<SINT64>(tp.tv_sec) * BILLION + tp.tv_nsec;
+	}
+#else
+	SINT64 query_performance_counter() noexcept;
+#endif
 
 	// Returns frequency of performance counter in Hz
 	SINT64 query_performance_frequency();
@@ -333,6 +350,38 @@ namespace fb_utils
 	private:
 		int reason;
 	};
+
+	// Determines whether the table type has a non-null parameter in the system table in the field RDB$TABLESPACE_NAME
+	inline bool hasTablespaceName(rel_t rel_type)
+	{
+		return rel_type == rel_persistent;
+	}
+
+	bool isLoopbackAddress(const std::string_view address);
+
+	template<class T>
+	requires(!std::is_pointer_v<T>)
+	class SafePointer
+	{
+	public:
+		constexpr SafePointer(T* value) :
+			m_value(value)
+		{ }
+
+		constexpr T* value_or(T* defaultValue) const noexcept
+		{
+			return m_value != nullptr ? m_value : defaultValue;
+		}
+
+		constexpr bool has_value() const noexcept
+		{
+			return m_value != nullptr;
+		}
+
+	private:
+		T* m_value;
+	};
+
 } // namespace fb_utils
 
 #endif // INCLUDE_UTILS_PROTO_H

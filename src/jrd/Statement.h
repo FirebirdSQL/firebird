@@ -123,6 +123,13 @@ private:
 	void loadResources(thread_db* tdbb, Request* req, bool withLock);
 
 public:
+	void loadResources(thread_db* tdbb, Request* req)
+	{
+		fb_assert(req);
+		loadResources(tdbb, req, true);
+	}
+
+public:
 	MemoryPool* pool;
 	unsigned flags;						// statement flags
 	unsigned blrVersion;
@@ -147,6 +154,7 @@ public:
 	const StmtNode* topNode;			// top of execution tree
 	Firebird::Array<const Select*> fors;	// select expressions
 	Firebird::Array<const DeclareLocalTableNode*> localTables;	// local tables
+	Firebird::Array<bool> outerLocalTables;	// local tables declared in an outer PSQL scope
 	Firebird::Array<ULONG*> invariants;	// pointer to nodes invariant offsets
 	Firebird::RefStrPtr sqlText;		// SQL text (encoded in the metadata charset)
 	Firebird::Array<UCHAR> blr;			// BLR for non-SQL query
@@ -154,6 +162,7 @@ public:
 
 private:
 	Resources* resources;				// Resources (relations, routines, etc.)
+	Firebird::Array<ULONG> tablespaces;	// Tablespaces used by the statement
 	Firebird::RefPtr<VersionedObjects> latestVer;
 	Firebird::Mutex lvMutex;			// Protects upgrade of latestVer
 	Firebird::Array<MessageNode*> messages;	// Input/output messages

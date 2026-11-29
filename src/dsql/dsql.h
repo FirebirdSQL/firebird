@@ -159,6 +159,7 @@ public:
 	USHORT rel_id = 0;				// Relation id
 	USHORT rel_dbkey_length = 0;
 	USHORT rel_flags = 0;
+	std::optional<USHORT> rel_local_table_number;
 	bool rel_private = false;		// Packaged private relation
 };
 
@@ -169,7 +170,8 @@ enum rel_flags_vals {
 	REL_view			= 4, // relation is a view
 	REL_external		= 8, // relation is an external table
 	REL_creating		= 16,	// we are creating the bare relation in memory
-	REL_ltt_created		= 32	// relation is created local temporary table
+	REL_ltt_created		= 32,	// relation is created local temporary table
+	REL_ltt_declared	= 64	// relation is a PSQL declared local temporary table
 };
 
 class TypeClause
@@ -250,7 +252,8 @@ class dsql_fld : public TypeClause
 public:
 	explicit dsql_fld(MemoryPool& p)
 		: TypeClause(p, {}),
-		  fld_name(p)
+		  fld_name(p),
+		  fld_ts_name(p)
 	{
 	}
 
@@ -266,6 +269,7 @@ public:
 	USHORT fld_id = 0;							// Field ID in database
 	USHORT fld_pos = 0;							// Field position in relation
 	MetaName fld_name;
+	MetaName fld_ts_name;						// Tablespace name for BLOB field
 };
 
 // values used in fld_flags
@@ -484,6 +488,7 @@ public:
 	dsql_map* ctx_map = nullptr;				// Maps for aggregates and unions
 	RseNode* ctx_rse = nullptr;					// Sub-rse for aggregates
 	dsql_ctx* ctx_parent = nullptr;				// Parent context for aggregates
+	bool ctx_local_table_outer = false;			// Local table belongs to an outer PSQL scope
 	USHORT ctx_context = 0;						// Context id
 	USHORT ctx_recursive = 0;					// Secondary context id for recursive UNION (nobody referred to this context)
 	USHORT ctx_scope_level = 0;					// Subquery level within this request
@@ -506,6 +511,7 @@ public:
 		ctx_map = v.ctx_map;
 		ctx_rse = v.ctx_rse;
 		ctx_parent = v.ctx_parent;
+		ctx_local_table_outer = v.ctx_local_table_outer;
 		ctx_alias = v.ctx_alias;
 		ctx_context = v.ctx_context;
 		ctx_recursive = v.ctx_recursive;

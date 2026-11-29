@@ -492,6 +492,7 @@ public:
 		subProcedures(p),
 		outerMessagesMap(p),
 		outerVarsMap(p),
+		outerLocalTablesMap(p),
 		csb_schema(p),
 		csb_currentForNode(NULL),
 		csb_currentDMLNode(NULL),
@@ -593,8 +594,9 @@ public:
 	USHORT			csb_g_flags;
 	MemoryPool&		csb_pool;					// Memory pool to be used by csb
 	Firebird::AutoPtr<Firebird::DbgInfo> csb_dbg_info;	// Debug information
-	MapFieldInfo		csb_map_field_info;		// Map field name to field info
-	MapItemInfo			csb_map_item_info;		// Map item to item info
+	ULONG			csb_profile_slots = 0;	// Number of StmtNode::profileSlot values assigned
+	MapFieldInfo	csb_map_field_info;		// Map field name to field info
+	MapItemInfo		csb_map_item_info;		// Map item to item info
 
 	// Map of message number to field number to pad for external routines.
 	Firebird::GenericMap<Firebird::Pair<Firebird::NonPooled<USHORT, USHORT> > > csb_message_pad;
@@ -615,6 +617,7 @@ public:
 	Firebird::LeftPooledMap<MetaName, DeclareSubProcNode*> subProcedures;
 	Firebird::NonPooledMap<USHORT, USHORT> outerMessagesMap;	// <inner, outer>
 	Firebird::NonPooledMap<USHORT, USHORT> outerVarsMap;		// <inner, outer>
+	Firebird::NonPooledMap<USHORT, USHORT> outerLocalTablesMap;	// <inner, outer>
 
 	MetaName csb_schema;
 
@@ -637,6 +640,8 @@ public:
 		QualifiedName getName(bool allowEmpty = true) const;
 
 		std::optional<USHORT> csb_cursor_number;	// Cursor number for this stream
+		std::optional<USHORT> csb_local_table_number;	// Local table number for this stream
+		bool csb_outer_local_table = false;	// Local table belongs to an outer PSQL scope
 		StreamType csb_stream;			// Map user context to internal stream
 		StreamType csb_view_stream;		// stream number for view relation, below
 		USHORT csb_flags;

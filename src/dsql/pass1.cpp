@@ -238,7 +238,8 @@ FieldFinder::FieldFinder(MemoryPool& pool, USHORT aCheckScopeLevel, FieldMatchTy
 	: PermanentStorage(pool),
 	  checkScopeLevel(aCheckScopeLevel),
 	  matchType(aMatchType),
-	  field(false)
+	  field(false),
+	  ignoreSubSelects(false)
 {
 }
 
@@ -368,6 +369,7 @@ dsql_ctx* PASS1_make_context(DsqlCompilerScratch* dsqlScratch, RecordSourceNode*
 	dsql_rel* relation = NULL;
 	dsql_prc* procedure = NULL;
 	dsql_tab_func* tableValueFunctionContext = nullptr;
+	bool outerLocalTable = false;
 
 	if (selNode)
 	{
@@ -383,7 +385,14 @@ dsql_ctx* PASS1_make_context(DsqlCompilerScratch* dsqlScratch, RecordSourceNode*
 	{
 		relationNode = cte;
 	}
-	else
+	else if (!tableValueFunctionNode && !(procNode && procNode->inputSources) &&
+		!name.schema.hasData() && !name.package.hasData())
+	{
+		if (const auto localTable = dsqlScratch->getLocalTable(name.object, &outerLocalTable))
+			relation = localTable->dsqlRelation;
+	}
+
+	if (!selNode && !tableValueFunctionNode && !cte && !procedure && !relation)
 	{
 		const auto resolvedObject = dsqlScratch->resolveRoutineOrRelation(name,
 			(((procNode && procNode->inputSources)) ?
@@ -448,6 +457,7 @@ dsql_ctx* PASS1_make_context(DsqlCompilerScratch* dsqlScratch, RecordSourceNode*
 	context->ctx_relation = relation;
 	context->ctx_procedure = procedure;
 	context->ctx_table_value_fun = tableValueFunctionContext;
+	context->ctx_local_table_outer = outerLocalTable;
 
 	if (selNode)
 	{
@@ -745,7 +755,7 @@ void PASS1_ambiguity_check(DsqlCompilerScratch* dsqlScratch,
 		if (printAliasHelp)
 			status.append(Arg::Gds(isc_package_alias_help));
 
-		ERR_post(status);
+		ERRD_post(status);
 	}
 
 	ERRD_post_warning(Arg::Warning(isc_sqlwarn) << Arg::Num(204) <<
@@ -1396,7 +1406,6 @@ void PASS1_expand_select_node(DsqlCompilerScratch* dsqlScratch, ExprNode* node, 
 {
 	FieldNode* fieldNode;
 
-	//// TODO: LocalTableSourceNode
 	if (auto rseNode = nodeAs<RseNode>(node))
 	{
 		ValueListNode* sub_items = rseNode->dsqlSelectList;
@@ -1481,6 +1490,33 @@ void PASS1_expand_select_node(DsqlCompilerScratch* dsqlScratch, ExprNode* node, 
 							select_item = NullNode::instance();
 						else
 							select_item = MAKE_field(context, field, NULL);
+					}
+
+					list->add(select_item);
+				}
+			}
+		}
+	}
+	else if (auto localTableNode = nodeAs<LocalTableSourceNode>(node))
+	{
+		dsql_ctx* context = localTableNode->dsqlContext;
+
+		if (context->ctx_relation)
+		{
+			for (dsql_fld* field = context->ctx_relation->rel_fields; field; field = field->fld_next)
+			{
+				DEV_BLKCHK(field, dsql_type_fld);
+
+				NestConst<ValueExprNode> select_item = nullptr;
+
+				if (!hide_using || context->getImplicitJoinField(field->fld_name, select_item))
+				{
+					if (!select_item)
+					{
+						if (context->ctx_flags & CTX_null)
+							select_item = NullNode::instance();
+						else
+							select_item = MAKE_field(context, field, nullptr);
 					}
 
 					list->add(select_item);
@@ -1802,10 +1838,24 @@ RecordSourceNode* PASS1_relation(DsqlCompilerScratch* dsqlScratch, RecordSourceN
 
 	if (context->ctx_relation)
 	{
-		const auto relNode = FB_NEW_POOL(*tdbb->getDefaultPool()) RelationSourceNode(
-			*tdbb->getDefaultPool(), context->ctx_relation->rel_name);
-		relNode->dsqlContext = context;
-		return relNode;
+		if (context->ctx_relation->rel_flags & REL_ltt_declared)
+		{
+			const auto localTableNode = FB_NEW_POOL(*tdbb->getDefaultPool()) LocalTableSourceNode(
+				*tdbb->getDefaultPool());
+			localTableNode->dsqlContext = context;
+			localTableNode->outerDecl = context->ctx_local_table_outer;
+			localTableNode->tableNumber = context->ctx_local_table_outer ?
+				dsqlScratch->getOuterLocalTableNumber(context->ctx_relation->rel_local_table_number.value()) :
+				context->ctx_relation->rel_local_table_number.value();
+			return localTableNode;
+		}
+		else
+		{
+			const auto relNode = FB_NEW_POOL(*tdbb->getDefaultPool()) RelationSourceNode(
+				*tdbb->getDefaultPool(), context->ctx_relation->rel_name);
+			relNode->dsqlContext = context;
+			return relNode;
+		}
 	}
 	else if (context->ctx_procedure)
 	{
@@ -2907,15 +2957,32 @@ static void pass1_union_auto_cast(DsqlCompilerScratch* dsqlScratch, ExprNode* in
 					// the necessary nodes.
 					castNode->setDsqlDesc(desc);
 
-					if ((aliasNode = nodeAs<DsqlAliasNode>(select_item)))
+					// Don't modify the select_item in place, as the original node may be
+					// shared by several select items (e.g. a recursive CTE column
+					// referenced more than once) and must stay intact. Create a shallow
+					// copy of the wrapper and attach the cast to it.
+					// NB: dsqlPass() must not be used for copying here. The underlying
+					// value is already resolved, so passing it again would re-resolve
+					// fields (and rdb$db_key) in the current, wrong scope.
+
+					if (auto orgAliasNode = nodeAs<DsqlAliasNode>(select_item))
 					{
+						aliasNode = FB_NEW_POOL(*tdbb->getDefaultPool()) DsqlAliasNode(
+							*tdbb->getDefaultPool(), orgAliasNode->name, NULL);
+						aliasNode->implicitJoin = orgAliasNode->implicitJoin;
 						aliasNode->value = castNode;
 						aliasNode->setDsqlDesc(desc);
+						list->items[position] = aliasNode;
 					}
-					else if ((derivedField = nodeAs<DerivedFieldNode>(select_item)))
+					else if (auto orgDerivedField = nodeAs<DerivedFieldNode>(select_item))
 					{
+						derivedField = FB_NEW_POOL(*tdbb->getDefaultPool()) DerivedFieldNode(
+							*tdbb->getDefaultPool(), orgDerivedField->name,
+							orgDerivedField->scope, NULL);
+						derivedField->context = orgDerivedField->context;
 						derivedField->value = castNode;
 						derivedField->setDsqlDesc(desc);
+						list->items[position] = derivedField;
 					}
 					else
 					{
@@ -3034,7 +3101,11 @@ static void remap_streams_to_parent_context(ExprNode* input, dsql_ctx* parent_co
 		DEV_BLKCHK(tableValueFunctionNode->dsqlContext, dsql_type_ctx);
 		tableValueFunctionNode->dsqlContext->ctx_parent = parent_context;
 	}
-	//// TODO: LocalTableSourceNode
+	else if (auto localTableNode = nodeAs<LocalTableSourceNode>(input))
+	{
+		DEV_BLKCHK(localTableNode->dsqlContext, dsql_type_ctx);
+		localTableNode->dsqlContext->ctx_parent = parent_context;
+	}
 	else if (auto rseNode = nodeAs<RseNode>(input))
 		remap_streams_to_parent_context(rseNode->dsqlStreams, parent_context);
 	else if (auto unionNode = nodeAs<UnionSourceNode>(input))
