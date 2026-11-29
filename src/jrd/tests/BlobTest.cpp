@@ -61,6 +61,8 @@ std::string readBlob(Jrd::bid id)
 	buffer.resize(blob->blb_length, '\0');
 	const ULONG readLength = blob->BLB_get_data(JRD_get_thread_data(), (UCHAR*)buffer.data(), blob->blb_length, true);
 
+	blob->BLB_close(tdbb);
+
 	return buffer;
 }
 
@@ -336,11 +338,6 @@ BOOST_FIXTURE_TEST_CASE(Level2WriteTest, EngineHolder, * boost::unit_test::disab
 		}
 	}
 }
-
-BOOST_AUTO_TEST_SUITE_END()	// BlobModificationTest
-
-BOOST_AUTO_TEST_SUITE(BlobModificationTests)
-
 
 BOOST_FIXTURE_TEST_CASE(Level0ReadTest, EngineHolder)
 {

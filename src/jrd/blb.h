@@ -141,12 +141,12 @@ public:
 	}
 
 	// Read from specified position
-	FB_SIZE_T read(thread_db* tdbb, const offset_t position, void* buffer, const ULONG length);
+	FB_SIZE_T read(thread_db* tdbb, const SLONG position, void* buffer, const ULONG length);
 
 	// Write data at any position in a temporary (new) blob
 	// The position of the new buffer must start inside the blob range, but its length may extend beyond it
 	// Existing data will be overwritten
-	void write(thread_db* tdbb, const offset_t position, const void* buffer, ULONG length);
+	void write(thread_db* tdbb, const SLONG position, const void* buffer, ULONG length);
 
 private:
 	static blb* allocate_blob(thread_db*, jrd_tra*);
@@ -173,6 +173,12 @@ private:
 			ERR_post(Firebird::Arg::Gds(isc_blob_write_after_the_end) <<
 				Firebird::Arg::Int64(position) << Firebird::Arg::Int64(blb_length));
 		}
+
+		if (!(blb_flags & BLB_stream))
+			ERR_post(Arg::Gds(isc_bad_segstr_type));
+
+		if (blb_filter)
+			ERR_post(Arg::Gds(isc_seek_for_filter));
 
 		const offset_t end = position + length;
 		if (end <= blb_length)

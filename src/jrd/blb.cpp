@@ -97,7 +97,7 @@ class DataModifyHelper
 {
 public:
 	DataModifyHelper(const offset_t position, const void* buffer, const ULONG length,
-		const USHORT dataPageSize, const USHORT maxDataPagesNumber)
+		const USHORT dataPageSize)
 		: m_newData(buffer), m_newLength(length),
 		  m_dataPageSize(dataPageSize)
 	{
@@ -2205,7 +2205,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 
 	const auto numberOfUsedDataPages = position / dataPageSize;
 
-	DataModifyHelper helper(position, buffer, length, dataPageSize, maxDataPagesNumber);
+	DataModifyHelper helper(position, buffer, length, dataPageSize);
 	blob_page* page = nullptr;
 
 	WIN window(blb_pg_space_id, -1);
@@ -2230,7 +2230,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 		fb_assert(blb_pages);
 
 		const auto dataPageId = numberOfUsedDataPages;
-		fb_assert(dataPageId < maxDataPagesNumber);
+		fb_assert(dataPageId < blb_pages->count());
 
 		// Update data on pages one by one
 		PageIterator dataPagesIt(dataPageId, *blb_pages);
@@ -2268,6 +2268,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 		{
 			if (!pointerPagesIt.hasPages()) // The last data is in the blb_buffer
 			{
+				page = reinterpret_cast<blob_page*>(getBuffer());
 				helper.replaceInPage(page);
 				fb_assert(helper.getWrittenLength() == length);
 				return;
@@ -2275,7 +2276,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 
 			// Get pointer page
 			window.win_page = pointerPagesIt.getNextPageId();
-			page = reinterpret_cast<blob_page*>(CCH_FETCH(tdbb, &window, LCK_write, pag_blob));
+			page = reinterpret_cast<blob_page*>(CCH_FETCH(tdbb, &window, LCK_read, pag_blob));
 
 			// Get data pages one by one and update
 			const ULONG numberOfDataPages = page->blp_length / sizeof(ULONG);
@@ -3389,14 +3390,14 @@ void blb::BLB_cancel()
 	BLB_cancel(JRD_get_thread_data());
 }
 
-FB_SIZE_T blb::read(thread_db* tdbb, const offset_t position, void* buffer, const ULONG length)
+FB_SIZE_T blb::read(thread_db* tdbb, const SLONG position, void* buffer, const ULONG length)
 {
 	// Mode SEEK_SET - from start
 	BLB_lseek(0, position);
 	return BLB_get_data(tdbb, reinterpret_cast<UCHAR*>(buffer), length, false);
 }
 
-void blb::write(thread_db* tdbb, const offset_t position, const void* buffer, ULONG length)
+void blb::write(thread_db* tdbb, const SLONG position, const void* buffer, ULONG length)
 {
 	verifyBlobModifiable(blb_flags);
 

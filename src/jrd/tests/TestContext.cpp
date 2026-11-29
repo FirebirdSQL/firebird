@@ -92,12 +92,10 @@ TestContextHolder::TestContextHolder() :
 	m_tdbb->getRequest()->setGmtTimeStamp(ts);
 
 	tdbb = JRD_get_thread_data();
-	storage->getAttachment()->getHandle()->att_use_count++;
 }
 
 TestContextHolder::~TestContextHolder()
 {
 	m_tdbb->setRequest(nullptr);
 	m_tdbb->setTransaction(nullptr);
-	storage->getAttachment()->getHandle()->att_use_count--;
 }
