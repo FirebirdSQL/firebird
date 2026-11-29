@@ -1899,6 +1899,9 @@ void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool, bool keepAct
 			rpb->rpb_page, rpb->rpb_line, rpb->rpb_transaction_nr, rpb->rpb_flags,
 			rpb->rpb_b_page, rpb->rpb_b_line, rpb->rpb_f_page, rpb->rpb_f_line);
 #endif
+		if (keepActive)
+			CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
+
 		BUGCHECK(183);			// msg 183 wrong record length
 	}
 
