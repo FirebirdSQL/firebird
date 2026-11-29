@@ -2257,7 +2257,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 	{
 		fb_assert(blb_level == 2);
 
-		// blb_pages constains pointer pages ID
+		// blb_pages contains pointer pages ID
 		// A pointer page constains a list of data page IDs
 
 		const ULONG pointerPageId = numberOfUsedDataPages / maxDataPagesNumber;	// Example: 100000 / 8000 = 12
@@ -2278,7 +2278,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 			page = reinterpret_cast<blob_page*>(CCH_FETCH(tdbb, &window, LCK_write, pag_blob));
 
 			// Get data pages one by one and update
-			const ULONG numberOfDataPages = page->blp_length / sizeof(page->blp_page);
+			const ULONG numberOfDataPages = page->blp_length / sizeof(ULONG);
 			PageIterator dataPagesIt(dataPageId, page->blp_page, numberOfDataPages);
 			while (dataPagesIt.hasPages() && helper.needWrite())
 			{

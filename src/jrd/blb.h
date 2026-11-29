@@ -40,7 +40,7 @@
 #include "../common/classes/ImplementHelper.h"
 #include "../common/dsc.h"
 #include "../jrd/Resources.h"
-#include "err_proto.h"
+#include "../jrd/err_proto.h"
 
 namespace Ods
 {
@@ -143,7 +143,7 @@ public:
 	// Read form specified position
 	FB_SIZE_T read(thread_db* tdbb, const offset_t position, void* buffer, const ULONG length);
 
-	// Write data at any position in a temporally (new) blob
+	// Write data at any position in a temporary (new) blob
 	// The position of the new buffer must start inside the blob range, but its length may extend beyond it
 	// Existing data will be overwritten
 	void write(thread_db* tdbb, const offset_t position, const void* buffer, ULONG length);
@@ -177,7 +177,7 @@ private:
 		const offset_t end = position + length;
 		if (end <= blb_length)
 		{
-			// Range is inside the current data, replace and report that no extra actions are requeued
+			// Range is inside the current data, replace and report that no extra actions are required
 			modifyData(tdbb, position, buffer, length);
 			return true;
 		}
