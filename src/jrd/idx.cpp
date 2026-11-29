@@ -326,8 +326,7 @@ public:
 
 		m_protectRelations.addRelation(m_creation.relation->getPermanent());
 
-		if (!lockWrites(transaction->getLockWait()))
-			status_exception::raise(Arg::Gds(isc_lock_timeout) << Arg::Str(m_creation.index_name.toQuotedString()));	// error message
+		lockWrites(transaction->getLockWait());
 
 		const auto dbb = m_tdbb->getDatabase();
 		const auto attachment = transaction->tra_attachment;
@@ -396,19 +395,20 @@ public:
 		m_tempRoot.clear();
 	}
 
-	bool lockWrites(SSHORT wait)
+	void lockWrites(SSHORT wait)
 	{
 		fb_assert(!m_locked);
 
 		ThreadStatusGuard guard(m_tdbb);
 
-		m_protectRelations.lock(wait);
+		m_protectRelations.lock(wait);	// throws on failure
 
 		m_locked = m_gcLock.acquire(wait);
 		if (!m_locked)
+		{
 			m_protectRelations.unlock();
-
-		return m_locked;
+			status_exception::raise(Arg::Gds(isc_lock_timeout) << Arg::Str(m_creation.index_name.toQuotedString()));	// error message
+		}
 	}
 
 	void unlockWrites()
@@ -428,9 +428,9 @@ public:
 };
 
 
-bool IndexCreation::lockWrites(SSHORT wait)
+void IndexCreation::lockWrites(SSHORT wait)
 {
-	return helper->lockWrites(wait);
+	helper->lockWrites(wait);
 }
 
 
