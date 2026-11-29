@@ -11882,11 +11882,9 @@ void DropRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 		const auto ltt = *lttIt;
 		checkLttNotInUse(tdbb, transaction, ltt);
 
-		// Post deferred work to handle the LTT deletion at commit time
-		DFW_post_work(transaction, dfw_delete_relation,
-			string(ltt->name.object.c_str()), ltt->name.schema, ltt->relationId);
-
-		// Register undo action with the savepoint before removing
+		// Register undo action with the savepoint before removing. The LTT's
+		// pages and relation are destroyed when this DROP is finalized (committed)
+		// or restored (rolled back) via the savepoint; no deferred work is needed.
 		transaction->tra_save_point->createLttAction(LttUndoItem::LTT_UNDO_DROP, name, ltt);
 
 		// Remove from in-memory storage (without deleting - ownership transferred to undo or already deleted)

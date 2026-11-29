@@ -425,10 +425,31 @@ void Savepoint::createLttAction(LttUndoItem::UndoType type, const QualifiedName&
 }
 
 
+static void cleanupLttInstance(thread_db* tdbb, LocalTemporaryTable* ltt)
+{
+	// Destroy a LocalTemporaryTable's engine relation and its temporary page space
+	// pages. Used whenever an LTT is finalized - dropped at commit, rolled back, or
+	// cancelled out by a savepoint merge.
+
+	if (!ltt->relation)
+		return;
+
+	fb_assert(ltt->relation->checkFlags(REL_temp_ltt));
+
+	const auto permanent = ltt->relation->getPermanent();
+	ltt->relation = nullptr;
+
+	permanent->cleanupPages(tdbb);
+
+	// cleanup() calls RelationPermanent::destroy() that releases the relation
+	// locks (partners and indices) before the permanent part is deleted.
+	Cached::Relation::cleanup(tdbb, permanent);
+}
+
+
 void Savepoint::cleanupTempData()
 {
-	// Find all temporary tables with DELETE ROWS action
-	// and release their undo data
+	// Find all temporary tables with DELETE ROWS action and release their undo data
 
 	for (VerbAction* action = m_actions; action; action = action->vct_next)
 	{
@@ -501,13 +522,7 @@ Savepoint* Savepoint::rollback(thread_db* tdbb, Savepoint* prior, bool preserveL
 					// LTT was created in this savepoint - remove it
 					if (const auto lttPtr = lttMap.get(item->name))
 					{
-						if ((*lttPtr)->relation)
-						{
-							auto relation = (*lttPtr)->relation;
-							auto permanent = relation->getPermanent();
-
-							permanent->rollback(tdbb);
-						}
+						cleanupLttInstance(tdbb, *lttPtr);
 
 						delete *lttPtr;
 						lttMap.remove(item->name);
@@ -520,8 +535,13 @@ Savepoint* Savepoint::rollback(thread_db* tdbb, Savepoint* prior, bool preserveL
 					// LTT was altered - restore original state
 					if (const auto lttPtr = lttMap.get(item->name))
 					{
-						if ((*lttPtr)->relation && (*lttPtr)->relation != item->original->relation)
+						const auto original = item->original.get();
+
+						if ((*lttPtr)->relation && (*lttPtr)->relation != original->relation)
+						{
+							// Get rid of the relation version created by the ALTER
 							(*lttPtr)->relation->getPermanent()->rollback(tdbb);
+						}
 
 						delete *lttPtr;
 						*lttPtr = item->original.release();
@@ -657,6 +677,8 @@ Savepoint* Savepoint::rollforward(thread_db* tdbb, Savepoint* prior)
 						if (parentItem->type == LttUndoItem::LTT_UNDO_CREATE)
 						{
 							// CREATE followed by DROP: they cancel out - remove both
+							// The DROP item owns the LTT; destroy its relation.
+							cleanupLttInstance(tdbb, item->original);
 							*parentItemPtr = parentItem->next;
 							delete parentItem;
 							delete item;
@@ -705,6 +727,13 @@ Savepoint* Savepoint::rollforward(thread_db* tdbb, Savepoint* prior)
 			{
 				const auto item = m_lttActions;
 				m_lttActions = item->next;
+
+				// A committed DROP finalizes the LTT; destroy its relation.
+				// CREATE items (original == nullptr) and ALTER items (original is a
+				// copy sharing the live permanent) must not be destroyed here.
+				if (item->type == LttUndoItem::LTT_UNDO_DROP)
+					cleanupLttInstance(tdbb, item->original);
+
 				delete item;
 			}
 		}

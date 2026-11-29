@@ -1182,14 +1182,17 @@ public:
 	RelationPages* getPages(ULONG pageSpaceId);
 	RelationPages* getAttPages(thread_db* tdbb, RelationPages::InstanceId instanceId);
 	RelationPages* getTempPages(thread_db* tdbb, RelationPages::InstanceId instanceId, bool allocPages);
-	bool deletePages(thread_db* tdbb, RelationPages* pages);
+	// Release the pages of a page set of a temporary relation. A page set is
+	// shared between its users, its pages go only with the last reference.
+	void deletePages(thread_db* tdbb, RelationPages* pages);
 
-	bool deletePages(thread_db* tdbb, RelationPages::InstanceId inst_id = MAX_TRA_NUMBER)
+	void deletePages(thread_db* tdbb, RelationPages::InstanceId inst_id = MAX_TRA_NUMBER)
 	{
-		return deletePages(tdbb, getTempPages(tdbb, inst_id, false));
+		deletePages(tdbb, getTempPages(tdbb, inst_id, false));
 	}
 
 	void freePages(thread_db* tdbb);
+	void cleanupPages(thread_db* tdbb);
 	void retainPages(thread_db* tdbb, TraNumber oldNumber, TraNumber newNumber);
 
 	bool fillPagesSnapshot(PagesSnapshot&, const bool attachmentOnly = false);
@@ -1209,6 +1212,10 @@ public:
 	typedef SharedReadVector<Format*, 16> Formats;
 
 private:
+	// Delete the pages of a single page set of this relation: the indices first,
+	// then the data pages. The page set itself is owned by the caller.
+	void deletePageSet(thread_db* tdbb, RelationPages* pages);
+
 	Formats rel_formats;				// Known record formats
 	Firebird::Mutex rel_formats_grow;	// Mutex to grow rel_formats
 
