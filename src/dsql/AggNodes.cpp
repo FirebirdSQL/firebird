@@ -3382,7 +3382,7 @@ private:
 		impure_value value;
 	};
 
-public:
+private:
 	// Memory limit of the queue. Above it, the queue is given up and the window aggregates again.
 	static constexpr FB_SIZE_T MAX_MEMORY = 4 * 1024 * 1024;
 
@@ -3402,7 +3402,7 @@ public:
 	void clear()
 	{
 		for (auto i = head; i < entries.getCount(); ++i)
-			delete entries[i].value.vlu_string;
+			releaseString(entries[i].value);
 
 		entries.clear();
 		head = 0;

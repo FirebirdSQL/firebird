@@ -599,12 +599,6 @@ WindowedStream::WindowStream::WindowStream(thread_db* tdbb, CompilerScratch* csb
 			m_supportsAggRemove = false;
 	}
 
-	if (m_supportsAggRemove)
-	{
-		for (auto& source : m_aggSources)
-			nodeAs<AggNode>(source.getObject())->prepareAggRemove(csb);
-	}
-
 	// With exclusion, records are removed from the aggregation in any order.
 	m_supportsExclusionRemove = m_aggSources.hasData() && m_exclusion != Exclusion::NO_OTHERS;
 
@@ -614,6 +608,12 @@ WindowedStream::WindowStream::WindowStream(thread_db* tdbb, CompilerScratch* csb
 
 		if (!aggNode->supportsAggRemove(true) || !aggNode->deterministic(tdbb))
 			m_supportsExclusionRemove = false;
+	}
+
+	if (m_supportsAggRemove || m_supportsExclusionRemove)
+	{
+		for (auto& source : m_aggSources)
+			nodeAs<AggNode>(source.getObject())->prepareAggRemove(csb);
 	}
 
 	// Peer groups are needed by RANGE and GROUPS frame bounds, by the pending range of frames without
@@ -896,19 +896,22 @@ bool WindowedStream::WindowStream::internalGetRecord(thread_db* tdbb) const
 	};
 
 	// Aggregate functions may give up aggRemove while aggregating, for example to limit memory usage.
-	bool supportsAggRemove = m_supportsAggRemove;
+	bool aggRemoveAvailable = m_supportsAggRemove || m_supportsExclusionRemove;
 
-	if (supportsAggRemove)
+	if (aggRemoveAvailable)
 	{
 		for (const auto source : m_aggSources)
 		{
 			if (!nodeAs<AggNode>(source)->isAggRemoveAvailable(request))
 			{
-				supportsAggRemove = false;
+				aggRemoveAvailable = false;
 				break;
 			}
 		}
 	}
+
+	const bool supportsAggRemove = m_supportsAggRemove && aggRemoveAvailable;
+	const bool supportsExclusionRemove = m_supportsExclusionRemove && aggRemoveAvailable;
 
 	if (!m_needsFrame)
 	{
@@ -1109,7 +1112,7 @@ bool WindowedStream::WindowStream::internalGetRecord(thread_db* tdbb) const
 			{
 				bool aggregated = false;
 
-				if (m_supportsExclusionRemove && lastWindow.isValid() &&
+				if (supportsExclusionRemove && lastWindow.isValid() &&
 					lastWindow.startPosition >= impure->partitionBlock.startPosition)
 				{
 					// Remove the records that are not in the window anymore or became excluded, and add the

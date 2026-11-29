@@ -64,7 +64,7 @@ private:
 	void reserveCache(thread_db* tdbb);
 	void releaseCache();
 	void flush();
-	bool isSequentialRead(offset_t chunkStart);
+	bool isSequentialRead(offset_t chunkStart) const;
 
 private:
 	// Size of the chunk of records read at once when they are not in memory.

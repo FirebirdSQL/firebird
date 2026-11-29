@@ -165,7 +165,7 @@ bool RecordBuffer::fetch(offset_t position, Record* to_record)
 // The read looks sequential when the chunk is the same as or next to a cached chunk, or to a chunk
 // of a record recently read alone. Checking several chunks handles the interleaved sequential reads
 // of the window frame start, frame end and current record.
-bool RecordBuffer::isSequentialRead(offset_t chunkStart)
+bool RecordBuffer::isSequentialRead(offset_t chunkStart) const
 {
 	const auto isNear = [&](offset_t start)
 	{
