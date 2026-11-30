@@ -839,11 +839,10 @@ struct header_page
 	UCHAR hdr_backup_mode;
 	UCHAR hdr_shutdown_mode;
 	UCHAR hdr_replica_mode;
-	TEXT hdr_crypt_plugin[38];			// Name of plugin used to crypt this DB
-	UCHAR hdr_data[1];					// Misc data
+	UCHAR hdr_data[7];					// Misc data
 };
 
-static_assert(sizeof(struct header_page) == 152, "struct header_page size mismatch");
+static_assert(sizeof(struct header_page) == 120, "struct header_page size mismatch");
 static_assert(std::has_unique_object_representations_v<header_page>, "struct header_page has padding");
 static_assert(offsetof(struct header_page, hdr_header) == 0, "hdr_header offset mismatch");
 static_assert(offsetof(struct header_page, hdr_page_size) == 16, "hdr_page_size offset mismatch");
@@ -866,8 +865,7 @@ static_assert(offsetof(struct header_page, hdr_flags) == 108, "hdr_flags offset 
 static_assert(offsetof(struct header_page, hdr_backup_mode) == 110, "hdr_backup_mode offset mismatch");
 static_assert(offsetof(struct header_page, hdr_shutdown_mode) == 111, "hdr_shutdown_mode offset mismatch");
 static_assert(offsetof(struct header_page, hdr_replica_mode) == 112, "hdr_replica_mode offset mismatch");
-static_assert(offsetof(struct header_page, hdr_crypt_plugin) == 113, "hdr_crypt_plugin offset mismatch");
-static_assert(offsetof(struct header_page, hdr_data) == 151, "hdr_data offset mismatch");
+static_assert(offsetof(struct header_page, hdr_data) == 113, "hdr_data offset mismatch");
 
 static_assert(sizeof(header_page::hdr_guid) == Firebird::Guid::SIZE, "hdr_guid size mismatch");
 
@@ -891,7 +889,8 @@ inline constexpr UCHAR HDR_crypt_key			= 8;	// Name of a key used to crypt datab
 inline constexpr UCHAR HDR_crypt_hash			= 9;	// Validator of key correctness
 //inline constexpr UCHAR HDR_db_guid			= 10;	// Database GUID
 inline constexpr UCHAR HDR_repl_seq				= 11;	// Replication changelog sequence
-inline constexpr UCHAR HDR_max					= 11;	// Maximum HDR_clump value
+inline constexpr UCHAR HDR_crypt_plugin_name	= 12;	// Name of plugin used to crypt database
+inline constexpr UCHAR HDR_max					= 12;	// Maximum HDR_clump value
 
 // Header page flags
 

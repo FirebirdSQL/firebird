@@ -143,13 +143,6 @@ void PPG_print_header(const header_page* header, bool nocreation, Firebird::Util
 			uSvc->printf(false, "crypt process");
 		}
 
-		if (flags & (hdr_encrypted | hdr_crypt_process))
-		{
-			if (count++)
-				uSvc->printf(false, ", ");
-			uSvc->printf(false, "plugin %s", header->hdr_crypt_plugin);
-		}
-
 		if (flags & hdr_read_only)
 		{
 			if (count++)
@@ -273,6 +266,10 @@ void PPG_print_header(const header_page* header, bool nocreation, Firebird::Util
 			uSvc->printf(false, "\tReplication sequence:\t%" UQUADFORMAT"\n", sequence);
 			break;
 		}
+
+		case HDR_crypt_plugin_name:
+			uSvc->printf(false, "\tEncryption plugin name:\t%*.*s\n", p[1], p[1], p + 2);
+			break;
 
 		default:
 			if (*p > HDR_max)
