@@ -238,6 +238,10 @@ public:
 
 	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
 		DdlTriggerWhen when, int action, const QualifiedName& objectName,
+		const QualifiedName& oldNewObjectName, const Firebird::string* sqlText);
+
+	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
+		DdlTriggerWhen when, int action, const QualifiedName& objectName,
 		const QualifiedName& oldNewObjectName, const Firebird::string& sqlText);
 
 	// Update RDB$FIELDS received by reference.
