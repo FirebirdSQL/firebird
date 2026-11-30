@@ -935,7 +935,7 @@ void DdlNode::storePrivileges(thread_db* tdbb, jrd_tra* transaction,
 }
 
 void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTriggerWhen when,
-	int action, const MetaName& objectName, const MetaName& oldNewObjectName, const string& sqlText)
+	int action, const MetaName& objectName, const MetaName& oldNewObjectName, const string* sqlText)
 {
 	Attachment* const attachment = transaction->tra_attachment;
 
@@ -948,7 +948,9 @@ void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTrigge
 	context.eventType = DDL_TRIGGER_ACTION_NAMES[action][0];
 	context.objectType = DDL_TRIGGER_ACTION_NAMES[action][1];
 	context.objectName = objectName;
-	context.sqlText = sqlText;
+
+	if (sqlText)
+		context.sqlText = *sqlText;
 
 	if (oldNewObjectName.hasData())
 	{
@@ -964,12 +966,18 @@ void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTrigge
 	savePoint.release();	// everything is ok
 }
 
+void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTriggerWhen when,
+	int action, const MetaName& objectName, const MetaName& oldNewObjectName, const string& sqlText)
+{
+	executeDdlTrigger(tdbb, transaction, when, action, objectName, oldNewObjectName, &sqlText);
+}
+
 void DdlNode::executeDdlTrigger(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 	jrd_tra* transaction, DdlTriggerWhen when, int action, const MetaName& objectName,
 	const MetaName& oldNewObjectName)
 {
 	executeDdlTrigger(tdbb, transaction, when, action, objectName, oldNewObjectName,
-		*dsqlScratch->getStatement()->getSqlText());
+		dsqlScratch->getStatement()->getSqlText());
 }
 
 void DdlNode::storeGlobalField(thread_db* tdbb, jrd_tra* transaction, MetaName& name,
