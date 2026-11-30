@@ -85,6 +85,73 @@ namespace
 		HalfStaticArray<USHORT, OPT_STATIC_ITEMS> m_flags;
 	};
 
+	// Check whether a source of a join that is a candidate for the outer join
+	// conversion is expected to produce a separate RSB.
+	// Such a source forms a river of its own and is not reordered by cost together with
+	// the plain relations of the join (see Optimizer::compile()), which often results in
+	// a worse plan than the one chosen for an outer join.
+	//
+	// Note that this check is done before views are expanded and nested RSEs are merged
+	// into the parent, therefore the node types seen here may not match the final state
+	// seen by the optimizer. Hence use the same criteria as the corresponding
+	// pass1Source() implementations (see RseNode::isMergeableJoin()) and assume the
+	// parent RSE to be an inner join, as it's going to be after the join conversion.
+	static bool ignoreJoinReorder(const RecordSourceNode* source)
+	{
+		fb_assert(source);
+
+		if (const auto rse = nodeAs<RseNode>(source))
+		{
+			// A join RSE is either merged into the parent join (when both are inner
+			// ones) or keeps its join structure inside it (when it's an outer join).
+			// Either way the sources of the nested join end up in the same join, so
+			// check them instead of the RSE itself. An RSE with its own clauses is
+			// compiled as a separate record source.
+
+			if (rse->isMergeableJoin())
+			{
+				for (const auto sub : rse->rse_relations)
+				{
+					if (ignoreJoinReorder(sub))
+						return true;
+				}
+
+				return false;
+			}
+
+			return true;
+		}
+
+		if (const auto relation = nodeAs<RelationSourceNode>(source))
+		{
+			const auto viewRse = relation->relation ? relation->relation->rel_view_rse : nullptr;
+			if (!viewRse)
+				return false;		// a plain relation
+
+			// A view is expanded into the parent RSE only when it's a simple one,
+			// otherwise the whole view RSE is copied and becomes a separate source.
+			// Note that the parent is assumed to be an inner join here, as it's going
+			// to be after the conversion (see RelationSourceNode::pass1Source).
+
+			return ignoreJoinReorder(viewRse);
+		}
+
+		// Aggregates, unions, windows, procedures and local tables always produce an RSB
+
+		switch (source->getType())
+		{
+			case RecordSourceNode::TYPE_AGGREGATE_SOURCE:
+			case RecordSourceNode::TYPE_UNION:
+			case RecordSourceNode::TYPE_WINDOW:
+			case RecordSourceNode::TYPE_PROCEDURE:
+			case RecordSourceNode::TYPE_LOCAL_TABLE:
+				return true;
+
+			default:
+				return false;
+		}
+	}
+
 	// Search through the list of ANDed booleans to find comparisons
 	// referring streams of the parent select expression.
 	// Extract those booleans and return them to the caller.
@@ -985,8 +1052,7 @@ void RelationSourceNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseN
 	// 2) If it's part of an outer join.
 
 	if (!rse->isInnerJoin() || // !viewRse->isInnerJoin() || ???
-		viewRse->rse_sorted || viewRse->rse_projection || viewRse->rse_first ||
-		viewRse->rse_skip || viewRse->rse_plan)
+		viewRse->hasOwnClauses())
 	{
 		NodeCopier copier(csb->csb_pool, csb, map);
 		RseNode* copy = viewRse->copy(tdbb, copier);
@@ -3182,6 +3248,8 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 		StreamList streams;
 
 		// First check the left stream of the full outer join
+		bool convertLeftStream = false;
+
 		if (isFullJoin())
 		{
 			rse1->computeRseStreams(streams);
@@ -3190,13 +3258,15 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 			{
 				if (boolean && boolean->ignoreNulls(streams))
 				{
-					rse_jointype = blr_left;
+					convertLeftStream = true;
 					break;
 				}
 			}
 		}
 
 		// Then check the right stream of both left and full outer joins
+		bool convertRightStream = false;
+
 		streams.clear();
 		rse2->computeRseStreams(streams);
 
@@ -3204,18 +3274,64 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 		{
 			if (boolean && boolean->ignoreNulls(streams))
 			{
+				convertRightStream = true;
+				break;
+			}
+		}
+
+		if (convertLeftStream || convertRightStream)
+		{
+			USHORT newJointype = rse_jointype;
+			bool swap = false;
+
+			if (convertRightStream)
+			{
 				if (isFullJoin())
 				{
-					// We should transform FULL join to RIGHT join,
-					// but as we don't allow them inside the engine
-					// just swap the sides and insist it's LEFT join
-					std::swap(rse_relations[0], rse_relations[1]);
-					rse_jointype = blr_left;
+					if (convertLeftStream)
+					{
+						// Both outer streams are filtered, hence the FULL join
+						// can be transformed into an INNER one
+						newJointype = blr_inner;
+					}
+					else
+					{
+						// We should transform FULL join to RIGHT join,
+						// but as we don't allow them inside the engine
+						// just swap the sides and insist it's LEFT join
+						newJointype = blr_left;
+						swap = true;
+					}
 				}
 				else
-					rse_jointype = blr_inner;
+					newJointype = blr_inner;
+			}
+			else
+			{
+				// Only the left stream of a FULL join is filtered
+				newJointype = blr_left;
+			}
 
-				break;
+			// Converting an outer join into an inner one also changes the way the sources
+			// are compiled: views get expanded and inner join RSEs get merged into this RSE,
+			// while any other complex source becomes a river that is not reordered by cost
+			// together with the plain relations of the join. That tends to produce a worse
+			// plan than the original outer join, hence don't convert when the join has both
+			// kinds of sources. When all sources produce an RSB there is nothing to reorder:
+			// the optimizer still chooses between a hash and a loop join taking into account
+			// the interdependencies between the RSB's, so the conversion is done here.
+			// Conversions that keep the join outer (FULL -> LEFT) do not affect the sources
+			// in any case.
+
+			const bool ownRsb1 = ignoreJoinReorder(rse1);
+			const bool ownRsb2 = ignoreJoinReorder(rse2);
+
+			if (newJointype != blr_inner || ownRsb1 == ownRsb2)
+			{
+				if (swap)
+					std::swap(rse_relations[0], rse_relations[1]);
+
+				rse_jointype = newJointype;
 			}
 		}
 	}
@@ -3228,10 +3344,7 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 	// where we are just trying to inner join more than 2 streams. If possible,
 	// try to flatten the tree out before we go any further.
 
-	if (!isLateral() &&
-		rse->isInnerJoin() && isInnerJoin() &&
-		!rse_sorted && !rse_projection &&
-		!rse_first && !rse_skip && !rse_plan)
+	if (rse->isInnerJoin() && isInnerJoin() && isMergeableJoin())
 	{
 		for (auto sub : rse_relations)
 			processSource(tdbb, csb, rse, sub, boolean, stack);
