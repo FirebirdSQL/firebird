@@ -9,7 +9,7 @@ BuildType=V
 MajorVer=5
 MinorVer=0
 RevNo=5
-BuildNum=2001
+BuildNum=2002
 
 NowAt=`pwd`
 cd `dirname $0`
