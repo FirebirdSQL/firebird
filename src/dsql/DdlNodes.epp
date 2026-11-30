@@ -1061,7 +1061,7 @@ void DdlNode::deletePrivilegesByRelName(thread_db* tdbb, jrd_tra* transaction,
 }
 
 void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTriggerWhen when,
-	int action, const QualifiedName& objectName, const QualifiedName& oldNewObjectName, const string& sqlText)
+	int action, const QualifiedName& objectName, const QualifiedName& oldNewObjectName, const string* sqlText)
 {
 	Attachment* const attachment = transaction->tra_attachment;
 
@@ -1074,7 +1074,9 @@ void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTrigge
 	context.eventType = DDL_TRIGGER_ACTION_NAMES[action][0];
 	context.objectType = DDL_TRIGGER_ACTION_NAMES[action][1];
 	context.objectName = objectName;
-	context.sqlText = sqlText;
+
+	if (sqlText)
+		context.sqlText = *sqlText;
 
 	if (oldNewObjectName.object.hasData())
 	{
@@ -1090,12 +1092,18 @@ void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTrigge
 	savePoint.release();	// everything is ok
 }
 
+void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTriggerWhen when,
+	int action, const QualifiedName& objectName, const QualifiedName& oldNewObjectName, const string& sqlText)
+{
+	executeDdlTrigger(tdbb, transaction, when, action, objectName, oldNewObjectName, &sqlText);
+}
+
 void DdlNode::executeDdlTrigger(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 	jrd_tra* transaction, DdlTriggerWhen when, int action, const QualifiedName& objectName,
 	const QualifiedName& oldNewObjectName)
 {
 	executeDdlTrigger(tdbb, transaction, when, action, objectName, oldNewObjectName,
-		*dsqlScratch->getDsqlStatement()->getSqlText());
+		dsqlScratch->getDsqlStatement()->getSqlText());
 }
 
 void DdlNode::storeGlobalField(thread_db* tdbb, jrd_tra* transaction, QualifiedName& name,
@@ -2342,7 +2350,7 @@ bool CreateAlterFunctionNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch*
 		// Get all comments and defaults from the old parameter list
 
 		CollectedParameterMap collectedParameters;
-		collectParameters(tdbb, collectedParameters);
+		collectParameters(tdbb, collectedParameters, transaction);
 
 		// Delete all old arguments ...
 
@@ -2741,12 +2749,11 @@ void CreateAlterFunctionNode::compile(thread_db* tdbb, DsqlCompilerScratch* dsql
 	invalid = false;
 }
 
-void CreateAlterFunctionNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items)
+void CreateAlterFunctionNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items, jrd_tra* transaction)
 {
 	AutoRequest requestHandle;
-	auto* metaTransaction = tdbb->getAttachment()->getMetaTransaction(tdbb);
 
-	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE metaTransaction)
+	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE transaction)
 		ARG IN RDB$FUNCTION_ARGUMENTS
 		WITH ARG.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 ARG.RDB$FUNCTION_NAME EQ name.object.c_str() AND
@@ -3358,7 +3365,7 @@ bool CreateAlterProcedureNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch
 		// Get all comments and defaults from the old parameter list
 
 		CollectedParameterMap collectedParameters;
-		collectParameters(tdbb, collectedParameters);
+		collectParameters(tdbb, collectedParameters, transaction);
 
 		// Delete all old input and output parameters ...
 
@@ -3715,12 +3722,11 @@ void CreateAlterProcedureNode::compile(thread_db* /*tdbb*/, DsqlCompilerScratch*
 	invalid = false;
 }
 
-void CreateAlterProcedureNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items)
+void CreateAlterProcedureNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items, jrd_tra* transaction)
 {
 	AutoRequest requestHandle;
-	auto* metaTransaction = tdbb->getAttachment()->getMetaTransaction(tdbb);
 
-	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE metaTransaction)
+	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE transaction)
 		PRM IN RDB$PROCEDURE_PARAMETERS
 		WITH PRM.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 PRM.RDB$PROCEDURE_NAME EQ name.object.c_str() AND
@@ -6497,7 +6503,7 @@ bool CreateAlterSequenceNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch*
 
 			// Perhaps it's better to move this to DFW?
 			if (newStep != oldStep)
-				MET_update_generator_increment(tdbb, id, newStep);
+				MET_update_generator_increment(tdbb, id, newStep, transaction);
 		}
 
 		transaction->getGenIdCache()->put(id, val);
@@ -9964,6 +9970,13 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 
 		if (tempFlag != REL_temp_ltt)
 			executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_AFTER, DDL_TRIGGER_CREATE_TABLE, name, {});
+
+		// Update DSQL cache
+		METD_drop_relation(transaction, name);
+
+		// Fill the table inside the guarded block, so a failure here cleans up the new relation
+		if (withData)
+			executeInsert(tdbb, dsqlScratch, transaction);
 	}
 	catch (const Exception&)
 	{
@@ -9989,12 +10002,6 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 
 		throw;
 	}
-
-	// Update DSQL cache
-	METD_drop_relation(transaction, name);
-
-	if (withData)
-		executeInsert(tdbb, dsqlScratch, transaction);
 
 	savePoint.release();	// everything is ok
 }
@@ -10933,7 +10940,7 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 
 			fb_assert(newPages->getPageSpaceId() == pageSpaceId.value());
 			fb_assert(newPages->getPageSpaceId() != orgPages->getPageSpaceId());
-			newPages->reset(pageSpaceId.value());
+			newPages->reset(tdbb, pageSpaceId.value());
 
 			// Protect relation from modification to create a consistent table copy.
 			// The lock is held until the transaction end.
@@ -11203,7 +11210,7 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 						}
 
 						MET_update_generator_increment(tdbb, id,
-							clause->identityOptions->increment.value());
+							clause->identityOptions->increment.value(), transaction);
 					}
 
 					dsc schemaDesc, nameDesc;
