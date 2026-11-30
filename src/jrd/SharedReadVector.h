@@ -38,6 +38,8 @@
 #include "../common/classes/array.h"
 #include "fb_blk.h"
 
+#include <atomic>
+
 namespace Jrd {
 
 template <typename T, FB_SIZE_T CAP>
@@ -51,9 +53,19 @@ public:
 			: count(0), capacity(size)
 		{ }
 
-	// TODO: protect increment of count with barrier.
-		FB_SIZE_T count, capacity;
+		// Count is published with a release store so that the data[] slots
+		// made visible by it are visible to the reader as well; readers load
+		// it with acquire. Only the single modifying thread stores it, and
+		// that thread uses the relaxed wc() view for its own bookkeeping.
+		std::atomic<FB_SIZE_T> count;
+		FB_SIZE_T capacity;
 		T data[1];
+
+		// count as seen by the modifying thread
+		FB_SIZE_T wc() const
+		{
+			return count.load(std::memory_order_relaxed);
+		}
 
 	public:
 		static Generation* create(FB_SIZE_T cap)
@@ -68,7 +80,7 @@ public:
 
 		FB_SIZE_T getCount() const
 		{
-			return count;
+			return count.load(std::memory_order_acquire);
 		}
 
 		FB_SIZE_T getCapacity() const
@@ -83,41 +95,46 @@ public:
 
 		T* end()
 		{
-			return &data[count];
+			return &data[getCount()];
 		}
 
 		const T& value(FB_SIZE_T i) const
 		{
-			fb_assert(i < count);
+			fb_assert(i < getCount());
 			return data[i];
 		}
 
 		T& value(FB_SIZE_T i)
 		{
-			fb_assert(i < count);
+			fb_assert(i < getCount());
 			return data[i];
 		}
 
 		bool hasSpace(FB_SIZE_T needs = 1) const
 		{
-			return count + needs <= capacity;
+			return wc() + needs <= capacity;
 		}
 
 		bool add(const T& value)
 		{
 			if (!hasSpace())
 				return false;
-			data[count] = value;
-			++count; // don't update the count before the assignment due to possible races with concurrent readers
+			const FB_SIZE_T c = wc();
+			data[c] = value;
+			// don't update the count before the assignment due to possible
+			// races with concurrent readers
+			count.store(c + 1, std::memory_order_release);
 			return true;
 		}
 
 		bool add(const Generation* from)
 		{
-			if (!hasSpace(from->count))
+			const FB_SIZE_T fromCount = from->getCount();
+			if (!hasSpace(fromCount))
 				return false;
-			memcpy(&data[count], from->data, from->count * sizeof(T));
-			count += from->count;
+			const FB_SIZE_T c = wc();
+			memcpy(&data[c], from->data, fromCount * sizeof(T));
+			count.store(c + fromCount, std::memory_order_release);
 			return true;
 		}
 
@@ -125,32 +142,35 @@ public:
 		{
 			if (!hasSpace())
 				return nullptr;
-			return &data[count];
+			return &data[wc()];
 		}
 
 		void addComplete()
 		{
-			++count;
+			count.store(wc() + 1, std::memory_order_release);
 		}
 
 		void truncate(const T& notValue)
 		{
-			while (count && data[count - 1] == notValue)
-				count--;
+			FB_SIZE_T c = wc();
+			while (c && data[c - 1] == notValue)
+				c--;
+			count.store(c, std::memory_order_release);
 		}
 
 		void clear()
 		{
-			count = 0;
+			count.store(0, std::memory_order_release);
 		}
 
 		void grow(const FB_SIZE_T newCount)
 		{
 			fb_assert(newCount <= capacity);
-			if (newCount > count)
+			const FB_SIZE_T c = wc();
+			if (newCount > c)
 			{
-				memset(data + count, 0, sizeof(T) * (newCount - count));
-				count = newCount;
+				memset(data + c, 0, sizeof(T) * (newCount - c));
+				count.store(newCount, std::memory_order_release);
 			}
 		}
 
