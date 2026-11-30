@@ -2874,7 +2874,7 @@ ScanResult jrd_prc::scan(thread_db* tdbb, ObjectBase::Flag flags)
 			if (paramArray.hasData() && paramArray[0])
 			{
 				Format* format = Format::newFormat(mdc->getPool(), getOutputFields().getCount());
-				prc_record_format = format;
+				setRecordFormat(format);
 				ULONG length = FLAG_BYTES(format->fmt_count);
 				Format::fmt_desc_iterator desc = format->fmt_desc.begin();
 				Array<NestConst<Parameter> >::iterator ptr, end;
