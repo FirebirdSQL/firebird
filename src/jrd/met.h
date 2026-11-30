@@ -160,6 +160,7 @@ public:
 private:
 	virtual ~jrd_prc() override
 	{
+		delete prc_record_format;
 		delete prc_external;
 	}
 

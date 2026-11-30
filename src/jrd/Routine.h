@@ -104,9 +104,7 @@ namespace Jrd
 		}
 
 	public:
-		virtual ~Routine()
-		{
-		}
+		virtual ~Routine();
 
 	public:
 		static Firebird::MsgMetadata* createMetadata(

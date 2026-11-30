@@ -44,6 +44,22 @@ RoutinePermanent::RoutinePermanent(thread_db* tdbb, MemoryPool& p, MetaId metaId
 { }
 
 
+Routine::~Routine()
+{
+	// Parameter blocks are allocated in the pool of the routine, so they are released here.
+	// Note that the message formats are not owned by the routine: they are built by
+	// parseMessages() in the pool used for scanning the routine and dropped by releaseStatement().
+
+	for (auto& parameter : inputFields)
+		delete parameter.getObject();
+	inputFields.clear();
+
+	for (auto& parameter : outputFields)
+		delete parameter.getObject();
+	outputFields.clear();
+}
+
+
 // Create a MsgMetadata from a parameters array.
 MsgMetadata* Routine::createMetadata(const Array<NestConst<Parameter> >& parameters, bool isExtern)
 {

@@ -1286,6 +1286,7 @@ class jrd_rel final : public ObjectBase
 
 public:
 	jrd_rel(MemoryPool& p, Cached::Relation* r);
+	~jrd_rel();
 
 	MemoryPool* rel_pool;
 
