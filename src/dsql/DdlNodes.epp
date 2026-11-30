@@ -2350,7 +2350,7 @@ bool CreateAlterFunctionNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch*
 		// Get all comments and defaults from the old parameter list
 
 		CollectedParameterMap collectedParameters;
-		collectParameters(tdbb, collectedParameters);
+		collectParameters(tdbb, collectedParameters, transaction);
 
 		// Delete all old arguments ...
 
@@ -2749,12 +2749,11 @@ void CreateAlterFunctionNode::compile(thread_db* tdbb, DsqlCompilerScratch* dsql
 	invalid = false;
 }
 
-void CreateAlterFunctionNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items)
+void CreateAlterFunctionNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items, jrd_tra* transaction)
 {
 	AutoRequest requestHandle;
-	auto* metaTransaction = tdbb->getAttachment()->getMetaTransaction(tdbb);
 
-	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE metaTransaction)
+	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE transaction)
 		ARG IN RDB$FUNCTION_ARGUMENTS
 		WITH ARG.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 ARG.RDB$FUNCTION_NAME EQ name.object.c_str() AND
@@ -3366,7 +3365,7 @@ bool CreateAlterProcedureNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch
 		// Get all comments and defaults from the old parameter list
 
 		CollectedParameterMap collectedParameters;
-		collectParameters(tdbb, collectedParameters);
+		collectParameters(tdbb, collectedParameters, transaction);
 
 		// Delete all old input and output parameters ...
 
@@ -3723,12 +3722,11 @@ void CreateAlterProcedureNode::compile(thread_db* /*tdbb*/, DsqlCompilerScratch*
 	invalid = false;
 }
 
-void CreateAlterProcedureNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items)
+void CreateAlterProcedureNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items, jrd_tra* transaction)
 {
 	AutoRequest requestHandle;
-	auto* metaTransaction = tdbb->getAttachment()->getMetaTransaction(tdbb);
 
-	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE metaTransaction)
+	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE transaction)
 		PRM IN RDB$PROCEDURE_PARAMETERS
 		WITH PRM.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 PRM.RDB$PROCEDURE_NAME EQ name.object.c_str() AND
