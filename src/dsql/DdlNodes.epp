@@ -848,8 +848,12 @@ static void saveField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, const M
 	if (!relation)
 		return;
 
-	MemoryPool& p = relation->rel_flags & REL_new_relation ?
-		*tdbb->getDefaultPool() : dsqlScratch->getAttachment()->dbb_pool;
+	// Field blocks have to live as long as the relation they are linked into:
+	// the statement's pool for a relation that is not committed yet and
+	// the transaction's pool for a relation cached by METD_get_relation()
+
+	MemoryPool& p = (relation->rel_flags & REL_new_relation) ?
+		*tdbb->getDefaultPool() : dsqlScratch->getTransaction()->getPool();
 	dsql_fld* field = FB_NEW_POOL(p) dsql_fld(p);
 	field->fld_name = fieldName;
 	field->fld_next = relation->rel_fields;
@@ -876,8 +880,15 @@ static dsql_rel* saveRelation(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 		MemoryPool& pool = *tdbb->getDefaultPool();
 		relation = FB_NEW_POOL(pool) dsql_rel(pool);
 		relation->rel_name = relationName;
+
+		// The relation is not committed yet and lives in the statement's pool.
+		// Note, that REL_creating is cleared as soon as the bare relation is
+		// stored in the system tables, while the field blocks saved in it have
+		// to be allocated in the same pool as the relation itself.
+
+		relation->rel_flags = REL_new_relation;
 		if (!view)
-			relation->rel_flags = REL_creating;
+			relation->rel_flags |= REL_creating;
 	}
 
 	if (relation)
@@ -7422,8 +7433,10 @@ void RelationNode::defineField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 	{
 		if (!(relation->rel_flags & REL_new_relation))
 		{
-			dsql_fld* permField = FB_NEW_POOL(dsqlScratch->getAttachment()->dbb_pool) dsql_fld(
-				dsqlScratch->getAttachment()->dbb_pool);
+			// The relation is cached by METD_get_relation in the transaction's
+			// pool, so the copy of the field has to be allocated there as well.
+			MemoryPool& pool = dsqlScratch->getTransaction()->getPool();
+			dsql_fld* permField = FB_NEW_POOL(pool) dsql_fld(pool);
 
 			*permField = *field;
 			field = permField;
@@ -11016,8 +11029,10 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 	{
 		if (!(relation->rel_flags & REL_new_relation))
 		{
-			dsql_fld* permField = FB_NEW_POOL(dsqlScratch->getAttachment()->dbb_pool)
-				dsql_fld(dsqlScratch->getAttachment()->dbb_pool);
+			// The relation is cached by METD_get_relation in the transaction's
+			// pool, so the copy of the field has to be allocated there as well.
+			MemoryPool& pool = dsqlScratch->getTransaction()->getPool();
+			dsql_fld* permField = FB_NEW_POOL(pool) dsql_fld(pool);
 			*permField = *field;
 
 			field = permField;
