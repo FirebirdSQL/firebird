@@ -222,6 +222,10 @@ public:
 
 	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
 		DdlTriggerWhen when, int action, const MetaName& objectName,
+		const MetaName& oldNewObjectName, const Firebird::string* sqlText);
+
+	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
+		DdlTriggerWhen when, int action, const MetaName& objectName,
 		const MetaName& oldNewObjectName, const Firebird::string& sqlText);
 
 protected:
