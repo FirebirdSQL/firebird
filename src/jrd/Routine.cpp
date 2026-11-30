@@ -46,9 +46,8 @@ RoutinePermanent::RoutinePermanent(thread_db* tdbb, MemoryPool& p, MetaId metaId
 
 Routine::~Routine()
 {
-	// Parameter blocks are allocated in the pool of the routine, so they are released here.
-	// Note that the message formats are not owned by the routine: they are built by
-	// parseMessages() in the pool used for scanning the routine and dropped by releaseStatement().
+	// Parameter blocks are allocated in the pool of the routine, so they are
+	// released here. The message formats are released by their AutoPtr members.
 
 	for (auto& parameter : inputFields)
 		delete parameter.getObject();
@@ -207,7 +206,13 @@ void Routine::parseMessages(thread_db* tdbb, CompilerScratch* csb, BlrReader blr
 	{
 		const USHORT msgNumber = csb->csb_blr_reader.getByte();
 		const USHORT count = csb->csb_blr_reader.getWord();
-		Format* format = Format::newFormat(*tdbb->getDefaultPool(), count);
+
+		// The format has to live as long as the routine, not as long as the pool
+		// the routine is compiled in: a sub-routine is parsed in a scratch pool
+		// of its own, while the routine itself is allocated in the pool it
+		// belongs to.
+
+		Format* format = Format::newFormat(getPermanent()->getPool(), count);
 
 		USHORT padField;
 		const bool shouldPad = csb->csb_message_pad.get(msgNumber, padField);
