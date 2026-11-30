@@ -216,6 +216,10 @@ public:
 
 	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
 		DdlTriggerWhen when, int action, const Firebird::MetaName& objectName,
+		const Firebird::MetaName& oldNewObjectName, const Firebird::string* sqlText);
+
+	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
+		DdlTriggerWhen when, int action, const Firebird::MetaName& objectName,
 		const Firebird::MetaName& oldNewObjectName, const Firebird::string& sqlText);
 
 protected:
