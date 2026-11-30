@@ -9972,6 +9972,13 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 
 		if (tempFlag != REL_temp_ltt)
 			executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_AFTER, DDL_TRIGGER_CREATE_TABLE, name, {});
+
+		// Update DSQL cache
+		METD_drop_relation(transaction, name);
+
+		// Fill the table inside the guarded block, so a failure here cleans up the new relation
+		if (withData)
+			executeInsert(tdbb, dsqlScratch, transaction);
 	}
 	catch (const Exception&)
 	{
@@ -9997,12 +10004,6 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 
 		throw;
 	}
-
-	// Update DSQL cache
-	METD_drop_relation(transaction, name);
-
-	if (withData)
-		executeInsert(tdbb, dsqlScratch, transaction);
 
 	savePoint.release();	// everything is ok
 }
