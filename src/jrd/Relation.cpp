@@ -348,6 +348,26 @@ RelationPermanent::~RelationPermanent()
 
 	for (const auto pages : rel_pagespaces)
 		delete pages;
+
+	// The page sets are owned by the permanent part, the array and the free list
+	// only hold pointers to them. freePages() and deletePages() release the pages
+	// and move the emptied page sets to the free list, but the page sets and
+	// their containers have to be destroyed here.
+
+	if (rel_pages_inst)
+	{
+		while (rel_pages_inst->hasData())
+			delete rel_pages_inst->pop();
+
+		delete rel_pages_inst;
+	}
+
+	while (rel_pages_free)
+	{
+		const auto pages = rel_pages_free;
+		rel_pages_free = pages->m_freePages;
+		delete pages;
+	}
 }
 
 bool RelationPermanent::destroy(thread_db* tdbb, RelationPermanent* rel)
@@ -635,15 +655,25 @@ RelationPages* RelationPermanent::getAttPages(thread_db* tdbb, RelationPages::In
 	return pages;
 }
 
-bool RelationPermanent::deletePages(thread_db* tdbb, RelationPages* pages = nullptr)
+void RelationPermanent::deletePageSet(thread_db* tdbb, RelationPages* pages)
+{
+	if (const auto rootPage = pages->getIndexRootPage())
+		IDX_delete_indices(tdbb, rootPage.value(), false);
+
+	if (pages->hasData())
+		DPM_delete_relation_pages(tdbb, this, pages);
+}
+
+void RelationPermanent::deletePages(thread_db* tdbb, RelationPages* pages)
 {
 	if (!pages || !pages->getInstanceId())
-		return false;
+		return;
 
 	fb_assert(pages->m_useCount > 0);
 
+	// A page set can be shared, its pages go only with the last user
 	if (--pages->m_useCount)
-		return false;
+		return;
 
 #ifdef VIO_DEBUG
 	const auto firstPointerPage = pages->getFirstPointerPage();
@@ -669,16 +699,11 @@ bool RelationPermanent::deletePages(thread_db* tdbb, RelationPages* pages = null
 		rel_pages_inst->remove(pos);
 	}
 
-	if (const auto rootPage = pages->getIndexRootPage())
-		IDX_delete_indices(tdbb, rootPage.value(), false);
-
-	if (pages->hasData())
-		DPM_delete_relation_pages(tdbb, this, pages);
+	deletePageSet(tdbb, pages);
 
 	MutexLockGuard g(rel_pages_mutex, FB_FUNCTION);
 
 	pages->free(tdbb, rel_pages_free);
-	return true;
 }
 
 void RelationPermanent::freePages(thread_db* tdbb)
@@ -691,14 +716,25 @@ void RelationPermanent::freePages(thread_db* tdbb)
 	{
 		const auto pages = rel_pages_inst->pop();
 
-		if (const auto rootPage = pages->getIndexRootPage())
-			IDX_delete_indices(tdbb, rootPage.value(), false);
-
-		if (pages->hasData())
-			DPM_delete_relation_pages(tdbb, this, pages);
-
+		deletePageSet(tdbb, pages);
 		pages->free(tdbb, rel_pages_free);
 	}
+}
+
+void RelationPermanent::cleanupPages(thread_db* tdbb)
+{
+	// Only relations living in a temporary page space may be torn down that way,
+	// a permanent (disk based) relation must go through DPM_delete_relation()
+	fb_assert(rel_flags & REL_temp_ltt);
+
+	// Release the per-instance page sets (index root, pointer and data pages)
+	freePages(tdbb);
+
+	// Release the base page sets allocated in the relation's own page space.
+	// For a local temporary table this is the pointer page and index root created
+	// in the temporary page space at creation time.
+	for (const auto pages : rel_pagespaces)
+		deletePageSet(tdbb, pages);
 }
 
 void RelationPermanent::retainPages(thread_db* tdbb, TraNumber oldNumber, TraNumber newNumber)
