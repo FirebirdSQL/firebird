@@ -102,24 +102,29 @@ namespace
 
 		if (const auto rse = nodeAs<RseNode>(source))
 		{
-			// A join RSE is either merged into the parent join (when both are inner
-			// ones) or keeps its join structure inside it (when it's an outer join).
-			// Either way the sources of the nested join end up in the same join, so
-			// check them instead of the RSE itself. An RSE with its own clauses is
-			// compiled as a separate record source.
-
-			if (rse->isMergeableJoin())
-			{
-				for (const auto sub : rse->rse_relations)
-				{
-					if (ignoreJoinReorder(sub))
-						return true;
-				}
-
+			// FIRST/SKIP cannot receive pushed predicates, so they should not prevent
+			// the OUTER -> INNER conversion
+			if (rse->rse_first || rse->rse_skip)
 				return false;
+
+			// An RSE with other own clauses (sort/projection/plan) keeps its structure
+			// and is compiled as a separate record source
+			if (rse->hasOwnClauses())
+				return true;
+
+			// A lateral or an outer join RSE keeps its join structure inside the parent
+			// RSE and is compiled as a separate record source. An inner join RSE is merged
+			// into the parent inner join, so check its sources instead.
+			if (rse->isLateral() || !rse->isInnerJoin())
+				return true;
+
+			for (const auto sub : rse->rse_relations)
+			{
+				if (ignoreJoinReorder(sub))
+					return true;
 			}
 
-			return true;
+			return false;
 		}
 
 		if (const auto relation = nodeAs<RelationSourceNode>(source))
@@ -136,20 +141,71 @@ namespace
 			return ignoreJoinReorder(viewRse);
 		}
 
-		// Aggregates, unions, windows, procedures and local tables always produce an RSB
+		// Aggregates and (non-recursive, multi-branch) unions always produce an RSB.
+		// Windows, procedures, local tables, recursive unions and single-branch
+		// (materialized) unions cannot receive pushed predicates and are excluded.
 
 		switch (source->getType())
 		{
 			case RecordSourceNode::TYPE_AGGREGATE_SOURCE:
+				return true;
+
 			case RecordSourceNode::TYPE_UNION:
+				{
+					const auto unionNode = static_cast<const UnionSourceNode*>(source);
+					return !unionNode->recursive && unionNode->isMultiBranch();
+				}
+
 			case RecordSourceNode::TYPE_WINDOW:
 			case RecordSourceNode::TYPE_PROCEDURE:
 			case RecordSourceNode::TYPE_LOCAL_TABLE:
-				return true;
+				return false;
 
 			default:
 				return false;
 		}
+	}
+
+	// Check whether a source can receive join predicates pushed from the other
+	// stream(s) of the join. Such sources benefit from keeping the join outer
+	// (LEFT), because under INNER the outer streams are not active while the
+	// inner RSB is compiled, so the pushdown is lost.
+	static bool isPushdownSensitive(const RecordSourceNode* source)
+	{
+		fb_assert(source);
+
+		if (const auto rse = nodeAs<RseNode>(source))
+		{
+			// FIRST/SKIP cannot receive pushed predicates
+			if (rse->rse_first || rse->rse_skip)
+				return false;
+
+			// An RSE with own clauses (sort/projection/plan) is compiled as a separate
+			// record source and can receive pushed predicates. A lateral or an outer
+			// join RSE keeps its join structure and can receive them as well.
+			// An inner join RSE is merged, so check its sources.
+			if (rse->hasOwnClauses() || rse->isLateral() || !rse->isInnerJoin())
+				return true;
+
+			for (const auto sub : rse->rse_relations)
+			{
+				if (isPushdownSensitive(sub))
+					return true;
+			}
+
+			return false;
+		}
+
+		if (const auto relation = nodeAs<RelationSourceNode>(source))
+		{
+			const auto viewRse = relation->relation ? relation->relation->rel_view_rse : nullptr;
+			return viewRse ? isPushdownSensitive(viewRse) : false;
+		}
+
+		if (const auto unionNode = nodeAs<UnionSourceNode>(source))
+			return !unionNode->recursive && unionNode->isMultiBranch();
+
+		return false;
 	}
 
 	// Search through the list of ANDed booleans to find comparisons
@@ -3149,6 +3205,14 @@ RseNode* RseNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	ValueExprNode* skip = rse_skip;
 	PlanNode* plan = rse_plan;
 
+	// Remember that an explicit plan is in effect for this RSE and everything
+	// nested in it, in order to prevent the join conversions (see pass1Source)
+	// from invalidating the plan. The flag is restored when we leave this RSE,
+	// so it doesn't affect the sibling record sources.
+
+	const auto explicitPlan = csb->csb_explicit_plan || (plan != nullptr);
+	AutoSetRestore<bool> autoPlan(&csb->csb_explicit_plan, explicitPlan);
+
 	if (isInnerJoin())
 		csb->csb_inner_booleans.push(rse_boolean);
 
@@ -3233,7 +3297,12 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 		return;
 	}
 
-	if (isOuterJoin() && dbb->dbb_config->getOuterJoinConversion())
+	// An explicit access plan was written for the original outer join, so keep it
+	// as is rather than converting the join type and invalidating the plan. The plan
+	// is attached to the RSE that owns the join (usually the query spec RSE), hence
+	// it's tracked with a csb flag to be visible at any nested RSE level as well.
+
+	if (isOuterJoin() && dbb->dbb_config->getOuterJoinConversion() && !csb->csb_explicit_plan)
 	{
 		// Check whether any of the upper level booleans (those belonging to the WHERE clause)
 		// is able to filter out rows from the "inner" streams. If this is the case,
@@ -3316,17 +3385,43 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 			// are compiled: views get expanded and inner join RSEs get merged into this RSE,
 			// while any other complex source becomes a river that is not reordered by cost
 			// together with the plain relations of the join. That tends to produce a worse
-			// plan than the original outer join, hence don't convert when the join has both
-			// kinds of sources. When all sources produce an RSB there is nothing to reorder:
-			// the optimizer still chooses between a hash and a loop join taking into account
-			// the interdependencies between the RSB's, so the conversion is done here.
-			// Conversions that keep the join outer (FULL -> LEFT) do not affect the sources
-			// in any case.
+			// plan than the original outer join, hence don't convert when the inner (right)
+			// source produces an RSB that can receive pushed join predicates: under INNER
+			// the outer streams are not active while such an RSB is compiled, so the
+			// pushdown is lost. Plain relations and sources that cannot receive pushed
+			// predicates (windows, procedures, local tables, FIRST/SKIP, recursive and
+			// single-branch unions) do not benefit from keeping the join outer, so they
+			// are still converted. Conversions that keep the join outer (FULL -> LEFT)
+			// do not affect the sources in any case.
 
 			const bool ownRsb1 = ignoreJoinReorder(rse1);
 			const bool ownRsb2 = ignoreJoinReorder(rse2);
+			const bool pushdownSensitive1 = isPushdownSensitive(rse1);
+			const bool pushdownSensitive2 = isPushdownSensitive(rse2);
 
-			if (newJointype != blr_inner || ownRsb1 == ownRsb2)
+			const bool skipInnerConversion =
+				ownRsb2 && (pushdownSensitive2 || !ownRsb1);
+
+			if (newJointype == blr_inner && skipInnerConversion)
+			{
+				if (isFullJoin() && convertLeftStream && convertRightStream)
+				{
+					// Both outer streams are filtered, so the FULL join can be
+					// transformed into an INNER one, but the conversion was rejected
+					// above. Degrade it to LEFT instead of keeping FULL, putting the
+					// pushdown-sensitive source on the inner (right) side so that
+					// predicates are pushed into it.
+					newJointype = blr_left;
+					swap = pushdownSensitive1 && !pushdownSensitive2;
+				}
+				else
+				{
+					// Keep the original outer join
+					newJointype = rse_jointype;
+				}
+			}
+
+			if (newJointype != blr_inner || !skipInnerConversion)
 			{
 				if (swap)
 					std::swap(rse_relations[0], rse_relations[1]);
@@ -3337,7 +3432,7 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 	}
 
 	// In the case of an RseNode, it is possible that a new RseNode will be generated,
-	// so wait to process the source before we push it on the stack (bug 8039)
+	// so wait to process the source before we push it on the stack (bug 8039).
 
 	// The addition of the JOIN syntax for specifying inner joins causes an
 	// RseNode tree to be generated, which is undesirable in the simplest case

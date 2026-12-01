@@ -649,6 +649,11 @@ private:
 public:
 	bool dsqlAll;		// UNION ALL
 	bool recursive;		// union node is a recursive union
+
+	bool isMultiBranch() const
+	{
+		return clauses.getCount() > 1;
+	}
 };
 
 class WindowSourceNode final : public TypedNode<RecordSourceNode, RecordSourceNode::TYPE_WINDOW>
