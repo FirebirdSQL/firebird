@@ -3274,8 +3274,10 @@ dsc* evlEncryptDecrypt(thread_db* tdbb, const SysFunction* function, const NestV
 		{ CTR_BIG_ENDIAN, "CTR_BIG_ENDIAN" },
 		{ 0, nullptr }
 	};
+	// make sure to update this if position of CTR_LITTLE_ENDIAN changes in counterTypes
+	const unsigned IDX_CTR_LITTLE_ENDIAN = 0;
 
-	CodeValue *c = nullptr;
+	const CodeValue *c = nullptr;
 	MOV_get_metaname(tdbb, dscs[CRYPT_ARG_CTRTYPE], counterType);
 	if (m && (m->code == MODE_CTR))
 	{
@@ -3286,10 +3288,10 @@ dsc* evlEncryptDecrypt(thread_db* tdbb, const SysFunction* function, const NestV
 				status_exception::raise(Arg::Gds(isc_tom_ctrtype_bad) << counterType);
 		}
 		else
-			c = &counterTypes[CTR_LITTLE_ENDIAN];
+			c = &counterTypes[IDX_CTR_LITTLE_ENDIAN];
 	}
 	else if (counterType.hasData())
-		status_exception::raise(Arg::Gds(isc_tom_no_ctrtype) << m->value);
+		status_exception::raise(Arg::Gds(isc_tom_no_ctrtype) << (m ? m->value : "<unknown>"));
 
 	FB_UINT64 ctrVal = 0;
 	if ((m && (m->code == MODE_CTR)) || (a && (a->code == ALG_CHACHA)))
