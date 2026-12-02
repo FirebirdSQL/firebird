@@ -348,6 +348,34 @@ RelationPermanent::~RelationPermanent()
 
 	for (const auto pages : rel_pagespaces)
 		delete pages;
+
+	// Formats are created while scanning the relation and are owned by it.
+	// Versions of the relation that refer to them are destroyed before the permanent part.
+	if (rel_formats.hasData())
+	{
+		const auto formats = rel_formats.readAccessor();
+		for (FB_SIZE_T i = 0; i < formats->getCount(); ++i)
+			delete formats->value(i);
+	}
+
+	delete rel_primary_dpnds;
+	delete rel_foreign_refs;
+
+	// Page sets are either active (rel_pages_inst) or recycled (rel_pages_free)
+	if (rel_pages_inst)
+	{
+		while (rel_pages_inst->hasData())
+			delete rel_pages_inst->pop();
+
+		delete rel_pages_inst;
+	}
+
+	while (rel_pages_free)
+	{
+		const auto pages = rel_pages_free;
+		rel_pages_free = pages->m_freePages;
+		delete pages;
+	}
 }
 
 bool RelationPermanent::destroy(thread_db* tdbb, RelationPermanent* rel)
@@ -355,6 +383,7 @@ bool RelationPermanent::destroy(thread_db* tdbb, RelationPermanent* rel)
 	if (rel->rel_partners_lock)
 	{
 		LCK_release(tdbb, rel->rel_partners_lock);
+		delete rel->rel_partners_lock;
 		rel->rel_partners_lock = nullptr;
 	}
 
@@ -928,6 +957,23 @@ jrd_rel::jrd_rel(MemoryPool& p, Cached::Relation* r)
 	  rel_triggers(p),
 	  rel_ss_definer(false)
 {}
+
+jrd_rel::~jrd_rel()
+{
+	if (rel_fields)
+	{
+		for (const auto field : *rel_fields)
+		{
+			if (field)
+			{
+				delete field->fld_array;
+				delete field;
+			}
+		}
+
+		delete rel_fields;
+	}
+}
 
 jrd_rel* jrd_rel::create(thread_db* tdbb, MemoryPool& pool, Cached::Relation* rlp)
 {

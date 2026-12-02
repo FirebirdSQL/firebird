@@ -117,7 +117,11 @@ void ElementBase::commitErase(thread_db* tdbb)
 }
 
 ElementBase::~ElementBase()
-{ }
+{
+	// The lock object is owned by the element and has to be deleted with it
+	fb_assert(!lock || lock->lck_id == 0);
+	delete lock;
+}
 
 int ElementBase::blockingAst(void* ast_object)
 {
