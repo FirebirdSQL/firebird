@@ -4109,13 +4109,11 @@ burp_fld* get_field(BurpGlobals* tdgbl, burp_rel* relation, USHORT id)
 				case att_field_tablespace_name:
 				{
 					BASED_ON RDB$RELATIONS.RDB$TABLESPACE_NAME tablespaceName;
-
 					GET_TEXT(tablespaceName);
-					const auto str = tdgbl->tablespaceFileMap.get(tablespaceName);
 
 					// Keep the tablespace name unless the tablespace is explicitly
 					// mapped to PRIMARY by the -TS/-TS_MAP options
-					if (!str || !str->equals(PRIMARY_TABLESPACE_NAME))
+					if (!tdgbl->isMappedToPrimary(tablespaceName))
 						strcpy(X.RDB$TABLESPACE_NAME, tablespaceName);
 					break;
 				}
@@ -6984,13 +6982,11 @@ bool get_index(BurpGlobals* tdgbl, const burp_rel* relation)
 			case att_index_tablespace_name:
 			{
 				BASED_ON RDB$RELATIONS.RDB$TABLESPACE_NAME tablespaceName;
-
 				GET_TEXT(tablespaceName);
-				const auto str = tdgbl->tablespaceFileMap.get(tablespaceName);
 
 				// Keep the tablespace name unless the tablespace is explicitly
 				// mapped to PRIMARY by the -TS/-TS_MAP options
-				if (!str || !str->equals(PRIMARY_TABLESPACE_NAME))
+				if (!tdgbl->isMappedToPrimary(tablespaceName))
 					strcpy(X.RDB$TABLESPACE_NAME, tablespaceName);
 				break;
 			}
@@ -7328,8 +7324,7 @@ bool get_tablespace(BurpGlobals* tdgbl)
 			SSHORT len = GET_TEXT(tablespace_name);
 			MISC_terminate(tablespace_name, temp, len, sizeof(temp));
 
-			const auto str = tdgbl->tablespaceFileMap.get(tablespace_name);
-			if (str && str->equals(PRIMARY_TABLESPACE_NAME))
+			if (tdgbl->isMappedToPrimary(tablespace_name))
 				moveToPrimary = true;		// Move the contents of this TS to PRIMARY
 			else
 				BURP_verbose(435, temp);	// msg 435 restoring tablespace @1
@@ -8503,14 +8498,11 @@ bool get_relation(BurpGlobals* tdgbl, Coordinator* coord, RestoreRelationTask* t
 		case att_relation_tablespace_name:
 		{
 			BASED_ON RDB$RELATIONS.RDB$TABLESPACE_NAME tablespaceName;
-
 			GET_TEXT(tablespaceName);
-
-			const auto str = tdgbl->tablespaceFileMap.get(tablespaceName);
 
 			// Keep the tablespace name unless the tablespace is explicitly
 			// mapped to PRIMARY by the -TS/-TS_MAP options
-			if (!str || !str->equals(PRIMARY_TABLESPACE_NAME))
+			if (!tdgbl->isMappedToPrimary(tablespaceName))
 				strcpy(tableSpace, tablespaceName);
 
 			break;

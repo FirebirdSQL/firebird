@@ -117,8 +117,8 @@ UTILITIES
     allows you to specify the path for the tablespace. You can specify either an absolute path or a relative path.
     The option can be used as many times as required. It can also be used together with -ts_map.
 
-    If you specify “PRIMARY” instead of the path for the new tablespace, the contents of the tablespace will be moved to the PRIMARY tablespace.
-    The original tablespace will not be created.
+    If you specify “PRIMARY” (in any case) instead of the path for the new tablespace, the contents of the tablespace
+    will be moved to the PRIMARY tablespace. The original tablespace will not be created.
 
     -ts_orig[inal_paths]
     To restore tablespaces to the original paths they were on when the backup was created.
