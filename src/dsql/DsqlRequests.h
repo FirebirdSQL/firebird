@@ -198,6 +198,7 @@ public:
 	Firebird::Array<UCHAR*>	req_msg_buffers;
 
 private:
+	Firebird::Array<UCHAR> req_msg_data;	// storage for req_msg_buffers
 	Firebird::RefPtr<Firebird::IMessageMetadata> delayedFormat;
 	Request* request = nullptr;
 	bool needDelayedFormat = false;
