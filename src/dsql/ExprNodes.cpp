@@ -7389,7 +7389,8 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
-			*(SLONG*) p = gds__vax_integer(q, 2);
+			*(USHORT*) p = (USHORT) gds__vax_integer(q, 2);
+			*(USHORT*) (p + sizeof(USHORT)) = 0;	// padding
 			break;
 
 		case dtype_timestamp:
@@ -7408,7 +7409,8 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
-			*(SLONG*) p = gds__vax_integer(q, 2);
+			*(USHORT*) p = (USHORT) gds__vax_integer(q, 2);
+			*(USHORT*) (p + sizeof(USHORT)) = 0;	// padding
 			break;
 
 		case dtype_int64:

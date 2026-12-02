@@ -811,7 +811,7 @@ void Sort::diddleKey(UCHAR* record, bool direction, bool duplicateHandling)
 
 		case SKD_sql_time_tz:
 			if (direction)
-				p[4] = p[5] = 0;	// clear TZ field
+				p[4] = p[5] = p[6] = p[7] = 0;	// clear TZ field and padding
 			break;
 
 		case SKD_timestamp_tz:
@@ -949,7 +949,7 @@ void Sort::diddleKey(UCHAR* record, bool direction, bool duplicateHandling)
 		case SKD_sql_time_tz:
 			p[3] ^= 1 << 7;
 			if (direction)
-				p[4] = p[5] = 0;	// clear TZ field
+				p[4] = p[5] = p[6] = p[7] = 0;	// clear TZ field and padding
 			break;
 
 		case SKD_timestamp_tz:
