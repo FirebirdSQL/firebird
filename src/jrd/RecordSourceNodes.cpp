@@ -3205,23 +3205,30 @@ RseNode* RseNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	ValueExprNode* skip = rse_skip;
 	PlanNode* plan = rse_plan;
 
-	// Remember that an explicit plan is in effect for this RSE and everything
-	// nested in it, in order to prevent the join conversions (see pass1Source)
-	// from invalidating the plan. The flag is restored when we leave this RSE,
-	// so it doesn't affect the sibling record sources.
+	{
+		// Remember that an explicit plan is in effect for this RSE and the sources
+		// merged into it, in order to prevent the join conversions (see pass1Source)
+		// from invalidating the plan. The flag is restored when we leave this RSE,
+		// so it doesn't affect the sibling record sources.
+		//
+		// The scope is limited to the sources on purpose: a plan refers to the query
+		// names of its own query block only, while the subqueries compiled from the
+		// predicates and the sort/projection items below are separate query blocks
+		// with their own (possibly missing) plans.
 
-	const auto explicitPlan = csb->csb_explicit_plan || (plan != nullptr);
-	AutoSetRestore<bool> autoPlan(&csb->csb_explicit_plan, explicitPlan);
+		const auto explicitPlan = csb->csb_explicit_plan || (plan != nullptr);
+		AutoSetRestore<bool> autoPlan(&csb->csb_explicit_plan, explicitPlan);
 
-	if (isInnerJoin())
-		csb->csb_inner_booleans.push(rse_boolean);
+		if (isInnerJoin())
+			csb->csb_inner_booleans.push(rse_boolean);
 
-	// zip thru RseNode expanding views and inner joins
-	for (auto sub : rse_relations)
-		processSource(tdbb, csb, this, sub, &boolean, stack);
+		// zip thru RseNode expanding views and inner joins
+		for (auto sub : rse_relations)
+			processSource(tdbb, csb, this, sub, &boolean, stack);
 
-	if (isInnerJoin())
-		csb->csb_inner_booleans.pop();
+		if (isInnerJoin())
+			csb->csb_inner_booleans.pop();
+	}
 
 	// Now, rebuild the RseNode block.
 
@@ -3399,8 +3406,16 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 			const bool pushdownSensitive1 = isPushdownSensitive(rse1);
 			const bool pushdownSensitive2 = isPushdownSensitive(rse2);
 
+			// The source that may lose the pushed predicates is the one that forms an
+			// RSB, so keep the join outer when it's the inner (right) source and the
+			// outer (left) one is a plain relation. A FULL join is converted to an
+			// INNER one only when both sources are filtered, i.e. either of them may
+			// end up driving the join, hence a FULL join checks its left source as
+			// well and swaps the sides below to keep it the inner one.
+
 			const bool skipInnerConversion =
-				ownRsb2 && (pushdownSensitive2 || !ownRsb1);
+				(ownRsb2 && (pushdownSensitive2 || !ownRsb1)) ||
+				(isFullJoin() && pushdownSensitive1 && !ownRsb2);
 
 			if (newJointype == blr_inner && skipInnerConversion)
 			{
@@ -3410,7 +3425,8 @@ void RseNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 					// transformed into an INNER one, but the conversion was rejected
 					// above. Degrade it to LEFT instead of keeping FULL, putting the
 					// pushdown-sensitive source on the inner (right) side so that
-					// predicates are pushed into it.
+					// predicates are pushed into it. The sides are interchangeable
+					// here, as neither of them keeps null-extended rows.
 					newJointype = blr_left;
 					swap = pushdownSensitive1 && !pushdownSensitive2;
 				}
