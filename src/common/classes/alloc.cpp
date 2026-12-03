@@ -1446,7 +1446,7 @@ public:
 		return nullptr;
 	}
 
-	void remove(MemMediumHunk* hunk)
+	void remove(MemMediumHunk* /*hunk*/)
 	{}
 
 private:
@@ -2336,7 +2336,7 @@ MemBlock* MemPool::allocateInternal2(size_t from, size_t& length, MemPoolFlags::
 	MutexEnsureUnlock guard(mutex, "MemPool::allocateInternal2");
 	if (flags & MemPoolFlags::NO_WAIT_REDIRECTION)
 	{
-		// If parent is already doing allocation, do not wait it and do allocation by your-self.
+		// If parent is already doing allocation, do not wait for it and allocate by itself.
 		if (guard.tryEnter() == false)
 			return nullptr;
 	}
@@ -2438,6 +2438,7 @@ void* MemPool::allocate(size_t size ALLOC_PARAMS_DEF)
 #endif
 
 	MemBlock* memory = allocateRange(0, size, MemPoolFlags::ALLOW_REDIRECTION ALLOC_PASS_ARGS);
+	fb_assert(memory);
 
 	increment_usage(memory->getSize());
 
@@ -2678,7 +2679,7 @@ void* MemPool::getExtent(size_t from, size_t& to, MemPoolFlags::Flags flags)		//
 	if (flags & MemPoolFlags::NO_WAIT_REDIRECTION)
 	{
 		// If parent is already doing allocation, do not wait it and do allocation by your-self.
-		if (guard.tryEnter() == false)
+		if (!guard.tryEnter())
 			return nullptr;
 	}
 	else
