@@ -2198,13 +2198,19 @@ static tok* get_token()
 		// a string. Don not lookup in the hash table to prevent
 		// parsing confusion.
 		if (gpreGlob.sw_sql_dialect != SQL_DIALECT_V5)
-			gpreGlob.token_global.tok_symbol = symbol = HSH_lookup(gpreGlob.token_global.tok_string);
+			symbol = HSH_lookup(gpreGlob.token_global.tok_string);
 		else
-			gpreGlob.token_global.tok_symbol = symbol = NULL;
-		if (symbol && symbol->sym_type == SYM_keyword)
-			gpreGlob.token_global.tok_keyword = (kwwords_t) symbol->sym_keyword;
-		else
-			gpreGlob.token_global.tok_keyword = KW_none;
+			symbol = NULL;
+
+		// Don't hand back a keyword for a quoted token, or a C string like "DATABASE"
+		// starts a gpre statement and a column named "COUNT" becomes the function (#791).
+		// Keywords come first in a name's homonym chain, so skip past them to the
+		// relation, field or alias the quoted name really refers to.
+		while (symbol && symbol->sym_type == SYM_keyword)
+			symbol = symbol->sym_homonym;
+
+		gpreGlob.token_global.tok_symbol = symbol;
+		gpreGlob.token_global.tok_keyword = KW_none;
 	}
 	else if (gpreGlob.sw_case)
 	{
