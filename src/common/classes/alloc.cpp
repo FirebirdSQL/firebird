@@ -1736,7 +1736,7 @@ namespace MemPoolFlags
 	// Medium block allocations must not be redirected to the parent pool.
 	constexpr Flags NO_REDIRECTION = 0x1;
 	// If the pool is busy, do not wait for it.
-	// The main purpose of this flag is to avoid waiting for the parent pool and perform the allocation by itself.
+	// The main purpose of this flag is to skip a contended parent pool and perform the allocation by itself.
 	constexpr Flags NO_WAIT        = 0x2;
 }
 
