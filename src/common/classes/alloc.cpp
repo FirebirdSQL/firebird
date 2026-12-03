@@ -1732,9 +1732,12 @@ namespace MemPoolFlags
 {
 	using Flags = uint32_t;
 
-	constexpr Flags NONE                = 0;
-	constexpr Flags ALLOW_REDIRECTION   = 1 << 0;
-	constexpr Flags NO_WAIT_REDIRECTION = 1 << 1;
+	constexpr Flags NONE           = 0x0;
+	// Medium block allocations must not be redirected to the parent pool.
+	constexpr Flags NO_REDIRECTION = 0x1;
+	// If the pool is busy, do not wait for it.
+	// The main purpose of this flag is to avoid waiting for the parent pool and perform the allocation by itself.
+	constexpr Flags NO_WAIT        = 0x2;
 }
 
 class MemPool
@@ -2273,7 +2276,7 @@ void MemPool::newExtent(size_t& size, Extent** linkedList)
 		ext_size = std::max(TO_LIMIT, from);
 
 		fb_assert(ext_size < DEFAULT_ALLOCATION);
-		memory = parent->getExtent(from, ext_size, MemPoolFlags::ALLOW_REDIRECTION | MemPoolFlags::NO_WAIT_REDIRECTION);
+		memory = parent->getExtent(from, ext_size, MemPoolFlags::NO_WAIT);
 	}
 	if (memory == nullptr)
 	{
@@ -2334,7 +2337,7 @@ void MemoryPool::setStatsGroup(MemoryStats& newStats) noexcept
 MemBlock* MemPool::allocateInternal2(size_t from, size_t& length, MemPoolFlags::Flags flags)
 {
 	MutexEnsureUnlock guard(mutex, "MemPool::allocateInternal2");
-	if (flags & MemPoolFlags::NO_WAIT_REDIRECTION)
+	if (flags & MemPoolFlags::NO_WAIT)
 	{
 		// If parent is already doing allocation, do not wait for it and allocate by itself.
 		if (guard.tryEnter() == false)
@@ -2354,11 +2357,11 @@ MemBlock* MemPool::allocateInternal2(size_t from, size_t& length, MemPoolFlags::
 
 	// Parent redirection of medium blocks
 
-	if (parent_redirect && (flags & MemPoolFlags::ALLOW_REDIRECTION) && length < PARENT_REDIRECT_THRESHOLD)
+	if (parent_redirect && !(flags & MemPoolFlags::NO_REDIRECTION) && length < PARENT_REDIRECT_THRESHOLD)
 	{
 		guard.leave();
 		block = parent->allocateInternal(from, length,
-			(flags & ~MemPoolFlags::ALLOW_REDIRECTION) | MemPoolFlags::NO_WAIT_REDIRECTION);
+			flags | MemPoolFlags::NO_REDIRECTION | MemPoolFlags::NO_WAIT);
 		guard.enter();
 
 		if (block)
@@ -2437,7 +2440,7 @@ void* MemPool::allocate(size_t size ALLOC_PARAMS_DEF)
 	Validator vld(this);
 #endif
 
-	MemBlock* memory = allocateRange(0, size, MemPoolFlags::ALLOW_REDIRECTION ALLOC_PASS_ARGS);
+	MemBlock* memory = allocateRange(0, size, MemPoolFlags::NONE ALLOC_PASS_ARGS);
 	fb_assert(memory);
 
 	increment_usage(memory->getSize());
@@ -2676,7 +2679,7 @@ void* MemPool::getExtent(size_t from, size_t& to, MemPoolFlags::Flags flags)		//
 {
 #ifdef VALIDATE_POOL
 	MutexEnsureUnlock guard(mutex, "MemPool::getExtent");
-	if (flags & MemPoolFlags::NO_WAIT_REDIRECTION)
+	if (flags & MemPoolFlags::NO_WAIT)
 	{
 		// If parent is already doing allocation, do not wait it and do allocation by your-self.
 		if (!guard.tryEnter())
