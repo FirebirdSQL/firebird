@@ -1678,8 +1678,10 @@ void NBackup::restore_database(const BackupFiles& files, bool repl_seq, bool inc
 							//Msg 89: Enter name of the incremental backup file (\".\" - do not restore further):\n
 
 						char temp[256];
-						std::ignore = scanf("%255s", temp);
-						bakname = temp;
+						if (scanf("%255s", temp) == 1)
+							bakname = temp;
+						else
+							bakname = ".";
 					}
 					if (bakname == ".")
 					{
