@@ -711,6 +711,11 @@ int gstat(Firebird::UtilSvc* uSvc)
 	const Switches switches(dba_in_sw_table, FB_NELEM(dba_in_sw_table), false, true);
 	const char* name = NULL;
 
+	// The last switch that took a word as a name while the database name wasn't given
+	// yet. That word could as well have been the database name, and the ambiguity
+	// becomes an error only if none is found by the end of the command line.
+	const char* ambiguousSwitch = NULL;
+
 	const TEXT* const* const end = argv + argc;
 	++argv;
 	while (argv < end)
@@ -825,7 +830,10 @@ int gstat(Firebird::UtilSvc* uSvc)
 				// CVC: If the db name wasn't given yet, only one table name can be specified
 				// after -t to avoid ambiguity
 				if (!name)
+				{
+					ambiguousSwitch = str + 1;
 					break;
+				}
 			}
 			break;
 
@@ -845,9 +853,12 @@ int gstat(Firebird::UtilSvc* uSvc)
 				*next = schema;
 
 				// If the db name wasn't given yet, only one schema name can be specified
-				// after -s to avoid ambiguity
+				// after -sch to avoid ambiguity
 				if (!name)
+				{
+					ambiguousSwitch = str + 1;
 					break;
+				}
 			}
 			break;
 
@@ -860,7 +871,10 @@ int gstat(Firebird::UtilSvc* uSvc)
 				// If the db name wasn't given yet, only one tablespace name can be specified
 				// after -ts to avoid ambiguity
 				if (!name)
+				{
+					ambiguousSwitch = str + 1;
 					break;
+				}
 			}
 			break;
 
@@ -885,6 +899,12 @@ int gstat(Firebird::UtilSvc* uSvc)
 
 	if (!name)
 	{
+		if (ambiguousSwitch)
+		{
+			// msg 72: found ambiguity between the object name and the database name
+			dba_error(72, SafeArg() << ambiguousSwitch);
+		}
+
 		dba_error(2);	// msg 2: please retry, giving a database name
 	}
 

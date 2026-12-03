@@ -140,6 +140,9 @@ UTILITIES
     Without tablespace names all user-defined tablespaces are reported.
     The names are case sensitive, "PRIMARY" can be used to reference the main database file,
     and an unknown name is reported as an error.
+    Tablespace names are accepted only after the database name, like the names of -t and -sch.
+    Used before it, the switch takes the next argument as a name and reports an error if that
+    leaves no database name.
     The switch combines with the other ones: -ts selects the locations, -t and -sch select
     the objects, and both are applied.
 
