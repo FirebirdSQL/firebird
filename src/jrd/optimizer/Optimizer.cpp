@@ -1419,8 +1419,8 @@ BoolExprNode* Optimizer::transformBoolean(thread_db* tdbb, CompilerScratch* csb)
 		return boolNode;
 	};
 
-	auto* node = static_cast<BoolExprNode*>(csb->csb_node);
-	csb->csb_node = transformBoolExpr(node);
+	auto* node = transformBoolExpr(static_cast<BoolExprNode*>(csb->csb_node));
+	csb->csb_node = node;
 	return node;
 }
 
