@@ -555,6 +555,7 @@ void WindowedStream::WindowStream::internalOpen(thread_db* tdbb) const
 	impure->partitionBlock.startPosition = impure->partitionBlock.endPosition =
 		impure->partitionPending = impure->rangePending = 0;
 	impure->windowBlock.invalidate();
+	impure->peerGroupStart = impure->peerGroupEnd = MIN_SINT64;
 
 	unsigned impureCount = m_order ? m_order->expressions.getCount() : 0;
 
@@ -637,16 +638,61 @@ bool WindowedStream::WindowStream::internalGetRecord(thread_db* tdbb) const
 	if (!m_next->getRecord(tdbb))
 		fb_assert(false);
 
+	// Reposition the stream in the current record if it was moved.
+	const auto syncCurrentRecord = [&]()
+	{
+		if ((SINT64) m_next->getPosition(request) != position + 1)
+		{
+			m_next->locate(tdbb, position);
+
+			if (!m_next->getRecord(tdbb))
+				fb_assert(false);
+		}
+	};
+
+	// Evaluates the variant frame offsets for the current record. RANGE frames are located for each
+	// record when there is a variant offset, instead of once for the peer group, so keep track of the
+	// peer group of the current record: their bounds are searched from its limits, and their start
+	// is the start of the peer group in cases where it would be the current record.
+	// Returns whether the frame of the previous record is the frame of the current one, as both are
+	// in the same peer group and have the same offsets.
+	const auto prepareFrame = [&]()
+	{
+		const bool rangePerRecord = m_order && m_frameExtent->unit == FrameExtent::Unit::RANGE &&
+			!reusesPeerFrame();
+
+		if (rangePerRecord && position > impure->peerGroupEnd)
+		{
+			impure->peerGroupStart = position;
+			impure->peerGroupEnd = locatePeerGroupEnd(tdbb, request, impure, position);
+			syncCurrentRecord();
+		}
+
+		const bool samePeerGroup = rangePerRecord && position > impure->peerGroupStart;
+		bool changed1 = false, changed2 = false;
+
+		if (m_frameExtent->frame1->value && !(m_invariantOffsets & 0x1))
+		{
+			getFrameValue(tdbb, request, m_frameExtent->frame1, &impure->startOffset,
+				(samePeerGroup ? &changed1 : nullptr));
+		}
+
+		if (m_frameExtent->frame2->value && !(m_invariantOffsets & 0x2))
+		{
+			getFrameValue(tdbb, request, m_frameExtent->frame2, &impure->endOffset,
+				(samePeerGroup ? &changed2 : nullptr));
+		}
+
+		return samePeerGroup && !changed1 && !changed2;
+	};
+
 	if (impure->rangePending > 0)
 		--impure->rangePending;
-	else
+	else if (!prepareFrame())	// otherwise the window and its aggregation are the previous record ones
 	{
 		Block lastWindow = impure->windowBlock;
 
 		// Find the window start.
-
-		if (m_frameExtent->frame1->value && !(m_invariantOffsets & 0x1))
-			getFrameValue(tdbb, request, m_frameExtent->frame1, &impure->startOffset);
 
 		// {range | rows} between unbounded preceding and ...
 		// (no order by) range
@@ -671,7 +717,8 @@ bool WindowedStream::WindowStream::internalGetRecord(thread_db* tdbb) const
 		else if (m_frameExtent->unit == FrameExtent::Unit::RANGE &&
 			m_frameExtent->frame1->bound == Frame::Bound::CURRENT_ROW)
 		{
-			impure->windowBlock.startPosition = position;
+			impure->windowBlock.startPosition = reusesPeerFrame() ?
+				position : impure->peerGroupStart;
 		}
 		// range between <n> {preceding | following} and ...
 		else if (m_frameExtent->unit == FrameExtent::Unit::RANGE &&
@@ -687,9 +734,6 @@ bool WindowedStream::WindowStream::internalGetRecord(thread_db* tdbb) const
 		}
 
 		// Find the window end.
-
-		if (m_frameExtent->frame2->value && !(m_invariantOffsets & 0x2))
-			getFrameValue(tdbb, request, m_frameExtent->frame2, &impure->endOffset);
 
 		// {range | rows} between ... and unbounded following
 		// (no order by) range
@@ -714,28 +758,8 @@ bool WindowedStream::WindowStream::internalGetRecord(thread_db* tdbb) const
 		else if (m_frameExtent->unit == FrameExtent::Unit::RANGE &&
 			m_frameExtent->frame2->bound == Frame::Bound::CURRENT_ROW)
 		{
-			SINT64 rangePos = position;
-			cacheValues(tdbb, request, &m_order->expressions, impure->orderValues,
-				DummyAdjustFunctor());
-
-			while (++rangePos <= impure->partitionBlock.endPosition)
-			{
-				if (!m_next->getRecord(tdbb))
-					fb_assert(false);
-
-				if (lookForChange(tdbb, request, &m_order->expressions, m_order,
-						impure->orderValues))
-				{
-					break;
-				}
-			}
-
-			impure->windowBlock.endPosition = rangePos - 1;
-
-			m_next->locate(tdbb, position);
-
-			if (!m_next->getRecord(tdbb))
-				fb_assert(false);
+			impure->windowBlock.endPosition = locatePeerGroupEnd(tdbb, request, impure, position);
+			syncCurrentRecord();
 		}
 		// range between ... and <n> {preceding | following}
 		else if (m_frameExtent->unit == FrameExtent::Unit::RANGE &&
@@ -756,31 +780,17 @@ bool WindowedStream::WindowStream::internalGetRecord(thread_db* tdbb) const
 		{
 			impure->rangePending = MAX(0, impure->windowBlock.endPosition - position);
 		}
-		else if (m_frameExtent->unit == FrameExtent::Unit::RANGE)
+		else if (m_frameExtent->unit == FrameExtent::Unit::RANGE && reusesPeerFrame())
 		{
-			SINT64 rangePos = position;
-			cacheValues(tdbb, request, &m_order->expressions, impure->orderValues,
-				DummyAdjustFunctor());
+			// range between ... and current row: the window end is the peer group end.
+			const SINT64 peerGroupEnd = m_frameExtent->frame2->bound == Frame::Bound::CURRENT_ROW ?
+				impure->windowBlock.endPosition :
+				locatePeerGroupEnd(tdbb, request, impure, position);
 
-			while (++rangePos <= impure->partitionBlock.endPosition)
-			{
-				if (!m_next->getRecord(tdbb))
-					fb_assert(false);
-
-				if (lookForChange(tdbb, request, &m_order->expressions, m_order,
-						impure->orderValues))
-				{
-					break;
-				}
-			}
-
-			impure->rangePending = rangePos - position - 1;
+			impure->rangePending = peerGroupEnd - position;
 		}
 
-		m_next->locate(tdbb, position);
-
-		if (!m_next->getRecord(tdbb))
-			fb_assert(false);
+		syncCurrentRecord();
 
 		//// TODO: There is no need to pass record by record when m_aggSources.isEmpty()
 
@@ -947,8 +957,10 @@ void WindowedStream::WindowStream::nullRecords(thread_db* tdbb) const
 	m_next->nullRecords(tdbb);
 }
 
+// Evaluates a frame offset. When changed is passed, it reports whether the offset differs from the
+// one evaluated before.
 const void WindowedStream::WindowStream::getFrameValue(thread_db* tdbb, Request* request,
-	const Frame* frame, impure_value_ex* impureValue) const
+	const Frame* frame, impure_value_ex* impureValue, bool* changed) const
 {
 	dsc* desc = EVL_expr(tdbb, request, frame->value);
 	bool error = false;
@@ -972,7 +984,12 @@ const void WindowedStream::WindowStream::getFrameValue(thread_db* tdbb, Request*
 			error = true;
 
 		if (!error)
+		{
+			if (changed)
+				*changed = MOV_compare(tdbb, desc, &impureValue->vlu_desc) != 0;
+
 			EVL_make_value(tdbb, desc, impureValue);
+		}
 	}
 
 	if (error)
@@ -980,6 +997,33 @@ const void WindowedStream::WindowStream::getFrameValue(thread_db* tdbb, Request*
 		status_exception::raise(
 			Arg::Gds(isc_window_frame_value_invalid));
 	}
+}
+
+// Returns whether the frame located for the first record of a peer group (and its aggregation)
+// is valid for all records of the group. It is not when the offsets vary per record.
+bool WindowedStream::WindowStream::reusesPeerFrame() const
+{
+	return (!m_frameExtent->frame1->value || (m_invariantOffsets & 0x1)) &&
+		(!m_frameExtent->frame2->value || (m_invariantOffsets & 0x2));
+}
+
+// Returns the end of the peer group of the current record. The stream is left moved.
+SINT64 WindowedStream::WindowStream::locatePeerGroupEnd(thread_db* tdbb, Request* request,
+	Impure* impure, SINT64 position) const
+{
+	SINT64 rangePos = position;
+	cacheValues(tdbb, request, &m_order->expressions, impure->orderValues, DummyAdjustFunctor());
+
+	while (++rangePos <= impure->partitionBlock.endPosition)
+	{
+		if (!m_next->getRecord(tdbb))
+			fb_assert(false);
+
+		if (lookForChange(tdbb, request, &m_order->expressions, m_order, impure->orderValues))
+			break;
+	}
+
+	return rangePos - 1;
 }
 
 SINT64 WindowedStream::WindowStream::locateFrameRange(thread_db* tdbb, Request* request, Impure* impure,
@@ -992,6 +1036,11 @@ SINT64 WindowedStream::WindowStream::locateFrameRange(thread_db* tdbb, Request* 
 	}
 
 	SINT64 rangePos = position;
+
+	// When the frame is located per record, the peer group of the current record is known.
+	const bool knownPeerGroup = !reusesPeerFrame();
+
+	fb_assert(!knownPeerGroup || (position >= impure->peerGroupStart && position <= impure->peerGroupEnd));
 
 	if (offsetDesc)
 	{
@@ -1031,11 +1080,23 @@ SINT64 WindowedStream::WindowStream::locateFrameRange(thread_db* tdbb, Request* 
 		do
 		{
 			if (lookForChange(tdbb, request, &m_order->expressions, m_order, impure->orderValues) >=
-					bound ||
-				++rangePos > impure->partitionBlock.endPosition)
+					bound)
 			{
 				break;
 			}
+
+			// The next peers of the current record compare the same way, so skip them.
+			const bool skipPeers = knownPeerGroup && rangePos == position &&
+				impure->peerGroupEnd > position;
+
+			if (skipPeers)
+				rangePos = impure->peerGroupEnd;
+
+			if (++rangePos > impure->partitionBlock.endPosition)
+				break;
+
+			if (skipPeers)
+				m_next->locate(tdbb, rangePos);
 
 			if (!m_next->getRecord(tdbb))
 				fb_assert(false);
@@ -1051,11 +1112,17 @@ SINT64 WindowedStream::WindowStream::locateFrameRange(thread_db* tdbb, Request* 
 		do
 		{
 			if (lookForChange(tdbb, request, &m_order->expressions, m_order, impure->orderValues) <=
-					bound ||
-				--rangePos < impure->partitionBlock.startPosition)
+					bound)
 			{
 				break;
 			}
+
+			// The previous peers of the current record compare the same way, so skip them.
+			if (knownPeerGroup && rangePos == position)
+				rangePos = impure->peerGroupStart;
+
+			if (--rangePos < impure->partitionBlock.startPosition)
+				break;
 
 			//// FIXME: Going backward may be slow...
 
@@ -1067,25 +1134,20 @@ SINT64 WindowedStream::WindowStream::locateFrameRange(thread_db* tdbb, Request* 
 
 		if (frame == m_frameExtent->frame1)
 			++rangePos;
-		else if (rangePos >= impure->partitionBlock.startPosition)
+		else if (rangePos == position)
 		{
-			// This should be necessary for the case where offsetDesc is 0.
-
-			while (++rangePos <= impure->partitionBlock.endPosition)
-			{
-				if (!m_next->getRecord(tdbb))
-					fb_assert(false);
-
-				if (lookForChange(tdbb, request, &m_order->expressions, m_order,
-						impure->orderValues))
-				{
-					break;
-				}
-			}
-
-			--rangePos;
+			// The bound is the current value (offset 0), so the frame ends with the peer group.
+			rangePos = knownPeerGroup ? impure->peerGroupEnd :
+				locatePeerGroupEnd(tdbb, request, impure, position);
 		}
+		// Otherwise the backward scan stopped at the last record not after the bound, which is
+		// already the end of its peer group.
 	}
+
+	// The frame start found as the current record (offset 0 or NULL value) is the start of its peer
+	// group. When the frame is reused by the peer group, it is located for its first record.
+	if (frame == m_frameExtent->frame1 && rangePos == position && knownPeerGroup)
+		rangePos = impure->peerGroupStart;
 
 	m_next->locate(tdbb, position);
 
