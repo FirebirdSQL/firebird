@@ -132,6 +132,31 @@ namespace {
 														 Arg::Str(file_name));
 		}
 
+		// Create missing path components
+		ObjectsArray<PathName> paths;
+		PathName name = file_name;
+
+		for (;;)
+		{
+			PathName path, file;
+			PathUtils::splitLastComponent(path, file, name);
+			if (path.isEmpty())
+				break;
+
+			int rc = PathUtils::makeDir(path.c_str());
+			if (rc == 0 || rc == EEXIST)
+				break;
+			paths.push(path);
+			name = path;
+		}
+
+		while (paths.hasData())
+		{
+			PathName path(paths.pop());
+			if (PathUtils::makeDir(path.c_str()) != 0)
+				break;
+		}
+
 		// If the database is updateable, then try opening the external files in
 		// RW mode. If the DB is ReadOnly, then open the external files only in
 		// ReadOnly mode, thus being consistent.
@@ -275,32 +300,6 @@ ExternalFile* EXT_file(jrd_rel* relation, const TEXT* file_name) //, bid* descri
 		file_name = newName.c_str();
 		name = newName;
 	}
-
-	// Create missing path components
-	ObjectsArray<PathName> paths;
-
-	for (;;)
-	{
-		PathName path, file;
-		PathUtils::splitLastComponent(path, file, name);
-		if (path.isEmpty())
-			break;
-
-		int rc = PathUtils::makeDir(path.c_str());
-		if (rc == 0 || rc == EEXIST)
-			break;
-		paths.push(path);
-		name = path;
-	}
-
-	while (paths.hasData())
-	{
-		PathName path(paths.pop());
-		if (PathUtils::makeDir(path.c_str()) != 0)
-			break;
-	}
-
-	paths.clear();
 
 	ExternalFile* file = FB_NEW_RPT(*relation->rel_pool, (strlen(file_name) + 1)) ExternalFile();
 	relation->rel_file = file;
