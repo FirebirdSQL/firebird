@@ -1462,6 +1462,7 @@ COMMIT WORK;
 (-901, '00', '000', 24, 86, 'nbackup_clean_hist_missed', NULL, NULL)
 (-901, '00', '000', 24, 87, 'nbackup_keep_hist_missed', NULL, NULL)
 (-901, '00', '000', 24, 88, 'nbackup_second_keep_switch', NULL, NULL)
+(-901, '00', '000', 24, 90, 'nbackup_miss_backup_file', NULL, NULL)
 -- FBTRACEMGR
 (-901, '00', '000', 25, 30, 'trace_conflict_acts', NULL, NULL)
 (-901, '00', '000', 25, 31, 'trace_act_notfound', NULL, NULL)

@@ -1464,6 +1464,7 @@ static const struct {
 	{"nbackup_clean_hist_missed", 337117270},
 	{"nbackup_keep_hist_missed", 337117271},
 	{"nbackup_second_keep_switch", 337117272},
+	{"nbackup_miss_backup_file", 337117274},
 	{"trace_conflict_acts", 337182750},
 	{"trace_act_notfound", 337182751},
 	{"trace_switch_once", 337182752},

@@ -2936,6 +2936,8 @@ C --
       PARAMETER (GDS__nbackup_keep_hist_missed         = 337117271)
       INTEGER*4 GDS__nbackup_second_keep_switch      
       PARAMETER (GDS__nbackup_second_keep_switch       = 337117272)
+      INTEGER*4 GDS__nbackup_miss_backup_file        
+      PARAMETER (GDS__nbackup_miss_backup_file         = 337117274)
       INTEGER*4 GDS__trace_conflict_acts             
       PARAMETER (GDS__trace_conflict_acts              = 337182750)
       INTEGER*4 GDS__trace_act_notfound              

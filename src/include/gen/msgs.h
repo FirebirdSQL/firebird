@@ -1467,6 +1467,7 @@ Data source : @4"},		/* eds_statement */
 	{337117270, "-KEEP can be used only with -CLEAN_HISTORY"},		/* nbackup_clean_hist_missed */
 	{337117271, "-KEEP is required with -CLEAN_HISTORY"},		/* nbackup_keep_hist_missed */
 	{337117272, "-KEEP can be used one time only"},		/* nbackup_second_keep_switch */
+	{337117274, "No backup file provided for incremental restore"},		/* nbackup_miss_backup_file */
 	{337182750, "conflicting actions \"@1\" and \"@2\" found"},		/* trace_conflict_acts */
 	{337182751, "action switch not found"},		/* trace_act_notfound */
 	{337182752, "switch \"@1\" must be set only once"},		/* trace_switch_once */

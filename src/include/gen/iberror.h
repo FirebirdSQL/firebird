@@ -1498,6 +1498,7 @@ const ISC_STATUS isc_nbackup_clean_hist_misuse        = 337117269L;
 const ISC_STATUS isc_nbackup_clean_hist_missed        = 337117270L;
 const ISC_STATUS isc_nbackup_keep_hist_missed         = 337117271L;
 const ISC_STATUS isc_nbackup_second_keep_switch       = 337117272L;
+const ISC_STATUS isc_nbackup_miss_backup_file         = 337117274L;
 const ISC_STATUS isc_trace_conflict_acts              = 337182750L;
 const ISC_STATUS isc_trace_act_notfound               = 337182751L;
 const ISC_STATUS isc_trace_switch_once                = 337182752L;
@@ -1509,7 +1510,7 @@ const ISC_STATUS isc_trace_switch_user_only           = 337182757L;
 const ISC_STATUS isc_trace_switch_param_miss          = 337182758L;
 const ISC_STATUS isc_trace_param_act_notcompat        = 337182759L;
 const ISC_STATUS isc_trace_mandatory_switch_miss      = 337182760L;
-const ISC_STATUS isc_err_max                          = 1453;
+const ISC_STATUS isc_err_max                          = 1454;
 
 #else /* c definitions */
 
@@ -2977,6 +2978,7 @@ const ISC_STATUS isc_err_max                          = 1453;
 #define isc_nbackup_clean_hist_missed        337117270L
 #define isc_nbackup_keep_hist_missed         337117271L
 #define isc_nbackup_second_keep_switch       337117272L
+#define isc_nbackup_miss_backup_file         337117274L
 #define isc_trace_conflict_acts              337182750L
 #define isc_trace_act_notfound               337182751L
 #define isc_trace_switch_once                337182752L
@@ -2988,7 +2990,7 @@ const ISC_STATUS isc_err_max                          = 1453;
 #define isc_trace_switch_param_miss          337182758L
 #define isc_trace_param_act_notcompat        337182759L
 #define isc_trace_mandatory_switch_miss      337182760L
-#define isc_err_max                          1453
+#define isc_err_max                          1454
 
 #endif
 

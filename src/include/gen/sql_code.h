@@ -1463,6 +1463,7 @@ static const struct {
 	{337117270, -901}, /*  86 nbackup_clean_hist_missed */
 	{337117271, -901}, /*  87 nbackup_keep_hist_missed */
 	{337117272, -901}, /*  88 nbackup_second_keep_switch */
+	{337117274, -901}, /*  90 nbackup_miss_backup_file */
 	{337182750, -901}, /*  30 trace_conflict_acts */
 	{337182751, -901}, /*  31 trace_act_notfound */
 	{337182752, -901}, /*  32 trace_switch_once */

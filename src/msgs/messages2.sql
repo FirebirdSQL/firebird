@@ -3612,6 +3612,8 @@ Analyzing database pages ...', NULL, NULL);
 ('nbackup_clean_hist_missed', 'nbackup', 'nbackup.cpp', NULL, 24, 86, NULL, '-KEEP can be used only with -CLEAN_HISTORY', NULL, NULL)
 ('nbackup_keep_hist_missed', 'nbackup', 'nbackup.cpp', NULL, 24, 87, NULL, '-KEEP is required with -CLEAN_HISTORY', NULL, NULL)
 ('nbackup_second_keep_switch', 'nbackup', 'nbackup.cpp', NULL, 24, 88, NULL, '-KEEP can be used one time only', NULL, NULL)
+(NULL, 'restore_database', 'nbackup.cpp', NULL, 24, 89, NULL, 'Enter name of the incremental backup file ("." - do not restore further):', NULL, NULL)
+('nbackup_miss_backup_file', 'NBackup::restore_database', 'nbackup.cpp', NULL, 24, 90, NULL, 'No backup file provided for incremental restore', NULL, NULL)
 -- FBTRACEMGR
 -- All messages use the new format.
 (NULL, 'usage', 'TraceCmdLine.cpp', NULL, 25, 1, NULL, 'Firebird Trace Manager version @1', NULL, NULL)
