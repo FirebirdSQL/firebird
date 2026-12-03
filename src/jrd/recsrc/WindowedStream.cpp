@@ -2029,24 +2029,8 @@ SINT64 WindowedStream::WindowStream::locateFrameRange(thread_db* tdbb, Request* 
 			// The bound is the current value (offset 0), so the frame ends with the peer group.
 			rangePos = impure->peerGroupEnd;
 		}
-		else if (rangePos >= impure->partitionBlock.startPosition)
-		{
-			// This should be necessary for the case where offsetDesc is 0.
-
-			while (++rangePos <= impure->partitionBlock.endPosition)
-			{
-				if (!m_next->getRecord(tdbb))
-					fb_assert(false);
-
-				if (lookForChange(tdbb, request, &m_order->expressions, m_order,
-						impure->orderValues))
-				{
-					break;
-				}
-			}
-
-			--rangePos;
-		}
+		// Otherwise the backward scan stopped at the last record not after the bound, which is
+		// already the end of its peer group.
 	}
 
 	// The frame start found as the current record (offset 0 or NULL value) is the start of its peer
