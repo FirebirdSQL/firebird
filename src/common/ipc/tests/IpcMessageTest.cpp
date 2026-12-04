@@ -279,5 +279,24 @@ BOOST_AUTO_TEST_CASE(ServerDisconnectMessageTest)
 }
 
 
+#ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
+BOOST_AUTO_TEST_CASE(SharedSignalWaitTimeoutTest)
+{
+	// An unsignalled wait must last its timeout, or every wait loop in IpcMessage spins.
+	IpcSharedSignal signal;
+
+	const auto start = std::chrono::steady_clock::now();
+	const bool signalled = signal.wait(std::chrono::milliseconds(200));
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+
+	BOOST_CHECK(!signalled);
+	BOOST_CHECK(elapsed >= std::chrono::milliseconds(150));
+
+	signal.signal();
+	BOOST_CHECK(signal.wait(std::chrono::milliseconds(200)));
+}
+#endif
+
+
 BOOST_AUTO_TEST_SUITE_END()	// IpcMessageSuite
 BOOST_AUTO_TEST_SUITE_END()	// CommonSuite
