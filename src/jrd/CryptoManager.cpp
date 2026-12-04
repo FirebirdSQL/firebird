@@ -69,7 +69,7 @@ namespace
 	const UCHAR CRYPT_CHANGE = LCK_PW;
 	const UCHAR CRYPT_INIT = LCK_EX;
 
-	constexpr int MAX_PLUGIN_NAME_LEN = sizeof(Ods::header_page::hdr_crypt_plugin) - 1;
+	constexpr int MAX_PLUGIN_NAME_LEN = MAX_UCHAR;
 }
 
 
@@ -423,8 +423,10 @@ namespace Jrd
 			else
 				keyName = "";
 
-			loadPlugin(tdbb, hdr->hdr_crypt_plugin);
-			pluginName = hdr->hdr_crypt_plugin;
+			if (hc.find(Ods::HDR_crypt_plugin_name))
+				hc.getString(pluginName);
+
+			loadPlugin(tdbb, pluginName.c_str());
 			string valid;
 			calcValidation(valid, cryptPlugin);
 			if (hc.find(Ods::HDR_crypt_hash))
@@ -698,7 +700,8 @@ namespace Jrd
 			if (crypt)
 			{
 				header->hdr_flags |= Ods::hdr_encrypted;
-				plugName.copyTo(header->hdr_crypt_plugin, sizeof(header->hdr_crypt_plugin));
+				hc.deleteWithTag(Ods::HDR_crypt_plugin_name);
+				hc.insertString(Ods::HDR_crypt_plugin_name, plugName);
 				calcValidation(hash, cryptPlugin);
 				hc.deleteWithTag(Ods::HDR_crypt_hash);
 				hc.insertString(Ods::HDR_crypt_hash, hash);
@@ -975,7 +978,13 @@ namespace Jrd
 			crypt = hdr->hdr_flags & Ods::hdr_encrypted ? true : false;
 
 			// If we are going to start crypt thread, we need plugin to be loaded
-			loadPlugin(tdbb, hdr->hdr_crypt_plugin);
+			ClumpletWriter hc(ClumpletWriter::UnTagged, hdr->hdr_page_size);
+			string pluginName;
+			hdr.getClumplets(hc);
+			if (hc.find(Ods::HDR_crypt_plugin_name))
+				hc.getString(pluginName);
+
+			loadPlugin(tdbb, pluginName.c_str());
 
 			releasingLock = true;
 			LCK_release(tdbb, threadLock);
@@ -1177,6 +1186,7 @@ namespace Jrd
 				hdr.getClumplets(hc);
 				hc.deleteWithTag(Ods::HDR_crypt_hash);
 				hc.deleteWithTag(Ods::HDR_crypt_key);
+				hc.deleteWithTag(Ods::HDR_crypt_plugin_name);
 				hdr.setClumplets(hc);
 			}
 		}
@@ -1444,19 +1454,23 @@ namespace Jrd
 		for database:
 			hdr_flags & (hdr_crypt_process | hdr_encrypted)
 			hdr_crypt_page
-			hdr_crypt_plugin
+			HDR_crypt_plugin_name
 			HDR_crypt_key
 			HDR_crypt_hash
 		*/
+
+		ClumpletWriter hc(ClumpletWriter::UnTagged, hdr->hdr_page_size);
+		hdr.getClumplets(hc);
+
+		string pluginName;
+		if (hc.find(Ods::HDR_crypt_plugin_name))
+			hc.getString(pluginName);
 
 		signature.printf("%d %d %d %s",
 			(hdr->hdr_flags & Ods::hdr_crypt_process ? 1 : 0),
 			(hdr->hdr_flags & Ods::hdr_encrypted ? 1 : 0),
 			hdr->hdr_crypt_page,
-			hdr->hdr_crypt_plugin);
-
-		ClumpletWriter hc(ClumpletWriter::UnTagged, hdr->hdr_page_size);
-		hdr.getClumplets(hc);
+			pluginName.c_str());
 
 		addClumplet(signature, hc, Ods::HDR_crypt_key);
 		addClumplet(signature, hc, Ods::HDR_crypt_hash);
@@ -1466,7 +1480,7 @@ namespace Jrd
 		unsigned len = signature.length();
 		len &= ~(QUANTUM - 1);
 
-		loadPlugin(tdbb, hdr->hdr_crypt_plugin);
+		loadPlugin(tdbb, pluginName.c_str());
 
 		string enc;
 		FbLocalStatus sv;
