@@ -373,7 +373,7 @@ void EXE_assignment(thread_db* tdbb, const ValueExprNode* to, dsc* from_desc,
 
 	SSHORT null = from_desc ? 0 : -1;
 
-	if (!null && missing && MOV_compare(tdbb, missing, from_desc) == 0)
+	if (!null && missing && MOV_compare2(tdbb, missing, from_desc).is(Cmp::Equal))
 		null = -1;
 
 	USHORT* impure_flags = NULL;

@@ -839,7 +839,7 @@ void Applier::updateRecord(thread_db* tdbb, TraNumber traNum,
 				const auto orgFlag = EVL_field(NULL, orgRecord, id, &from);
 				const auto newFlag = EVL_field(NULL, newRecord, id, &to);
 
-				if (orgFlag == newFlag && (!newFlag || !MOV_compare(tdbb, &from, &to)))
+				if (orgFlag == newFlag && (!newFlag || MOV_compare2(tdbb, &from, &to).is(Cmp::Distinct)))
 				{
 					const auto flag = EVL_field(NULL, orgRpb.rpb_record, id, &from);
 
@@ -1141,7 +1141,7 @@ bool Applier::compareKey(thread_db* tdbb, jrd_rel* relation, const index_desc& i
 		const bool null1 = !EVL_field(relation, record1, field_id, &desc1);
 		const bool null2 = !EVL_field(relation, record2, field_id, &desc2);
 
-		if (null1 != null2 || (!null1 && MOV_compare(tdbb, &desc1, &desc2)))
+		if (null1 != null2 || (!null1 && MOV_compare2(tdbb, &desc1, &desc2).is(Cmp::Distinct)))
 		{
 			equal = false;
 			break;

@@ -4236,7 +4236,7 @@ dsc* CorrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 
 				const Decimal128 divisor = varPopX.sqrt(decSt).mul(decSt, varPopY.sqrt(decSt));
 
-				if (divisor.compare(decSt, CDecimal128(0)) == 0)
+				if (divisor.compare(decSt, CDecimal128(0)).is(Cmp::Equal | Cmp::Undef))
 					return NULL;
 
 				dec = covarPop.div(decSt, divisor);
@@ -4490,25 +4490,25 @@ dsc* RegrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 				break;
 
 			case TYPE_REGR_INTERCEPT:
-				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
+				if (varPopX.compare(decSt, CDecimal128(0)).is(Cmp::Equal | Cmp::Undef))
 					return NULL;
 				else
 					decimal128Val = avgY.sub(decSt, slope.mul(decSt, avgX));
 				break;
 
 			case TYPE_REGR_R2:
-				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
+				if (varPopX.compare(decSt, CDecimal128(0)).is(Cmp::Equal | Cmp::Undef))
 					return NULL;
-				else if (varPopY.compare(decSt, CDecimal128(0)) == 0)
+				else if (varPopY.compare(decSt, CDecimal128(0)).is(Cmp::Equal))
 					decimal128Val.set(1, decSt, 0);
-				else if (sq.compare(decSt, CDecimal128(0)) == 0)
+				else if (sq.compare(decSt, CDecimal128(0)).is(Cmp::Equal | Cmp::Undef))
 					return NULL;
 				else
 					decimal128Val = corr.mul(decSt, corr);
 				break;
 
 			case TYPE_REGR_SLOPE:
-				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
+				if (varPopX.compare(decSt, CDecimal128(0)).is(Cmp::Equal | Cmp::Undef))
 					return NULL;
 				else
 					decimal128Val = slope;

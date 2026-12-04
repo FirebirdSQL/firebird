@@ -5208,7 +5208,7 @@ dsc* evlLnLog10(thread_db* tdbb, const SysFunction* function, const NestValueArr
 		const DecimalStatus decSt = tdbb->getAttachment()->att_dec_status;
 		Decimal128 d = MOV_get_dec128(tdbb, value);
 
-		if (d.compare(decSt, CDecimal128(0)) <= 0)
+		if (d.isNan() || d.totalOrder(CDecimal128(0)) <= 0)
 		{
 			status_exception::raise(Arg::Gds(isc_expression_eval_err) <<
 										Arg::Gds(isc_sysf_argmustbe_positive) <<
@@ -5287,14 +5287,14 @@ dsc* evlLog(thread_db* tdbb, const SysFunction* function, const NestValueArray& 
 		const Decimal128 v1 = MOV_get_dec128(tdbb, value[0]);
 		const Decimal128 v2 = MOV_get_dec128(tdbb, value[1]);
 
-		if (v1.compare(decSt, CDecimal128(0)) <= 0)
+		if (v1.isNan() || v1.totalOrder(CDecimal128(0)) <= 0)
 		{
 			status_exception::raise(Arg::Gds(isc_expression_eval_err) <<
 										Arg::Gds(isc_sysf_basemustbe_positive) <<
 											Arg::Str(function->name));
 		}
 
-		if (v2.compare(decSt, CDecimal128(0)) <= 0)
+		if (v2.isNan() || v2.totalOrder(CDecimal128(0)) <= 0)
 		{
 			status_exception::raise(Arg::Gds(isc_expression_eval_err) <<
 										Arg::Gds(isc_sysf_argmustbe_positive) <<
@@ -6651,15 +6651,15 @@ dsc* evlSqrt(thread_db* tdbb, const SysFunction* function, const NestValueArray&
 	if (value->isDecOrInt128())
 	{
 		const DecimalStatus decSt = tdbb->getAttachment()->att_dec_status;
-		impure->vlu_misc.vlu_dec128 = MOV_get_dec128(tdbb, value);
+		auto v = MOV_get_dec128(tdbb, value);
 
-		if (impure->vlu_misc.vlu_dec128.compare(decSt, CDecimal128(0)) < 0)
+		if (v.isNan() || v.totalOrder(CDecimal128(0)) < 0)
 		{
 			status_exception::raise(Arg::Gds(isc_expression_eval_err) <<
 									Arg::Gds(isc_sysf_argmustbe_nonneg) << Arg::Str(function->name));
 		}
 
-		impure->vlu_misc.vlu_dec128 = impure->vlu_misc.vlu_dec128.sqrt(decSt);
+		impure->vlu_misc.vlu_dec128 = v.sqrt(decSt);
 		impure->vlu_desc.makeDecimal128(&impure->vlu_misc.vlu_dec128);
 	}
 	else

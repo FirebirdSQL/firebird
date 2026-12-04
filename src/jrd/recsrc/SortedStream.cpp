@@ -322,7 +322,7 @@ bool SortedStream::compareKeys(const UCHAR* p, const UCHAR* q) const
 			dsc desc2 = item->desc;
 			desc2.dsc_address = const_cast<UCHAR*>(q) + (IPTR) desc2.dsc_address;
 
-			if (MOV_compare(tdbb, &desc1, &desc2))
+			if (MOV_compare2(tdbb, &desc1, &desc2).is(Cmp::Distinct))
 				return false;
 		}
 	}
@@ -571,7 +571,7 @@ void SortedStream::mapData(thread_db* tdbb, Request* request, UCHAR* data) const
 						recDesc = &to;
 					}
 
-					if (MOV_compare(tdbb, &sortDesc, recDesc))
+					if (MOV_compare2(tdbb, &sortDesc, recDesc).is(Cmp::Distinct))
 					{
 						keysChanged = true;
 						break;

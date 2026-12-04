@@ -11710,10 +11710,10 @@ dsc* SubQueryNode::execute(thread_db* tdbb, Request* request) const
 					if (!value)
 						continue;
 
-					int result;
+					Cmp result;
 
-					if (isNull || ((result = MOV_compare(tdbb, value, desc)) < 0 && blrOp == blr_minimum) ||
-						(blrOp != blr_minimum && result > 0))
+					if (isNull || ((result = MOV_compare2(tdbb, value, desc)).is(Cmp::Less) && blrOp == blr_minimum) ||
+						(blrOp != blr_minimum && result.is(Cmp::Greater)))
 					{
 						isNull = false;
 						EVL_make_value(tdbb, value, impure);

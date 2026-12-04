@@ -203,7 +203,7 @@ bool CVT2_get_binary_comparable_desc(dsc* result, const dsc* arg1, const dsc* ar
 }
 
 
-static int cmp_numeric_string(const dsc* arg1, const dsc* arg2, Firebird::DecimalStatus decSt)
+static Cmp cmp_numeric_string(const dsc* arg1, const dsc* arg2, Firebird::DecimalStatus decSt)
 {
 /**************************************
  *
@@ -236,7 +236,7 @@ static int cmp_numeric_string(const dsc* arg1, const dsc* arg2, Firebird::Decima
 }
 
 
-int CVT2_compare(const dsc* arg1, const dsc* arg2, Firebird::DecimalStatus decSt)
+Cmp CVT2_compare(const dsc* arg1, const dsc* arg2, Firebird::DecimalStatus decSt)
 {
 /**************************************
  *
@@ -482,7 +482,11 @@ int CVT2_compare(const dsc* arg1, const dsc* arg2, Firebird::DecimalStatus decSt
 	// Handle heterogeneous compares
 
 	if (CVT2_compare_priority[arg1->dsc_dtype] < CVT2_compare_priority[arg2->dsc_dtype])
-		return -CVT2_compare(arg2, arg1, decSt);
+	{
+		auto rc = CVT2_compare(arg2, arg1, decSt);
+		rc.negate();
+		return rc;
+	}
 
 	// At this point, the type of arg1 is guaranteed to be "greater than" arg2,
 	// in the sense that it is the preferred type for comparing the two.

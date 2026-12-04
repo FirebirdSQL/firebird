@@ -35,6 +35,7 @@
 #include <string.h>
 
 #include "classes/fb_string.h"
+#include "classes/Cmp.h"
 
 extern "C"
 {
@@ -170,7 +171,7 @@ public:
 	void toString(DecimalStatus decSt, unsigned length, char* to) const;
 	void toString(string& to) const;
 
-	int compare(DecimalStatus decSt, Decimal64 tgt) const;
+	Cmp compare(DecimalStatus decSt, Decimal64 tgt) const;
 	bool isInf() const;
 	bool isNan() const;
 	int sign() const;
@@ -243,7 +244,7 @@ public:
 	Decimal64 toDecimal64(DecimalStatus decSt) const;
 
 	UCHAR* getBytes();
-	int compare(DecimalStatus decSt, Decimal128 tgt) const;
+	Cmp compare(DecimalStatus decSt, Decimal128 tgt) const;
 
 	void setScale(DecimalStatus decSt, int scale);
 

@@ -1791,7 +1791,7 @@ void IDX_modify_flag_uk_modified(thread_db* tdbb,
 			const bool flag_org = EVL_field(relation, org_rpb->rpb_record, field_id, &desc1);
 			const bool flag_new = EVL_field(relation, new_rpb->rpb_record, field_id, &desc2);
 
-			if (flag_org != flag_new || (flag_new && MOV_compare(tdbb, &desc1, &desc2)))
+			if (flag_org != flag_new || (flag_new && MOV_compare2(tdbb, &desc1, &desc2).is(Cmp::Distinct)))
 			{
 				new_rpb->rpb_flags |= rpb_uk_modified;
 				CCH_RELEASE(tdbb, &window);
@@ -1982,7 +1982,7 @@ static bool cmpRecordKeys(thread_db* tdbb,
 
 			if (const auto recDesc = BTR_eval_expression(tdbb, idx1, rec1))
 			{
-				if (!MOV_compare(tdbb, recDesc, idxDesc))
+				if (MOV_compare2(tdbb, recDesc, idxDesc).is(Cmp::Equal))
 					return true;
 			}
 		}
@@ -2006,7 +2006,7 @@ static bool cmpRecordKeys(thread_db* tdbb,
 			field_id = idx2->idx_rpt[i].idx_field;
 			const bool flag_idx = EVL_field(rel2, rec2, field_id, &desc2);
 
-			if (flag_rec != flag_idx || (flag_rec && MOV_compare(tdbb, &desc1, &desc2)))
+			if (flag_rec != flag_idx || (flag_rec && MOV_compare2(tdbb, &desc1, &desc2).is(Cmp::Distinct)))
 				break;
 
 			all_nulls = all_nulls && !flag_rec && !flag_idx;

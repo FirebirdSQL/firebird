@@ -27,9 +27,11 @@
 #include "../common/dsc.h"
 #include "../jrd/jrd.h"
 #include "../jrd/val.h"
+#include "../common/classes/Cmp.h"
 
-struct dsc;
 struct vary;
+
+Firebird::Cmp	MOV_compare2(Jrd::thread_db*, const dsc*, const dsc*);
 
 int		MOV_compare(Jrd::thread_db*, const dsc*, const dsc*);
 double	MOV_date_to_double(const dsc*);

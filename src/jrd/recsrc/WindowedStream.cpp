@@ -1446,7 +1446,7 @@ void WindowedStream::WindowStream::getFrameValue(thread_db* tdbb, Request* reque
 			if (frame->bound == Frame::Bound::PRECEDING)
 				impureValue->vlux_count = -impureValue->vlux_count;
 		}
-		else if (MOV_compare(tdbb, desc, &zeroDsc) < 0)
+		else if (MOV_compare2(tdbb, desc, &zeroDsc).is(Cmp::Less | Cmp::Undef))
 			error = true;
 
 		if (!error)

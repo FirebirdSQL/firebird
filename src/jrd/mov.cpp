@@ -55,6 +55,24 @@ int MOV_compare(Jrd::thread_db* tdbb, const dsc* arg1, const dsc* arg2)
  *	Compare two descriptors.  Return (-1, 0, 1) if a<b, a=b, or a>b.
  *
  **************************************/
+	auto cmp = MOV_compare2(tdbb, arg1, arg2);
+	cmp.raise();
+	return cmp.getValue();
+}
+
+
+Cmp MOV_compare2(Jrd::thread_db* tdbb, const dsc* arg1, const dsc* arg2)
+{
+/**************************************
+ *
+ *	M O V _ c o m p a r e 2
+ *
+ **************************************
+ *
+ * Functional description
+ *	Compare two descriptors.  Return Cmp with may be error vector.
+ *
+ **************************************/
 	fb_assert(!(arg1->dsc_flags & DSC_null));
 	fb_assert(!(arg2->dsc_flags & DSC_null));
 
@@ -78,6 +96,7 @@ double MOV_date_to_double(const dsc* desc)
 
 	return CVT_date_to_double(desc);
 }
+
 
 void MOV_double_to_date(double real, SLONG fixed[2])
 {

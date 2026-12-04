@@ -855,7 +855,7 @@ TriState ComparativeBoolNode::execute(thread_db* tdbb, Request* request) const
 		return TriState::empty();
 
 	force_equal |= (request->req_flags & req_same_tx_upd) != 0;
-	int comparison; // while the two switch() below are in sync, no need to initialize
+	Cmp comparison; // while the two switch() below are in sync, no need to initialize
 
 	switch (blrOp)
 	{
@@ -866,14 +866,14 @@ TriState ComparativeBoolNode::execute(thread_db* tdbb, Request* request) const
 		case blr_lss:
 		case blr_leq:
 		case blr_neq:
-			comparison = MOV_compare(tdbb, desc[0], desc[1]);
+			comparison = MOV_compare2(tdbb, desc[0], desc[1]);
 			break;
 
 		case blr_between:
 			if (!null2)
 			{
-				comparison = MOV_compare(tdbb, desc[0], desc[1]);
-				if (comparison < 0)
+				comparison = MOV_compare2(tdbb, desc[0], desc[1]);
+				if (comparison.is(Cmp::Less))
 					return TriState(false);
 			}
 			else
@@ -891,36 +891,45 @@ TriState ComparativeBoolNode::execute(thread_db* tdbb, Request* request) const
 
 	request->req_flags &= ~req_same_tx_upd;
 
+	if (comparison.is(Cmp::Undef) && blrOp != blr_between)
+		return TriState::empty();
+
+	int cmp = comparison.is(Cmp::Undef) ? -1 : comparison.getValue();
+
 	switch (blrOp)
 	{
 		case blr_eql:
 		case blr_equiv:
-			return TriState(comparison == 0);
+			return TriState(cmp == 0);
 
 		case blr_gtr:
-			return TriState(comparison > 0);
+			return TriState(cmp > 0);
 
 		case blr_geq:
-			return TriState(comparison >= 0);
+			return TriState(cmp >= 0);
 
 		case blr_lss:
-			return TriState(comparison < 0);
+			return TriState(cmp < 0);
 
 		case blr_leq:
-			return TriState(comparison <= 0);
+			return TriState(cmp <= 0);
 
 		case blr_neq:
-			return TriState(comparison != 0);
+			return TriState(cmp != 0);
 
 		case blr_between:
 			desc[1] = EVL_expr(tdbb, request, arg3);
 			if (!desc[1])
-				return (!null2 && comparison < 0) ? TriState(false) : TriState::empty();
+				return (!null2 && cmp < 0) ? TriState(false) : TriState::empty();
 
 			{
 				// arg1 <= arg3
-				const bool cmp1_3 = (MOV_compare(tdbb, desc[0], desc[1]) <= 0);
-				return (null2 && cmp1_3) ? TriState::empty() : TriState(cmp1_3);
+				Cmp comparison1_3 = MOV_compare2(tdbb, desc[0], desc[1]);
+				if (comparison1_3.is(Cmp::Undef))
+					return TriState::empty();
+
+				const bool cmp1_3 = comparison1_3.is(Cmp::LeEq);
+				return ((null2 || comparison.is(Cmp::Undef)) && cmp1_3) ? TriState::empty() : TriState(cmp1_3);
 			}
 
 		case blr_containing:
@@ -1580,7 +1589,7 @@ TriState InListBoolNode::execute(thread_db* tdbb, Request* request) const
 			{
 				if (const auto valueDesc = EVL_expr(tdbb, request, value))
 				{
-					if (!MOV_compare(tdbb, argDesc, valueDesc))
+					if (MOV_compare2(tdbb, argDesc, valueDesc).is(Cmp::Equal))
 					{
 						anyMatch = true;
 						break;

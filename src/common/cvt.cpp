@@ -3427,6 +3427,9 @@ Int128 CVT_get_int128(const dsc* desc, SSHORT scale, DecimalStatus decSt, ErrorF
 			else
 				tmp = *((Decimal128*) p);
 
+			if (tmp.isNan())
+				err(Arg::Gds(isc_arith_except) << Arg::Gds(isc_numeric_out_of_range));
+
 			tmp.setScale(decSt, -scale);
 
 			/* make sure the cast will succeed
@@ -3438,7 +3441,7 @@ Int128 CVT_get_int128(const dsc* desc, SSHORT scale, DecimalStatus decSt, ErrorF
 			   of the significant (sometimes miscalled "mantissa") of the
 			   double, and thus will have no effect on the sum. */
 
-			if (tmp.compare(decSt, I128_MIN_dcft) < 0 || I128_MAX_dcft.compare(decSt, tmp) < 0)
+			if (tmp.totalOrder(I128_MIN_dcft) < 0 || I128_MAX_dcft.totalOrder(tmp) < 0)
 				err(Arg::Gds(isc_arith_except) << Arg::Gds(isc_numeric_out_of_range));
 
 			int128.set(decSt, tmp);

@@ -73,13 +73,13 @@ constexpr Dec2fb dec2fb[] = {
 class DecimalContext : public decContext
 {
 public:
-	DecimalContext(const Decimal64*, DecimalStatus ds, bool dblErr = false)
+	DecimalContext(const Decimal64*, DecimalStatus ds, bool dblErr = false) noexcept
 		: decSt(ds), dblError(dblErr)
 	{
 		init(DEC_INIT_DECIMAL64);
 	}
 
-	DecimalContext(const Decimal128*, DecimalStatus ds, bool dblErr = false)
+	DecimalContext(const Decimal128*, DecimalStatus ds, bool dblErr = false) noexcept
 		: decSt(ds), dblError(dblErr)
 	{
 		init(DEC_INIT_DECIMAL128);
@@ -95,11 +95,34 @@ public:
 		checkForExceptions();
 	}
 
+	bool hasExceptions() noexcept
+	{
+		return decSt.decExtFlag & decContextGetStatus(this);
+	}
+
+	Cmp makeError()
+	{
+		return Cmp(Arg::Gds(findException()));
+	}
+
+private:
+	DecimalStatus decSt;
+	bool dblError;			// Raise double proecision related errors instead decfloat
+
 	void checkForExceptions()
 	{
-		USHORT unmaskedExceptions = decSt.decExtFlag & decContextGetStatus(this);
-		if (!unmaskedExceptions)
+		if (!hasExceptions())
 			return;
+
+		auto status = findException();
+		if (status)
+			Arg::Gds(status).raise();
+	}
+
+	ISC_STATUS findException()
+	{
+		USHORT unmaskedExceptions = decSt.decExtFlag & decContextGetStatus(this);
+		fb_assert(unmaskedExceptions);
 
 		decContextZeroStatus(this);
 
@@ -107,15 +130,14 @@ public:
 		{
 			// Arg::Gds(isc_arith_except) as first vector element ?
 			if (e->decError & unmaskedExceptions)
-				Arg::Gds(dblError ? e->fbDoubleError : e->fbError).raise();
+				return dblError ? e->fbDoubleError : e->fbError;
 		}
+
+		fb_assert(false);
+		return 0;	//compiler silencer
 	}
 
-private:
-	DecimalStatus decSt;
-	bool dblError;			// Raise double proecision related errors instead decfloat
-
-	void init(int kind)
+	void init(int kind) noexcept
 	{
 		decContextDefault(this, kind);
 		fb_assert(decSt.roundingMode < USHORT(DEC_ROUND_MAX));
@@ -473,14 +495,17 @@ Decimal64 Decimal64::floor(DecimalStatus decSt) const
 	return rc;
 }
 
-int Decimal64::compare(DecimalStatus decSt, Decimal64 tgt) const
+Cmp Decimal64::compare(DecimalStatus decSt, Decimal64 tgt) const
 {
-	DecimalStatus cmpStatus(decSt);
-	cmpStatus.decExtFlag &= ~DEC_IEEE_754_Invalid_operation;
-	DecimalContext context(this, cmpStatus);
+	DecimalContext context(this, decSt);
 	decDouble r;
 	decDoubleCompare(&r, &dec, &tgt.dec, &context);
-	return decDoubleToInt32(&r, &context, DEC_ROUND_HALF_UP);
+	int rc = decDoubleToInt32(&r, &context, DEC_ROUND_HALF_UP);
+
+	if (context.hasExceptions())
+		return context.makeError();
+
+	return rc;
 }
 
 bool Decimal64::isInf() const
@@ -581,7 +606,6 @@ short Decimal64::totalOrder(Decimal64 op2) const
 {
 	decDouble r;
 	decDoubleCompareTotal(&r, &dec, &op2.dec);
-	fb_assert(!decDoubleIsNaN(&r));
 
 	DecimalContext context2(this, 0);
 	return decDoubleToInt32(&r, &context2, DEC_ROUND_HALF_UP);
@@ -742,18 +766,31 @@ double Decimal128::toDouble(DecimalStatus decSt) const
 {
 	DecimalContext context(this, decSt, true);
 
-	if (compare(decSt, dmin) < 0)
+	if (totalOrder(dmin) < 0)
 	{
+		if (decQuadIsNaN(&dec))
+		{
+			decContextSetStatus(&context, DEC_Invalid_operation);
+			return std::numeric_limits<double>::has_quiet_NaN ? -std::numeric_limits<double>::quiet_NaN() : 0.0;
+		}
+
 		decContextSetStatus(&context, DEC_Overflow);
 		return std::numeric_limits<double>::has_infinity ? -std::numeric_limits<double>::infinity() : 0.0;
 	}
-	if (compare(decSt, dmax) > 0)
+
+	if (totalOrder(dmax) > 0)
 	{
+		if (decQuadIsNaN(&dec))
+		{
+			decContextSetStatus(&context, DEC_Invalid_operation);
+			return std::numeric_limits<double>::has_quiet_NaN ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+		}
+
 		decContextSetStatus(&context, DEC_Overflow);
 		return std::numeric_limits<double>::has_infinity ? std::numeric_limits<double>::infinity() : 0.0;
 	}
 
-	if ((!decQuadIsZero(&dec)) && compare(decSt, dzlw) > 0 && compare(decSt, dzup) < 0)
+	if ((!decQuadIsZero(&dec)) && totalOrder(dzlw) > 0 && totalOrder(dzup) < 0)
 	{
 		decContextSetStatus(&context, DEC_Underflow);
 		return 0.0;
@@ -772,7 +809,7 @@ SINT64 Decimal128::toInt64(DecimalStatus decSt, int scale) const
 	wrk.setScale(decSt, -scale);
 	wrk = wrk.quantize(decSt, quant);
 
-	if (wrk.compare(decSt, i64min) < 0 || wrk.compare(decSt, i64max) > 0)
+	if (decQuadIsNaN(&dec) || wrk.totalOrder(i64min) < 0 || wrk.totalOrder(i64max) > 0)
 	{
 		DecimalContext context(this, decSt, true);
 		decContextSetStatus(&context, DEC_Invalid_operation);
@@ -818,12 +855,18 @@ void Decimal128::setScale(DecimalStatus decSt, int scale)
 	}
 }
 
-int Decimal128::compare(DecimalStatus decSt, Decimal128 tgt) const
+Cmp Decimal128::compare(DecimalStatus decSt, Decimal128 tgt) const
 {
 	DecimalContext context(this, decSt);
 	decQuad r;
 	decQuadCompare(&r, &dec, &tgt.dec, &context);
-	return decQuadToInt32(&r, &context, DEC_ROUND_HALF_UP);
+
+	int rc = decQuadToInt32(&r, &context, DEC_ROUND_HALF_UP);
+
+	if (context.hasExceptions())
+		return context.makeError();
+
+	return rc;
 }
 
 bool Decimal128::isInf() const

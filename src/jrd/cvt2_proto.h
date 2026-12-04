@@ -26,11 +26,13 @@
 
 #include "../jrd/jrd.h"
 #include "../jrd/intl.h"
+#include "../common/classes/Cmp.h"
 
 extern const BYTE CVT2_compare_priority[];
 
+Firebird::Cmp	CVT2_compare(const dsc*, const dsc*, Firebird::DecimalStatus);
+
 bool    CVT2_get_binary_comparable_desc(dsc*, const dsc*, const dsc*);
-int		CVT2_compare(const dsc*, const dsc*, Firebird::DecimalStatus);
 int		CVT2_blob_compare(const dsc*, const dsc*, Firebird::DecimalStatus);
 USHORT	CVT2_make_string2(const dsc*, TTypeId, UCHAR**, Jrd::MoveBuffer&, Firebird::DecimalStatus);
 void	CVT2_make_metaname(const dsc* desc, Jrd::MetaName& name, Firebird::DecimalStatus);

@@ -385,7 +385,7 @@ bool ExternalFile::get(thread_db* tdbb, record_param* rpb, FB_UINT64& position)
 			desc = *desc_ptr;
 			desc.dsc_address = record->getData() + (IPTR) desc.dsc_address;
 
-			if (!MOV_compare(tdbb, &literal->litDesc, &desc))
+			if (MOV_compare2(tdbb, &literal->litDesc, &desc).is(Cmp::Equal))
 				continue;
 		}
 
