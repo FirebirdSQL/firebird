@@ -2207,6 +2207,10 @@ void CVT_conversion_error(const dsc* desc, ErrorFunction err, const Exception* o
  *      A data conversion error occurred.  Complain.
  *
  **************************************/
+	
+	if (err == localError)
+		localError(Arg::StatusVector());
+	
 	string message;
 
 	if (desc->isUnknown() || desc->dsc_dtype >= DTYPE_TYPE_MAX)
@@ -2234,17 +2238,6 @@ void CVT_conversion_error(const dsc* desc, ErrorFunction err, const Exception* o
 		// If someone finds a better way, these hacks can be deleted.
 		// Initially I was trapping here status_exception and testing
 		// e.value()[1] == isc_arith_except.
-
-		static thread_local bool in_conversion_error = false;
-		if (in_conversion_error)
-			localError(Arg::StatusVector());
-
-		struct RecursionGuard
-		{
-			bool& flag;
-			RecursionGuard(bool& f) : flag(f) { flag = true; }
-			~RecursionGuard() { flag = false; }
-		} guard(in_conversion_error);
 
 		try
 	    {
