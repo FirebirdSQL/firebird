@@ -120,5 +120,92 @@ BOOST_AUTO_TEST_CASE(IpcChatTest)
 }
 
 
+BOOST_AUTO_TEST_CASE(IpcChatShortLivedClientTest)
+{
+	// A client per request, as the profiler uses: the server's reply must not touch the
+	// client's signals after the client has received the reply and gone away.
+
+	struct Request
+	{
+		unsigned n;
+	};
+
+	struct Response
+	{
+		unsigned n;
+	};
+
+	using RequestMessage = std::variant<Request>;
+	using ResponseMessage = std::variant<Response>;
+
+	const auto testPath = getTempPath();
+
+	const IpcMessageParameters parameters{
+		.physicalName = testPath,
+		.logicalName = "IpcChatShortLivedClientTest",
+		.type = 1,
+		.version = 1
+	};
+
+	IpcChatServer<RequestMessage, ResponseMessage> server(parameters);
+
+	std::atomic<bool> serverFailed = false;
+	std::string serverError;	// cannot use boost.test in another thread
+
+	std::thread serverThread([&]() {
+		try
+		{
+			while (!server.isDisconnected())
+			{
+				const auto requestMessageOpt = server.receive();
+
+				if (!requestMessageOpt.has_value())
+					continue;
+
+				const auto& [requestMessage, clientAddress] = requestMessageOpt.value();
+				const auto& request = std::get<Request>(requestMessage);
+
+				server.sendTo(clientAddress, Response{ .n = request.n * 2 });
+			}
+		}
+		catch (const Exception& ex)
+		{
+			serverError = ex.what();
+			serverFailed = true;
+		}
+	});
+
+	constexpr unsigned NUM_CLIENTS = 1'000;
+	unsigned answered = 0;
+
+	// Without a server thread nobody answers and the client would wait forever.
+	const auto giveUpIfServerFailed = [&] {
+		if (serverFailed)
+			throw std::runtime_error("server thread failed");
+	};
+
+	try
+	{
+		for (unsigned n = 0; n < NUM_CLIENTS; ++n)
+		{
+			IpcChatClient<RequestMessage, ResponseMessage> client(parameters);
+			const auto responseMessageOpt = client.sendAndReceive(Request{ .n = n }, giveUpIfServerFailed);
+
+			if (responseMessageOpt.has_value() && std::get<Response>(responseMessageOpt.value()).n == n * 2)
+				++answered;
+		}
+	}
+	catch (const std::runtime_error&)
+	{
+	}
+
+	server.disconnect();
+	serverThread.join();
+
+	BOOST_CHECK_MESSAGE(!serverFailed, "server thread failed: " + serverError);
+	BOOST_CHECK_EQUAL(answered, NUM_CLIENTS);
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()	// IpcChatSuite
 BOOST_AUTO_TEST_SUITE_END()	// CommonSuite
