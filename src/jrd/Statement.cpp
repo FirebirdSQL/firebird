@@ -480,10 +480,12 @@ Request* Statement::findRequest(thread_db* tdbb, bool unique)
 
 	// Search clones for one request used whenever by this attachment.
 	// If not found, return first inactive request.
-	Request* clone = NULL;
+	Request* clone;
 
 	do
 	{
+		clone = nullptr;
+
 		USHORT count = 0;
 		auto g = requests.readAccessor();
 		const USHORT clones = g->getCount();
@@ -502,7 +504,7 @@ Request* Statement::findRequest(thread_db* tdbb, bool unique)
 				}
 
 				if (unique)
-					return NULL;
+					return nullptr;
 
 				++count;
 			}
