@@ -972,6 +972,9 @@ namespace Jrd
 				SINT64 partitionPending, rangePending;
 				Block partitionBlock, windowBlock;
 				impure_value_ex startOffset, endOffset;
+
+				// Peer group of the current record, for RANGE frames located per record.
+				SINT64 peerGroupStart, peerGroupEnd;
 			};
 
 		public:
@@ -1002,8 +1005,11 @@ namespace Jrd
 
 		private:
 			const void getFrameValue(thread_db* tdbb, Request* request,
-				const Frame* frame, impure_value_ex* impureValue) const;
+				const Frame* frame, impure_value_ex* impureValue, bool* changed = nullptr) const;
 
+			bool reusesPeerFrame() const;
+			SINT64 locatePeerGroupEnd(thread_db* tdbb, Request* request, Impure* impure,
+				SINT64 position) const;
 			SINT64 locateFrameRange(thread_db* tdbb, Request* request, Impure* impure,
 				const Frame* frame, const dsc* offsetDesc, SINT64 position) const;
 
