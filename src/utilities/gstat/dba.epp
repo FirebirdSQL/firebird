@@ -205,6 +205,7 @@ static ULONG analyze_fragments(dba_rel*, const rhdf*);
 static ULONG analyze_versions(dba_rel*, const rhdf*);
 static void analyze_index(const dba_rel*, dba_idx*);
 static ULONG lastUsedPage(ULONG);
+static bool getAllocatedPages(ULONG, ULONG, ULONG&);
 
 #if (defined WIN_NT)
 [[noreturn]] static void db_error(SLONG);
@@ -263,6 +264,7 @@ struct Tablespace
 	ULONG id = INVALID_PAGE_SPACE;
 	MetaString name;
 	dba_fil* file = nullptr;
+	SINT64 file_size = 0;		// Size of the tablespace file in bytes
 
 	// Used for SortedArray::find
 	static ULONG generate(const Tablespace* tablespace) { return tablespace->id; }
@@ -297,7 +299,7 @@ public:
 	USHORT page_size = 0;
 	USHORT dp_per_pp = 0;
 	USHORT max_records = 0;
-	ULONG page_number = 0;
+	PageNumber page_number;		// Page cached in global_buffer, if any
 	pag* buffer1 = nullptr;
 	pag* buffer2 = nullptr;
 	pag* global_buffer = nullptr;
@@ -477,6 +479,25 @@ void tdba::printTablespaceInfo(const Tablespace& tablespace) const
 {
 	uSvc->printf(false, "%s (%u)\n", tablespace.name.c_str(), tablespace.id);
 	uSvc->printf(false, "    Full path: %s\n", tablespace.file->fil_string);
+
+	// The total number of the pages is taken from the size of the file, the number
+	// of the allocated ones - from the page inventory pages of the tablespace. The
+	// allocated pages include the system pages and the pages of all the objects,
+	// not only the ones selected with the -t, -sch or -ts switches
+
+	const ULONG totalPages =
+		(tablespace.file_size > 0) ? (ULONG) (tablespace.file_size / page_size) : 0;
+
+	ULONG allocatedPages = 0;
+	if (getAllocatedPages(tablespace.id, page_size, allocatedPages))
+	{
+		uSvc->printf(false, "    Total pages: %u, allocated pages: %u\n",
+					 totalPages, allocatedPages);
+	}
+	else
+	{
+		uSvc->printf(false, "    Total pages: %u\n", totalPages);
+	}
 
 	// The tablespace of a table is known from its metadata, therefore the tables
 	// are reported even when their data pages are not analyzed
@@ -963,7 +984,7 @@ int gstat(Firebird::UtilSvc* uSvc)
 	alignas(DIRECT_IO_BLOCK_SIZE) SCHAR temp[MAX(RAW_HEADER_SIZE, DIRECT_IO_BLOCK_SIZE)];
 	tddba->page_size = MAX(RAW_HEADER_SIZE, DIRECT_IO_BLOCK_SIZE);
 	tddba->global_buffer = (pag*) temp;
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 	const header_page* header = (const header_page*) db_read(HEADER_PAGE_NUMBER);
 
 	if (!Ods::isSupported(header))
@@ -995,7 +1016,7 @@ int gstat(Firebird::UtilSvc* uSvc)
 		tddba->buffer2 = (pag*) (buff + tddba->page_size);
 		tddba->global_buffer = (pag*) (buff + tddba->page_size * 2);
 	}
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 
 	// Print header page
 
@@ -1635,7 +1656,10 @@ static ULONG lastUsedPage(ULONG pageSize)
 	while (true)
 	{
 		const pag* page = db_read(PageNumber(DB_PAGE_SPACE, pipLast), true);
-		if (page->pag_type != pag_pages)
+
+		// The last argument of db_read() allows it to return NULL instead of
+		// reporting an error when the page is beyond the end of the file
+		if (!page || page->pag_type != pag_pages)
 		{
 			dba_print(true, 61, SafeArg() << pipLast);
 			// msg 61: "    Expected page inventory page @1"
@@ -1674,6 +1698,63 @@ static ULONG lastUsedPage(ULONG pageSize)
 	}
 
 	return last_bit + (pipLast == pipFirst ? 0 : pipLast);
+}
+
+
+// Get the number of the pages allocated in the given page space, walking its PIP chain
+
+static bool getAllocatedPages(ULONG pageSpaceId, ULONG pageSize, ULONG& allocatedPages)
+{
+	const ULONG pagesPerPIP = Ods::pagesPerPIP(pageSize);
+	const ULONG bytesBitPIP = Ods::bytesBitPIP(pageSize);
+
+	allocatedPages = 0;
+	ULONG pipNumber = FIRST_PIP_PAGE;
+
+	while (true)
+	{
+		const pag* const page = db_read(PageNumber(pageSpaceId, pipNumber), true);
+
+		// The inventory of an encrypted database can't be read, only the total
+		// number of the pages is reported in this case
+		if (page && (page->pag_flags & Ods::crypted_page))
+			return false;
+
+		if (!page || page->pag_type != pag_pages)
+		{
+			dba_print(true, 61, SafeArg() << pipNumber);
+			// msg 61: "    Expected page inventory page @1"
+			return false;
+		}
+
+		const page_inv_page* const pip = (const page_inv_page*) page;
+
+		// A cleared bit of the inventory means an allocated page, a set one means
+		// a free page. The pages beyond the high-water mark of the inventory have
+		// never been allocated, therefore their bits are not checked.
+
+		const ULONG usedPages = MIN(pip->pip_used, pagesPerPIP);
+
+		for (ULONG bit = 0; bit < usedPages; bit++)
+		{
+			if (!(pip->pip_bits[bit / 8] & (1 << (bit % 8))))
+				allocatedPages++;
+		}
+
+		// The next inventory page is the last page of the range of the current one,
+		// hence the chain ends when that page is free or when the range of the current
+		// inventory page is not fully allocated
+
+		if (pip->pip_used != pagesPerPIP || (pip->pip_bits[bytesBitPIP - 1] & 0x80))
+			break;
+
+		if (pipNumber == FIRST_PIP_PAGE)
+			pipNumber = pagesPerPIP - 1;
+		else
+			pipNumber += pagesPerPIP;
+	}
+
+	return true;
 }
 
 
@@ -2230,7 +2311,7 @@ static void db_close(dba_fil* file)
 	TEXT s[128];
 
 	tdba* tddba = tdba::getSpecific();
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 
 	if (!FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_MAX_WIDTH_MASK,
 						NULL,
@@ -2302,7 +2383,11 @@ static void db_open(ULONG pageSpaceId, const MetaString& name, const PathName& f
 		db_error(GetLastError());
 	}
 
-	tddba->tablespaces.add({pageSpaceId, name, file});
+	// Remember the size of the file to report the size of the tablespace
+	LARGE_INTEGER fileSize;
+	const SINT64 size = GetFileSizeEx(file->fil_desc, &fileSize) ? fileSize.QuadPart : 0;
+
+	tddba->tablespaces.add({pageSpaceId, name, file, size});
 }
 
 
@@ -2323,12 +2408,11 @@ static const pag* db_read(const PageNumber& page_number, bool ok_enc)
 	if (tddba->uSvc->finished())
 		dba_exit(FINI_OK, tddba);
 
-	ULONG pageNum = page_number.getPageNum();
-
-	if (tddba->page_number == pageNum)
+	if (tddba->page_number == page_number)
 		return tddba->global_buffer;
 
-	tddba->page_number = pageNum;
+	tddba->page_number = page_number;
+	ULONG pageNum = page_number.getPageNum();
 	dba_fil* file = nullptr;
 
 	for (const auto& tablespace : tddba->tablespaces)
@@ -2415,7 +2499,7 @@ static void db_close(dba_fil* file)
  *
  **************************************/
 	tdba* tddba = tdba::getSpecific();
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 
 	// FIXME: The strerror() function returns the appropriate description
 	// string, or an unknown error message if the error code is unknown.
@@ -2465,7 +2549,12 @@ static void db_open(ULONG pageSpaceId, const MetaString& name, const PathName& f
 		db_error(errno);
 	}
 
-	tddba->tablespaces.add({pageSpaceId, name, file});
+	// Remember the size of the file to report the size of the tablespace
+	SINT64 size = os_utils::lseek(file->fil_desc, 0, SEEK_END);
+	if (size < 0)
+		size = 0;
+
+	tddba->tablespaces.add({pageSpaceId, name, file, size});
 }
 
 
@@ -2483,12 +2572,11 @@ static const pag* db_read(const PageNumber& page_number, bool ok_enc)
  **************************************/
 	tdba* tddba = tdba::getSpecific();
 
-	ULONG pageNum = page_number.getPageNum();
-
-	if (tddba->page_number == pageNum)
+	if (tddba->page_number == page_number)
 		return tddba->global_buffer;
 
-	tddba->page_number = pageNum;
+	tddba->page_number = page_number;
+	ULONG pageNum = page_number.getPageNum();
 	dba_fil* file = nullptr;
 
 	for (const auto& tablespace : tddba->tablespaces)
@@ -2556,7 +2644,7 @@ static const pag* db_read(const PageNumber& page_number, bool ok_enc)
  *
  **************************************/
 	tdba* tddba = tdba::getSpecific();
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 
 	tddba->uSvc->getStatusAccessor().setServiceStatus(GSTAT_MSG_FAC, errcode, arg);
 	if (!tddba->uSvc->isService())

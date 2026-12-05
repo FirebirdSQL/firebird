@@ -147,7 +147,10 @@ UTILITIES
     the objects, and both are applied.
 
     Before the analysis a "Tablespaces:" section lists every reported tablespace, in ascending
-    order of their IDs, with the file where it is located and the tables and indices it contains.
+    order of their IDs, with the file where it is located, its size and the tables and indices it
+    contains. The size is given in pages: the total number of the pages in the file and the number
+    of the allocated ones, that is, the pages used by the system (the header, inventory and SCN
+    pages) and by the objects.
 
     A tablespace containing no objects is marked as empty. The tables are listed even when their
     data pages are not analyzed (for example, with -ts -i), because their location is known
