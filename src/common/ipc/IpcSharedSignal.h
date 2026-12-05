@@ -144,6 +144,13 @@ inline bool IpcSharedSignal::wait(std::chrono::microseconds timeout)
 	timer.tv_nsec = time_buffer.millitm * 1'000'000;
 #endif
 
+	// pthread_cond_timedwait takes an absolute time: add the timeout to now.
+	const SINT64 BILLION = 1'000'000'000;
+	const SINT64 nanos = (SINT64) timer.tv_sec * BILLION + timer.tv_nsec +
+		(SINT64) std::chrono::duration_cast<std::chrono::nanoseconds>(timeout).count();
+	timer.tv_sec = nanos / BILLION;
+	timer.tv_nsec = nanos % BILLION;
+
 	bool ret = true;
 
 	if (pthread_mutex_lock(mutex) != 0)

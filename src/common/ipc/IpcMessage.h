@@ -304,8 +304,16 @@ inline IpcMessageReceiver<Message>::~IpcMessageReceiver()
 	disconnect();
 
 #ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
-	header->receiverSignal.~IpcSharedSignal();
-	header->senderSignal.~IpcSharedSignal();
+	{	// scope
+		// A sender may still be inside send(), waiting on these signals - it signals or
+		// waits after we have received its message. Senders hold the shared memory mutex
+		// for the whole send, so take it before destroying them: a destroyed pthread mutex
+		// can't be locked again on macOS, and the sender's thread would fail.
+		SharedMutexGuard guard(&ipc.sharedMemory);
+
+		header->receiverSignal.~IpcSharedSignal();
+		header->senderSignal.~IpcSharedSignal();
+	}
 #elif !defined(WIN_NT)
 	string signalPrefix;
 	signalPrefix.printf(IPC_MESSAGE_SIGNAL_FORMAT, (int) header->ownerPid, (int) header->ownerId);
