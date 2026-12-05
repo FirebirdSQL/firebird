@@ -1075,7 +1075,7 @@ void BulkInsertNode::assignValues(thread_db* tdbb, Request* request, jrd_rel* re
 		auto assign = nodeAs<AssignmentNode>(stmt);
 		//EXE_assignment(tdbb, assign);
 
-		if (assign->hasLineColumn)
+		if (assign->flags & FLAG_LINE_COLUMN)
 		{
 			request->req_src_line = assign->line;
 			request->req_src_column = assign->column;
@@ -1269,7 +1269,7 @@ const StmtNode* CompoundStmtNode::execute(thread_db* tdbb, Request* request, Exe
 			{
 				const StmtNode* stmt = i->getObject();
 
-				if (stmt->hasLineColumn)
+				if (stmt->flags & FLAG_LINE_COLUMN)
 				{
 					request->req_src_line = stmt->line;
 					request->req_src_column = stmt->column;
@@ -1820,18 +1820,22 @@ DmlNode* DeclareLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compile
 
 				for (USHORT i = 0; i < segmentCount; ++i)
 				{
-					const auto code = blrReader.getByte();
-					if (code == blr_dcl_local_table_index_segment)
-						index.segments.add({ blrReader.getWord(), 0 });
-					else
+					if (blrReader.getByte() != blr_dcl_local_table_index_segment)
 						PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index segment subcode");
+
+					auto& segment = index.segments.add();
+					segment.fieldId = blrReader.getWord();
+					segment.length = 0;
 
 					if (blrReader.peekByte() == blr_dcl_local_table_index_seg_length)
 					{
 						blrReader.getByte();
-						index.segments.back().length = blrReader.getWord();
+						segment.length = blrReader.getWord();
 					}
 				}
+
+				if (blrReader.getByte() != blr_end)
+					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index terminator");
 
 				break;
 			}
@@ -2200,6 +2204,8 @@ void DeclareLocalTableNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 					dsqlScratch->appendUShort(segment.length);
 				}
 			}
+
+			dsqlScratch->appendUChar(blr_end);
 		}
 
 		dsqlScratch->appendUChar(blr_end);
@@ -2459,7 +2465,11 @@ void DeclareLocalTableNode::reset(thread_db* tdbb, Request* request) const
 
 		try
 		{
-			permanent->deletePages(tdbb, tempInstanceId);
+			{	// scope
+				// getTempPages() resolves frame relation pages using tdbb_temp_frame_id
+				AutoSetRestore<FB_UINT64> autoFrameId(&tdbb->tdbb_temp_frame_id, tempInstanceId);
+				permanent->deletePages(tdbb, tempInstanceId);
+			}
 
 			if (transaction)
 				transaction->discardTempFrameActions(relation, tempInstanceId);
@@ -2925,7 +2935,7 @@ DmlNode* DeclareSubProcNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 			PAR_error(csb, Arg::Gds(isc_prc_out_param_mismatch) << name);
 
 		Format* format = Format::newFormat(pool, paramArray.getCount());
-		subProc->prc_record_format = format;
+		subProc->setRecordFormat(format);
 		format->fmt_length = FLAG_BYTES(format->fmt_count);
 
 		for (USHORT i = 0; i < count - 1u; i += 2u)
@@ -6743,7 +6753,7 @@ void ExitNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	{
 		dsqlScratch->appendUChar(blr_begin);
 
-		if (hasLineColumn)
+		if (flags & FLAG_LINE_COLUMN)
 			dsqlScratch->putDebugSrcInfo(line, column);
 
 		dsqlScratch->appendUChar(blr_leave);
@@ -6881,7 +6891,7 @@ void ForNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 		dsqlScratch->appendUChar(dsqlLabelNumber);
 
 		// Put src info for blr_for.
-		if (hasLineColumn)
+		if (flags & FLAG_LINE_COLUMN)
 			dsqlScratch->putDebugSrcInfo(line, column);
 	}
 
@@ -7017,7 +7027,7 @@ const StmtNode* ForNode::execute(thread_db* tdbb, Request* request, ExeState* /*
 
 		case Request::req_sync:
 			{
-				if (hasLineColumn)
+				if (flags & FLAG_LINE_COLUMN)
 				{
 					request->req_src_line = line;
 					request->req_src_column = column;
@@ -7249,7 +7259,7 @@ void ForRangeNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	fb_assert(dsqlLabelNumber < MAX_UCHAR);
 	dsqlScratch->appendUChar((UCHAR) dsqlLabelNumber);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_for_range);
@@ -7590,7 +7600,7 @@ LineColumnNode* LineColumnNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	statement->line = line;
 	statement->column = column;
-	statement->hasLineColumn = true;
+	statement->flags |= FLAG_LINE_COLUMN;
 
 	return this;
 }
@@ -7824,7 +7834,7 @@ void LoopNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	dsqlScratch->appendUChar(blr_loop);
 	dsqlScratch->appendUChar(blr_begin);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_if);
@@ -8391,7 +8401,7 @@ void MergeNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	}
 
 	// Put src info for blr_for.
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	// Generate FOR loop
@@ -10704,7 +10714,7 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 					DeclareLocalTableNode::validateRecord(localTable, rpb->rpb_record);
 
 				if (localTable && !localTable->useLtt)
-					localTableImpure->recordBuffer->store(rpb->rpb_record);
+					localTableImpure->recordBuffer->store(tdbb, rpb->rpb_record);
 				else if (auto* extFile = relation->getExtFile())
 					extFile->store(tdbb, rpb);
 				else if (relation->isVirtual())
@@ -11041,15 +11051,16 @@ const StmtNode* SetGeneratorNode::execute(thread_db* tdbb, Request* request, Exe
 	if (request->req_operation == Request::req_evaluate)
 	{
 		jrd_tra* const transaction = request->req_transaction;
+		const auto& sqlText = request->getStatement()->sqlText;
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_BEFORE,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		dsc* const desc = EVL_expr(tdbb, request, value);
 		DPM_gen_id(tdbb, generator.id, true, MOV_get_int64(tdbb, desc, 0));
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_AFTER,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		request->req_operation = Request::req_return;
 	}
@@ -11299,7 +11310,7 @@ void ReturnNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
 	dsqlScratch->appendUChar(blr_begin);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_assignment);

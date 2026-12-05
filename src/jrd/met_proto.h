@@ -109,7 +109,8 @@ BlobFilter*	MET_lookup_filter(thread_db*, SSHORT, SSHORT);
 bool		MET_load_generator(thread_db*, GeneratorItem&, bool* sysGen = 0, SLONG* step = 0);
 SLONG		MET_lookup_generator(thread_db*, const QualifiedName&, bool* sysGen = 0, SLONG* step = 0);
 bool		MET_lookup_generator_id(thread_db*, SLONG, QualifiedName&, bool* sysGen = 0);
-void		MET_update_generator_increment(thread_db* tdbb, SLONG gen_id, SLONG step);
+void		MET_update_generator_increment(thread_db* tdbb, SLONG gen_id, SLONG step,
+	jrd_tra* transaction);
 bool		MET_lookup_index_expr_cond_blr(thread_db* tdbb, const QualifiedName& index_name,
 				bid& expr_blob_id, bid& cond_blob_id);
 
@@ -125,6 +126,8 @@ void		MET_store_dependencies(thread_db*, Array<Dependency>&, const jrd_rel*,
 	const QualifiedName&, int);
 void		MET_store_dependency(thread_db*, Dependency&, const jrd_rel*,
 	const QualifiedName&, int);
+MetaName	MET_dep_field_name(thread_db* tdbb, const Dependency& dependency,
+	Cached::Relation* relation, Cached::Procedure* procedure);
 void		MET_trigger_msg(thread_db*, string&, const QualifiedName&, USHORT);
 void		MET_update_shadow(thread_db*, Shadow*, USHORT);
 void		MET_update_transaction(thread_db*, jrd_tra*, const bool);

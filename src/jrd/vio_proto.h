@@ -55,7 +55,7 @@ namespace Firebird::Jrd
 	bool	VIO_chase_record_version(thread_db*, record_param*,
 										jrd_tra*, MemoryPool*, bool, bool);
 	void	VIO_copy_record(thread_db*, jrd_rel*, Record*, Record*);
-	void	VIO_data(thread_db*, record_param*, MemoryPool*);
+	void	VIO_data(thread_db*, record_param*, MemoryPool*, bool keepActive = false);
 	bool	VIO_erase(thread_db*, record_param*, jrd_tra*);
 	void	VIO_fini(thread_db*);
 	bool	VIO_garbage_collect(thread_db*, record_param*, jrd_tra*);

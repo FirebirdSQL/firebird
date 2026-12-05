@@ -374,7 +374,7 @@ struct IndexCreation
 	// concurrently helper
 	IdxCreationHelper* helper = nullptr;
 
-	bool lockWrites(SSHORT wait);
+	void lockWrites(SSHORT wait);
 };
 
 // Class used to report any index related errors

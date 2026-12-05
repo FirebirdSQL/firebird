@@ -163,7 +163,7 @@ template <class Versioned>
 class ListEntry : public HazardObject
 {
 public:
-	enum State { INITIAL, RELOAD, MISSING, SCANNING, READY };
+	enum State { INITIAL, RELOAD, SCANNING, READY };
 
 	ListEntry(Versioned* object, TraNumber traNumber, ObjectBase::Flag fl, ListEntry* link = nullptr)
 		: object(object), traNumber(traNumber), cacheFlags(fl), state(INITIAL)
@@ -494,8 +494,6 @@ public:
 						break;
 
 					case ScanResult::SKIP:
-						if (savedState == MISSING)
-							result = ScanResult::MISS;
 						state = savedState;
 						break;
 
@@ -627,6 +625,12 @@ public:
 
 	static void cleanup(thread_db* tdbb, CacheElement* element)
 	{
+		// Release locks before destroying the element: its destructor deletes
+		// the lock object, which is only allowed for a released (unposted)
+		// lock. Normally the cleanup queue does it for us, but the cache is
+		// also cleaned up at detach without any prior release.
+		element->releaseLocks(tdbb);
+
 		auto* ptr = element->list.load(atomics::memory_order_relaxed);
 		if (ptr)
 		{
@@ -836,6 +840,9 @@ public:
 
 			case ScanResult::MISS:
 				rc = StoreResult::MISS;
+				break;
+
+			case ScanResult::SKIP:
 				break;
 			}
 		}
@@ -1255,11 +1262,11 @@ public:
 			for (SubArrayData* const end = &sub[SUBARRAY_SIZE]; sub < end; ++sub)
 			{
 				StoredElement* ptr = sub->load(atomics::memory_order_relaxed);
-				if (ptr)
+				if (ptr && ptr->nameIs(name))
 				{
 					auto listEntry = ptr->getEntry(tdbb, TransactionNumber::current(tdbb), fl | CacheFlag::MINISCAN);
 
-					if (listEntry && ptr->nameIs(name))
+					if (listEntry)
 					{
 						if (!(fl & (CacheFlag::ERASED | CacheFlag::MINISCAN)))
 							ptr->reload(tdbb, fl);		// found object to be reloaded w/o MINISCAN flag

@@ -28,6 +28,7 @@
 #include "../jrd/QualifiedName.h"
 #include "../jrd/CacheVector.h"
 #include "../jrd/Resources.h"
+#include "../jrd/val.h"
 #include "../common/classes/NestConst.h"
 #include "../common/MsgMetadata.h"
 #include "../common/classes/auto.h"
@@ -93,8 +94,6 @@ namespace Firebird::Jrd {
 			  implemented(false),
 			  defined(true),
 			  defaultCount(0),
-			  inputFormat(NULL),
-			  outputFormat(NULL),
 			  inputFields(p),
 			  outputFields(p),
 			  flReload(false),
@@ -103,9 +102,7 @@ namespace Firebird::Jrd {
 		}
 
 	public:
-		virtual ~Routine()
-		{
-		}
+		virtual ~Routine();
 
 	public:
 		static MsgMetadata* createMetadata(
@@ -132,11 +129,15 @@ namespace Firebird::Jrd {
 		USHORT getDefaultCount() const noexcept { return defaultCount; }
 		void setDefaultCount(USHORT value) noexcept { defaultCount = value; }
 
+		// The routine owns its message formats: they are allocated in the pool of
+		// the routine itself (see parseMessages()) and are released when a new
+		// format is set or the routine is destroyed.
+
 		const Format* getInputFormat() const noexcept { return inputFormat; }
-		void setInputFormat(const Format* value) noexcept { inputFormat = value; }
+		void setInputFormat(const Format* value) noexcept { inputFormat.reset(value); }
 
 		const Format* getOutputFormat() const noexcept { return outputFormat; }
-		void setOutputFormat(const Format* value) noexcept { outputFormat = value; }
+		void setOutputFormat(const Format* value) noexcept { outputFormat.reset(value); }
 
 		bool hash(thread_db* tdbb, sha512& digest);
 
@@ -154,10 +155,6 @@ namespace Firebird::Jrd {
 
 		void parseBlr(thread_db* tdbb, CompilerScratch* csb, const bid* blob_id, bid* blobDbg);
 		void parseMessages(thread_db* tdbb, CompilerScratch* csb, BlrReader blrReader);
-
-		virtual void releaseFormat()
-		{
-		}
 
 		void afterDecrement(Jrd::thread_db*);
 		void releaseStatement(thread_db* tdbb);
@@ -179,8 +176,8 @@ namespace Firebird::Jrd {
 		bool implemented;			// Is the packaged routine missing the body/entrypoint?
 		bool defined;				// UDF has its implementation module available
 		USHORT defaultCount;		// default input arguments
-		const Format* inputFormat;	// input format
-		const Format* outputFormat;	// output format
+		AutoPtr<const Format> inputFormat;	// input format
+		AutoPtr<const Format> outputFormat;	// output format
 		Array<NestConst<Parameter> > inputFields;		// array of field blocks
 		Array<NestConst<Parameter> > outputFields;	// array of field blocks
 

@@ -126,23 +126,54 @@ void ExternalFile::open(Database* dbb)
 {
 	fb_assert(ext_sync.locked());
 
-	ExternalFileDirectoryList::create(dbb);
+#ifdef WIN_NT
+	// Default number of file handles stdio.h on Windows is 512, use this
+	// call to increase and set to the maximum
+	_setmaxstdio(2048);
+#endif
 
+	// Validate external file name
+	ExternalFileDirectoryList::create(dbb);
 	if (!dbb->dbb_external_file_directory_list->isPathInList(ext_filename))
 	{
 		ERR_post(Arg::Gds(isc_conf_access_denied) << Arg::Str("external file") <<
 													 Arg::Str(ext_filename));
 	}
 
+	// Create missing path components
+	ObjectsArray<PathName> paths;
+	PathName name = ext_filename;
+
+	for (;;)
+	{
+		PathName path, file;
+		PathUtils::splitLastComponent(path, file, name);
+		if (path.isEmpty())
+			break;
+
+		int rc = PathUtils::makeDir(path.c_str());
+		if (rc == 0 || rc == EEXIST)
+			break;
+		paths.push(path);
+		name = path;
+	}
+
+	while (paths.hasData())
+	{
+		PathName path(paths.pop());
+		if (PathUtils::makeDir(path.c_str()) != 0)
+			break;
+	}
+
 	// If the database is updateable then try opening the external files in RW mode.
 	ext_flags = 0;
 	if (!dbb->readOnly())
-		ext_ifi = os_utils::fopen(ext_filename, FOPEN_TYPE);
+		ext_ifi = os_utils::fopen(ext_filename.c_str(), FOPEN_TYPE);
 
 	// If the DB is ReadOnly or RW access failed then open the external files only in ReadOnly mode.
 	if (!ext_ifi)
 	{
-		if (!(ext_ifi = os_utils::fopen(ext_filename, FOPEN_READ_ONLY)))
+		if (!(ext_ifi = os_utils::fopen(ext_filename.c_str(), FOPEN_READ_ONLY)))
 		{
 			ERR_post(Arg::Gds(isc_io_error) << Arg::Str("fopen") << Arg::Str(ext_filename) <<
 					 Arg::Gds(isc_io_open_err) << SYS_ERR(errno));
@@ -221,7 +252,7 @@ void ExternalFile::erase(record_param*, jrd_tra*)
 }
 
 
-void RelationPermanent::extFile(thread_db* tdbb, const TEXT* file_name)
+ExternalFile* ExternalFile::create(thread_db* tdbb, MemoryPool& pool, const TEXT* const file_name)
 {
 /**************************************
  *
@@ -236,57 +267,25 @@ void RelationPermanent::extFile(thread_db* tdbb, const TEXT* file_name)
 	Database* dbb = GET_DBB();
 	CHECK_DBB(dbb);
 
-	fb_assert(!rel_file);
-
-#ifdef WIN_NT
-	// Default number of file handles stdio.h on Windows is 512, use this
-	// call to increase and set to the maximum
-	_setmaxstdio(2048);
-#endif
-
 	// If file_name is relative expand it in ExternalFilesPath.
-	PathName newName, name(file_name);
+	PathName name(file_name), newName;
 	if (PathUtils::isRelative(name))
 	{
 		ExternalFileDirectoryList::create(dbb);
+
 		if (!(dbb->dbb_external_file_directory_list->expandFileName(newName, name)))
 		{
 			if (!dbb->dbb_external_file_directory_list->defaultName(newName, name))
 			{
+				newName = name;
 				ISC_expand_filename(newName, false);
 			}
 		}
-		file_name = newName.c_str();
-		name = newName;
 	}
+	else
+		newName = name;
 
-	// Create missing path components
-	ObjectsArray<PathName> paths;
-
-	for (;;)
-	{
-		PathName path, file;
-		PathUtils::splitLastComponent(path, file, name);
-		if (path.isEmpty())
-			break;
-
-		int rc = PathUtils::makeDir(path.c_str());
-		if (rc == 0 || rc == EEXIST)
-			break;
-		paths.push(path);
-		name = path;
-	}
-
-	while (paths.hasData())
-	{
-		PathName path(paths.pop());
-		if (PathUtils::makeDir(path.c_str()) != 0)
-			break;
-	}
-
-	paths.clear();
-
-	rel_file = ExternalFile::create(getPool(), file_name);
+	return FB_NEW_POOL(pool) ExternalFile(pool, newName);
 }
 
 

@@ -107,6 +107,8 @@ namespace Firebird::Jrd
 {
 
 
+enum class UpdateKind {IRRELEVANT, MISSING, REGULAR};
+
 static void check_class(thread_db*, jrd_tra*, record_param*, record_param*, USHORT);
 static bool check_nullify_source(thread_db*, record_param*, record_param*, int, int = -1);
 static void check_owner(thread_db*, jrd_tra*, record_param*, record_param*, USHORT);
@@ -116,8 +118,8 @@ static void check_rel_field_class(thread_db*, record_param*, jrd_tra*);
 static void delete_record(thread_db*, record_param*, ULONG, MemoryPool*);
 static UCHAR* delete_tail(thread_db*, record_param*, ULONG, UCHAR* = nullptr, const UCHAR* = nullptr);
 static void expunge(thread_db*, record_param*, const jrd_tra*, ULONG);
-static bool dfw_should_know(thread_db*, record_param* org_rpb, record_param* new_rpb,
-	USHORT irrelevant_field, bool void_update_is_relevant = false);
+static UpdateKind dfw_should_know(thread_db*, record_param* org_rpb, record_param* new_rpb,
+	USHORT irrelevant_field);
 static void garbage_collect(thread_db*, record_param*, ULONG, RecordStack&);
 
 
@@ -1395,9 +1397,15 @@ bool VIO_chase_record_version(thread_db* tdbb, record_param* rpb,
 					return false;
 				}
 
-				record_param temp = *rpb;
-				if ((!(rpb->rpb_flags & rpb_deleted)) || (rpb->rpb_flags & rpb_delta))
+				if (rpb->rpb_flags & rpb_chained)
 				{
+					// Keep the back version's page locked, see the tra_active case below
+					if ((!(rpb->rpb_flags & rpb_deleted)) || (rpb->rpb_flags & rpb_delta))
+						VIO_data(tdbb, rpb, pool, true);
+				}
+				else if ((!(rpb->rpb_flags & rpb_deleted)) || (rpb->rpb_flags & rpb_delta))
+				{
+					record_param temp = *rpb;
 					VIO_data(tdbb, rpb, pool);
 					rpb->rpb_page = temp.rpb_page;
 					rpb->rpb_line = temp.rpb_line;
@@ -1524,22 +1532,26 @@ bool VIO_chase_record_version(thread_db* tdbb, record_param* rpb,
 				// the first record back may disappear because the primary record was backed
 				// out, and now the first backup back in the primary record's place.
 
-				record_param temp = *rpb;
-				VIO_data(tdbb, rpb, pool);
-				if (temp.rpb_flags & rpb_chained)
+				if (rpb->rpb_flags & rpb_chained)
 				{
-					rpb->rpb_page = temp.rpb_b_page;
-					rpb->rpb_line = temp.rpb_b_line;
-					if (!DPM_fetch(tdbb, rpb, LCK_read))
+					// A back version cannot be re-checked after its page is released:
+					// intermediate GC of another attachment may replace the version
+					// chain meanwhile, and the slot at the saved back pointer may get
+					// a version of another record. So keep the page latched and
+					// follow the back pointer with a handoff.
+
+					VIO_data(tdbb, rpb, pool, true);
+
+					if (!DPM_fetch_back(tdbb, rpb, LCK_read, -1))
 					{
-						// Things have changed, start all over again.
 						if (!DPM_get(tdbb, rpb, LCK_read))
-							return false;	// entire record disappeared
-						break;	// start from the primary version again
+							return false;
 					}
 				}
 				else
 				{
+					record_param temp = *rpb;
+					VIO_data(tdbb, rpb, pool);
 					rpb->rpb_page = temp.rpb_page;
 					rpb->rpb_line = temp.rpb_line;
 					if (!DPM_fetch(tdbb, rpb, LCK_read))
@@ -1775,7 +1787,7 @@ void VIO_copy_record(thread_db* tdbb, jrd_rel* relation, Record* orgRecord, Reco
 }
 
 
-void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool)
+void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool, bool keepActive)
 {
 /**************************************
  *
@@ -1790,6 +1802,10 @@ void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool)
  *	an INactive record_param.  Yes, Virginia, getting the data for a
  *	record means losing control of the record.  This turns out
  *	to matter a lot.
+ *
+ *	If keepActive is true, the record_param stays active: the page with
+ *	the last fragment of the record stays locked, so the caller can
+ *	follow the back pointer with a handoff.
  **************************************/
 	SET_TDBB(tdbb);
 
@@ -1874,7 +1890,8 @@ void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool)
 		rpb->rpb_f_line = save_f_line;
 	}
 
-	CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
+	if (!keepActive)
+		CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
 
 	// If this is a delta version, apply changes
 	ULONG length;
@@ -1901,6 +1918,9 @@ void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool)
 			rpb->rpb_page, rpb->rpb_line, rpb->rpb_transaction_nr, rpb->rpb_flags,
 			rpb->rpb_b_page, rpb->rpb_b_line, rpb->rpb_f_page, rpb->rpb_f_line);
 #endif
+		if (keepActive)
+			CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
+
 		BUGCHECK(183);			// msg 183 wrong record length
 	}
 
@@ -3449,7 +3469,8 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 
 			check_class(tdbb, transaction, org_rpb, new_rpb, f_rel_class);
 			check_owner(tdbb, transaction, org_rpb, new_rpb, f_rel_owner);
-			RelationPermanent::newVersion(tdbb, object_name);
+			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_rel_desc) == UpdateKind::REGULAR)
+				RelationPermanent::newVersion(tdbb, object_name);
 			break;
 
 		case rel_packages:
@@ -3499,7 +3520,7 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 			check_class(tdbb, transaction, org_rpb, new_rpb, f_prc_class);
 			check_owner(tdbb, transaction, org_rpb, new_rpb, f_prc_owner);
 
-			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_prc_desc, true))
+			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_prc_desc) != UpdateKind::IRRELEVANT)
 			{
 				EVL_field(0, org_rpb->rpb_record, f_prc_id, &desc2);
 				const USHORT id = MOV_get_long(tdbb, &desc2, 0);
@@ -3535,7 +3556,7 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 			check_class(tdbb, transaction, org_rpb, new_rpb, f_fun_class);
 			check_owner(tdbb, transaction, org_rpb, new_rpb, f_fun_owner);
 
-			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_fun_desc, true))
+			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_fun_desc) != UpdateKind::IRRELEVANT)
 			{
 				EVL_field(0, org_rpb->rpb_record, f_fun_id, &desc2);
 				const USHORT id = MOV_get_long(tdbb, &desc2, 0);
@@ -3552,8 +3573,11 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 		case rel_rfr:
 			protect_system_table_delupd(tdbb, relation, "UPDATE");
 			{
-				check_rel_field_class(tdbb, org_rpb, transaction);
-				check_rel_field_class(tdbb, new_rpb, transaction);
+				if (dfw_should_know(tdbb, org_rpb, new_rpb, f_rfr_desc) == UpdateKind::REGULAR)
+				{
+					check_rel_field_class(tdbb, org_rpb, transaction);
+					check_rel_field_class(tdbb, new_rpb, transaction);
+				}
 				check_class(tdbb, transaction, org_rpb, new_rpb, f_rfr_class);
 
 				bool rc1 = EVL_field(NULL, org_rpb->rpb_record, f_rfr_null_flag, &desc1);
@@ -3590,7 +3614,7 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 		case rel_fields:
 			protect_system_table_delupd(tdbb, relation, "UPDATE");
 
-			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_fld_desc, true))
+			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_fld_desc) != UpdateKind::IRRELEVANT)
 			{
 				EVL_field(0, org_rpb->rpb_record, f_fld_schema, &schemaDesc);
 				EVL_field(0, org_rpb->rpb_record, f_fld_name, &desc1);
@@ -3648,7 +3672,7 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 		case rel_indices:
 			protect_system_table_delupd(tdbb, relation, "UPDATE");
 
-			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_idx_desc, true))
+			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_idx_desc) != UpdateKind::IRRELEVANT)
 			{
 				dsc dscId;
 				EVL_field(0, new_rpb->rpb_record, f_idx_schema, &schemaDesc);
@@ -3660,7 +3684,7 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 				EVL_field(0, new_rpb->rpb_record, f_idx_relation, &desc2);
 				EVL_field(0, new_rpb->rpb_record, f_idx_id, &dscId);
 
-				if (dfw_should_know(tdbb, org_rpb, new_rpb, f_idx_ts_name, true))
+				if (dfw_should_know(tdbb, org_rpb, new_rpb, f_idx_ts_name) != UpdateKind::IRRELEVANT)
 				{
 					MOV_get_metaname(tdbb, &schemaDesc, object_name.schema);
 					MOV_get_metaname(tdbb, &desc2, object_name.object);
@@ -3705,7 +3729,8 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 				else if (onRelation)
 					SCL_check_relation(tdbb, object_name, SCL_control | SCL_alter);
 
-				if (dfw_should_know(tdbb, org_rpb, new_rpb, f_trg_desc, true))
+				auto upKind = dfw_should_know(tdbb, org_rpb, new_rpb, f_trg_desc);
+				if (upKind != UpdateKind::IRRELEVANT)
 				{
 					USHORT trg_type = EVL_field(0, org_rpb->rpb_record, f_trg_type, &desc2) ?
 						(USHORT) MOV_get_int64(tdbb, &desc2, 0) : 0;
@@ -3715,7 +3740,8 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 
 					if (onRelation)
 					{
-						RelationPermanent::newVersion(tdbb, object_name);
+						if (upKind == UpdateKind::REGULAR)
+							RelationPermanent::newVersion(tdbb, object_name);
 
 						USHORT new_trg_type = EVL_field(0, new_rpb->rpb_record, f_trg_type, &desc2) ?
 							(USHORT) MOV_get_int64(tdbb, &desc2, 0) : 0;
@@ -3796,7 +3822,7 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 			check_class(tdbb, transaction, org_rpb, new_rpb, f_ts_class);
 			check_owner(tdbb, transaction, org_rpb, new_rpb, f_ts_owner);
 
-			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_ts_desc, true))
+			if (dfw_should_know(tdbb, org_rpb, new_rpb, f_ts_desc) != UpdateKind::IRRELEVANT)
 			{
 				EVL_field(0, new_rpb->rpb_record, f_ts_id, &desc1);
 				const ULONG id = MOV_get_long(tdbb, &desc1, 0);
@@ -4022,10 +4048,23 @@ Record* VIO_record(thread_db* tdbb, record_param* rpb, const Format* format, Mem
 		(void*) pool);
 #endif
 
-	// If format wasn't given, look one up
+	Record* record = rpb->rpb_record;
+
+	// If format wasn't given, look one up. Every record may have its own format,
+	// but the common case is a rarely changed format. Try reusing the one the already
+	// allocated record was built with and thus avoiding an expensive metadata lookup.
+	//
+	// reset() below is kept unconditional - it is trivial and clears the fake-nulls state.
 
 	if (!format)
-		format = rpb->rpb_relation->getPermanent()->getFormat(tdbb, rpb->rpb_format_number);
+	{
+		const auto recordFormat = record ? record->getFormat() : nullptr;
+		if (recordFormat && recordFormat->fmt_version == rpb->rpb_format_number)
+			format = recordFormat;
+
+		if (!format)
+			format = rpb->rpb_relation->getPermanent()->getFormat(tdbb, rpb->rpb_format_number);
+	}
 
 	fb_assert(format);
 	if (!format)
@@ -4033,8 +4072,6 @@ Record* VIO_record(thread_db* tdbb, record_param* rpb, const Format* format, Mem
 		fatal_exception::raiseFmt("Format %d missing for relation %s", rpb->rpb_format_number,
 			rpb->rpb_relation->getName().toQuotedString().c_str());
 	}
-
-	Record* record = rpb->rpb_record;
 
 	if (!record)
 	{
@@ -5187,17 +5224,18 @@ static void check_rel_field_class(thread_db* tdbb,
  **************************************/
 	SET_TDBB(tdbb);
 
-	DSC schemaDesc, desc;
-	EVL_field(0, rpb->rpb_record, f_rfr_schema, &schemaDesc);
-	EVL_field(0, rpb->rpb_record, f_rfr_rname, &desc);
-
+	DSC desc;
 	QualifiedName object_name;
-	MOV_get_metaname(tdbb, &schemaDesc, object_name.schema);
+
+	EVL_field(0, rpb->rpb_record, f_rfr_schema, &desc);
+	MOV_get_metaname(tdbb, &desc, object_name.schema);
+
+	EVL_field(0, rpb->rpb_record, f_rfr_rname, &desc);
+	MOV_get_metaname(tdbb, &desc, object_name.object);
 
 	if (EVL_field(0, rpb->rpb_record, f_rfr_pkg_name, &desc))
 		MOV_get_metaname(tdbb, &desc, object_name.package);
 
-	MOV_get_metaname(tdbb, &desc, object_name.object);
 	RelationPermanent::newVersion(tdbb, object_name);
 }
 
@@ -5497,11 +5535,8 @@ static UCHAR* delete_tail(thread_db* tdbb,
 }
 
 
-static bool dfw_should_know(thread_db* tdbb,
-							record_param* org_rpb,
-							record_param* new_rpb,
-							USHORT irrelevant_field,
-							bool void_update_is_relevant)
+static UpdateKind dfw_should_know(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb,
+	USHORT irrelevant_field)
 {
 /**************************************
  *
@@ -5513,9 +5548,9 @@ static bool dfw_should_know(thread_db* tdbb,
  * Not all operations on system tables are relevant to inform DFW.
  * In particular, changing comments on objects is irrelevant.
  * Engine often performs empty update to force some tasks (e.g. to
- * recreate index after field type change). So we must return true
- * if relevant field changed or if no fields changed. Or we must
- * return false if only irrelevant field changed.
+ * recreate index after field type change). So we must return REGULAR
+ * if relevant field changed, or MISSING if no fields changed, or
+ * IRRELEVANT if only irrelevant field changed.
  *
  **************************************/
 	dsc desc2, desc3;
@@ -5527,12 +5562,12 @@ static bool dfw_should_know(thread_db* tdbb,
 		if (flag_org != flag_new || (flag_new && MOV_compare(tdbb, &desc2, &desc3)))
 		{
 			if (iter != irrelevant_field)
-				return true;
+				return UpdateKind::REGULAR;
 
 			irrelevant_changed = true;
 		}
 	}
-	return void_update_is_relevant ? !irrelevant_changed : false;
+	return irrelevant_changed ? UpdateKind::IRRELEVANT : UpdateKind::MISSING;
 }
 
 
@@ -7082,6 +7117,21 @@ static void purge(thread_db* tdbb, record_param* rpb)
 	{
 		CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
 		return; // true;
+	}
+
+	// The record could be in the middle of an update by another transaction,
+	// see fragment() in dpm.epp: the header still has the old transaction number
+	// but the back pointer already refers to the new back version. That version
+	// could be stored at the address we saw before, so the check above passes.
+	// Such a record is marked as gc_active and its owner holds the record GC lock.
+	if (rpb->rpb_flags & rpb_gc_active)
+	{
+		int state;
+		if (checkGCActive(tdbb, rpb, state))
+		{
+			CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
+			return;
+		}
 	}
 
 	rpb->rpb_b_page = 0;

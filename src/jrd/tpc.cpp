@@ -40,6 +40,24 @@ namespace Firebird::Jrd
 {
 
 
+static int stateFromCommitNumber(CommitNumber stateCn)
+{
+	switch (stateCn)
+	{
+	case CN_ACTIVE:
+		return tra_active;
+
+	case CN_LIMBO:
+		return tra_limbo;
+
+	case CN_DEAD:
+		return tra_dead;
+
+	default:
+		return tra_committed;
+	}
+}
+
 void TipCache::MemoryInitializer::mutexBug(int osErrorCode, const char* text)
 {
 	string msg;
@@ -50,6 +68,8 @@ void TipCache::MemoryInitializer::mutexBug(int osErrorCode, const char* text)
 bool TipCache::GlobalTpcInitializer::initialize(SharedMemoryBase* sm, bool initFlag)
 {
 	GlobalTpcHeader* header = static_cast<GlobalTpcHeader*>(sm->sh_mem_header);
+	thread_db* tdbb = JRD_get_thread_data();
+	const Database* dbb = tdbb->getDatabase();
 
 	if (!initFlag)
 	{
@@ -57,12 +77,9 @@ bool TipCache::GlobalTpcInitializer::initialize(SharedMemoryBase* sm, bool initF
 			return false;
 
 		m_cache->initTransactionsPerBlock(header->tpc_block_size);
-		m_cache->mapInventoryPages(header);
+		m_cache->mapInventoryPages(tdbb, header);
 		return true;
 	}
-
-	thread_db* tdbb = JRD_get_thread_data();
-	const Database* dbb = tdbb->getDatabase();
 
 	// Initialize the shared data header
 	initHeader(header);
@@ -72,9 +89,9 @@ bool TipCache::GlobalTpcInitializer::initialize(SharedMemoryBase* sm, bool initF
 	header->monitor_generation.store(0, std::memory_order_relaxed);
 	header->tpc_block_size = dbb->dbb_config->getTipCacheBlockSize();
 
+	AutoSetRestore setExcl(&m_cache->m_exclusive, true);
 	m_cache->initTransactionsPerBlock(header->tpc_block_size);
 	m_cache->loadInventoryPages(tdbb, header);
-
 	return true;
 }
 
@@ -93,6 +110,8 @@ bool TipCache::SnapshotsInitializer::initialize(SharedMemoryBase* sm, bool initF
 	const ULONG dataSize = sm->sh_mem_length_mapped - offsetof(SnapshotList, slots[0]);
 	header->slots_allocated.store(dataSize / sizeof(SnapshotData), std::memory_order_relaxed);
 
+	memset(header->slots, 0, dataSize);
+
 	return true;
 }
 
@@ -103,10 +122,15 @@ bool TipCache::MemBlockInitializer::initialize(SharedMemoryBase* sm, bool initFl
 
 	TransactionStatusBlock* header = static_cast<TransactionStatusBlock*>(sm->sh_mem_header);
 
-	// Initialize the shared data header
-	initHeader(header);
+	// If mapped file exists already, check its contents to make sure it is ok to use it
+	const bool doInit = !m_fileExists || (sm->sh_mem_length_mapped < m_blockSize) || !checkHeader(header, false);
 
-	memset(header->data, 0, sm->sh_mem_length_mapped - offsetof(TransactionStatusBlock, data[0]));
+	if (doInit)
+	{
+		// Initialize the shared data header
+		initHeader(header);
+		memset(header->data, 0, sm->sh_mem_length_mapped - offsetof(TransactionStatusBlock, data[0]));
+	}
 
 	fb_assert(header->data->is_lock_free());
 
@@ -114,8 +138,9 @@ bool TipCache::MemBlockInitializer::initialize(SharedMemoryBase* sm, bool initFl
 }
 
 TipCache::TipCache(Database* dbb)
-	: m_tpcHeader(NULL), m_snapshots(NULL), m_transactionsPerBlock(0), m_lock(nullptr),
-	  globalTpcInitializer(this), snapshotsInitializer(this), memBlockInitializer(this),
+	: m_tpcHeader(NULL), m_snapshots(NULL), m_transactionsPerBlock(0),
+	  m_lock(nullptr), m_exclusive(false),
+	  globalTpcInitializer(this), snapshotsInitializer(this),
 	  m_blocks_memory(*dbb->dbb_permanent)
 {
 }
@@ -147,6 +172,8 @@ void TipCache::finalizeTpc(thread_db* tdbb)
 	if (!LCK_convert(tdbb, m_lock, LCK_SW, LCK_WAIT))
 		ERR_bugcheck_msg("Unable to convert TPC lock (SW)");
 
+	m_exclusive = LCK_convert(tdbb, m_lock, LCK_EX, LCK_NO_WAIT);
+
 	// Release locks and deallocate all shared memory structures
 	if (m_blocks_memory.getFirst())
 	{
@@ -157,17 +184,23 @@ void TipCache::finalizeTpc(thread_db* tdbb)
 		} while (m_blocks_memory.getNext());
 	}
 
-	PathName nmSnap, nmHdr;
+	if (m_exclusive && m_tpcHeader)
+		releaseSharedMemory(tdbb, 0, 0);
+
 	if (m_snapshots)
 	{
-		nmSnap = m_snapshots->getMapFileName();
+		if (m_exclusive)
+			m_snapshots->removeMapFile();
+
 		delete m_snapshots;
 		m_snapshots = NULL;
 	}
 
 	if (m_tpcHeader)
 	{
-		nmHdr = m_tpcHeader->getMapFileName();
+		if (m_exclusive)
+			m_tpcHeader->removeMapFile();
+
 		delete m_tpcHeader;
 		m_tpcHeader = NULL;
 	}
@@ -175,23 +208,7 @@ void TipCache::finalizeTpc(thread_db* tdbb)
 	m_blocks_memory.clear();
 	m_transactionsPerBlock = 0;
 
-    if (nmSnap.hasData() || nmHdr.hasData())
-    {
-    	if (LCK_lock(tdbb, m_lock, LCK_EX, LCK_NO_WAIT))
-		{
-			if (nmSnap.hasData())
-				SharedMemoryBase::unlinkFile(nmSnap.c_str());
-			if (nmHdr.hasData())
-				SharedMemoryBase::unlinkFile(nmHdr.c_str());
-
-			LCK_release(tdbb, m_lock);
-		}
-		else
-			tdbb->tdbb_status_vector->init();
-	}
-	else
-		LCK_release(tdbb, m_lock);
-
+	LCK_release(tdbb, m_lock);
 	m_lock.reset();
 }
 
@@ -351,10 +368,13 @@ void TipCache::loadInventoryPages(thread_db* tdbb, GlobalTpcHeader* header)
 	}
 }
 
-void TipCache::mapInventoryPages(const GlobalTpcHeader* header)
+void TipCache::mapInventoryPages(thread_db* tdbb, const GlobalTpcHeader* header)
 {
+	const Database* dbb = tdbb->getDatabase();
+
 	TpcBlockNumber blockNumber = header->oldest_transaction / m_transactionsPerBlock;
-	const TpcBlockNumber lastNumber = header->latest_transaction_id / m_transactionsPerBlock;
+	const TpcBlockNumber lastNumber =
+		MAX(header->latest_transaction_id.load(), dbb->dbb_next_transaction) / m_transactionsPerBlock;
 
 	for (; blockNumber <= lastNumber; blockNumber++)
 	{
@@ -379,18 +399,32 @@ TipCache::StatusBlockData::StatusBlockData(thread_db* tdbb, TipCache* tipCache, 
 
 	PathName fileName = makeSharedMemoryFileName(dbb, blockNumber, false);
 
+	// File for block "blockNumber" may have already been created by another process.
+	// If that process has gone, it could be that nobody holds lock on that file and
+	// we will be asked to initialize new memory mapping.
+	// Take care to not clear contents of a valid file in such case.
+
+	bool fileExists = false;
+	if (!cache->m_exclusive)
+	{
+		PathName fullName = makeSharedMemoryFileName(dbb, blockNumber, true);
+		struct stat fileStat;
+
+		if (os_utils::stat(fullName.c_str(), &fileStat) == 0)
+			fileExists = (fileStat.st_size >= blockSize);
+	}
+
 	try
 	{
-		// Here SharedMemory constructor is called with skipLock parameter set to true.
-		// Appropriate locking is performed by existenceLock using LM.
-		// This should be in sync with SharedMemoryBase::unlinkFile() call
-		// in TipCache::StatusBlockData::clear().
+		MemBlockInitializer initializer(cache, blockSize, fileExists);
+
 		memory = FB_NEW_POOL(*dbb->dbb_permanent) SharedMemory<TransactionStatusBlock>(
-			fileName.c_str(), blockSize,
-			&cache->memBlockInitializer, true);
+			fileName.c_str(),
+			fileExists ? 0 : blockSize,		// pass zero to preserve contents of existing file
+			&initializer);
 
 		const auto* header = memory->getHeader();
-		cache->memBlockInitializer.checkHeader(header);
+		initializer.checkHeader(header);
 
 		LCK_convert(tdbb, &existenceLock, LCK_SR, LCK_WAIT);	// never fails
 		acceptAst = true;
@@ -449,31 +483,24 @@ void TipCache::StatusBlockData::clear(thread_db* tdbb)
 			}
 		}
 
-		if (blockNumber < oldest / cache->m_transactionsPerBlock &&			// old block => send AST
-			!LCK_convert(tdbb, &existenceLock, LCK_SW, LCK_WAIT))
+		const bool oldBlock = blockNumber < (oldest / cache->m_transactionsPerBlock);
+
+		// old block => send AST
+		if (oldBlock && !LCK_convert(tdbb, &existenceLock, LCK_SW, LCK_WAIT))
 		{
 			ERR_bugcheck_msg("Unable to convert TPC lock (SW)");
 		}
 
-		fName = memory->getMapFileName();
+		if (oldBlock || cache->m_exclusive)
+		{
+			if (LCK_lock(tdbb, &existenceLock, LCK_EX, LCK_NO_WAIT))
+					memory->removeMapFile();
+			else
+				tdbb->tdbb_status_vector->init();
+		}
+
 		delete memory;
 		memory = NULL;
-	}
-
-	if (fName.hasData())
-	{
-		// Here file is removed from SharedMemory created with skipLock parameter
-		// set to true. That means internal file lock is turned off.
-		// Appropriate locking is performed by existenceLock using LM.
-		// This should be in sync with SharedMemory constructor called
-		// in TipCache::StatusBlockData constructor.
-		if (LCK_lock(tdbb, &existenceLock, LCK_EX, LCK_NO_WAIT))
-			SharedMemoryBase::unlinkFile(fName.c_str());
-		else
-		{
-			tdbb->tdbb_status_vector->init();
-			return;
-		}
 	}
 
 	LCK_release(tdbb, &existenceLock);
@@ -520,7 +547,25 @@ TipCache::TransactionStatusBlock* TipCache::getTransactionStatusBlock(const Glob
 			// Check if block might be too old to be created.
 			const TraNumber oldest = header->oldest_transaction.load(std::memory_order_relaxed);
 			if (blockNumber >= oldest / m_transactionsPerBlock)
+			{
 				block = createTransactionStatusBlock(header->tpc_block_size, blockNumber);
+
+				// Check if the block is not obsolete at the moment
+				const TraNumber oldest2 = header->oldest_transaction.load(std::memory_order_relaxed);
+
+				if (blockNumber < oldest2 / m_transactionsPerBlock)
+				{
+					if (m_blocks_memory.locate(blockNumber))
+					{
+						auto data = m_blocks_memory.current();
+						m_blocks_memory.fastRemove();
+						delete data;
+					}
+
+					sync.unlock();
+					return nullptr;
+				}
+			}
 			else
 				sync.unlock();
 		}
@@ -631,6 +676,14 @@ CommitNumber TipCache::setState(TraNumber number, int state)
 			// We verified for all other cases, transaction must either be Active or in Limbo
 			fb_assert(oldStateCn == CN_ACTIVE || oldStateCn == CN_LIMBO);
 
+			// Paranoid check against CN_ACTIVE state got from obsolete re-created TPC block.
+			if ((oldStateCn == CN_ACTIVE) && (number < header->oldest_transaction.load(std::memory_order_relaxed)))
+			{
+				gds__log("TPC BUG: Rejected attempt to generate new CN for old committed transaction %" UQUADFORMAT, number);
+				fb_assert(false);
+				return CN_PREHISTORIC;
+			}
+
 			// Generate new commit number
 			CommitNumber newCommitNumber = header->latest_commit_number++ + 1;
 
@@ -696,21 +749,51 @@ CommitNumber TipCache::snapshotState(thread_db* tdbb, TraNumber number)
 	if (LCK_read_data(tdbb, &temp_lock))
 		return CN_ACTIVE;
 
+	// Transaction in limbo could be reconnected (by gfix, for example) and then
+	// committed or rolled back while we read its state from TIP. Reconnected
+	// transaction holds its lock in write mode, so take the lock in read mode to
+	// make sure the state does not change until it is put into the cache.
+	// Do not wait for the lock: caller could hold a page latch.
+	{	// scope
+		ThreadStatusGuard temp_status(tdbb);
+
+		if (!LCK_lock(tdbb, &temp_lock, LCK_read, LCK_NO_WAIT))
+			return CN_ACTIVE;
+	}
+
+	Cleanup releaseLock([&]
+	{
+		LCK_release(tdbb, &temp_lock);
+	});
+
+	return lockedState(tdbb, number);
+}
+
+CommitNumber TipCache::lockedState(thread_db* tdbb, TraNumber number)
+{
+	// Can only be called on initialized TipCache
+	fb_assert(m_tpcHeader);
+
+	// The state could be put into the cache before the caller got the lock
+	const CommitNumber stateCn = cacheState(number);
+
+	if (stateCn == CN_DEAD || (stateCn >= CN_PREHISTORIC && stateCn <= CN_MAX_NUMBER))
+		return stateCn;
+
 	// Go to disk, and obtain state of our transaction from TIP
 	const int state = TRA_fetch_state(tdbb, number);
 
-	// We already know for sure that this transaction cannot be active, so mark it dead now
-	// to avoid more work in the future
 	if (state == tra_active)
 	{
+		// We already know for sure that this transaction cannot be active,
+		// so mark it dead now to avoid more work in the future
 		Replication::REPL_trans_cleanup(tdbb, number);
 		TRA_set_state(tdbb, 0, number, tra_dead); // This will update TIP cache
 		return CN_DEAD;
 	}
 
 	// Update cache and return new state
-	stateCn = setState(number, state);
-	return stateCn;
+	return setState(number, state);
 }
 
 void TipCache::updateOldestTransaction(thread_db *tdbb, TraNumber oldest, TraNumber oldestSnapshot)
@@ -763,39 +846,52 @@ int TipCache::tpc_block_blocking_ast(void* arg)
 	return 0;
 }
 
-
-
-
 void TipCache::releaseSharedMemory(thread_db* tdbb, TraNumber oldest_old, TraNumber oldest_new)
 {
 	Database* dbb = tdbb->getDatabase();
 
-	const TpcBlockNumber lastInterestingBlockNumber = oldest_new / m_transactionsPerBlock;
+	TpcBlockNumber lastInterestingBlockNumber;
+	if (m_exclusive)
+	{
+		lastInterestingBlockNumber =
+			MAX(dbb->dbb_next_transaction, m_tpcHeader->getHeader()->latest_transaction_id.load()) /
+			m_transactionsPerBlock;
+	}
+	else
+	{
+		lastInterestingBlockNumber = oldest_new / m_transactionsPerBlock;
 
-	// If we didn't cross block boundary - there is nothing to do.
-	// Note that due to the fuzziness of our caller's memory access to variables
-	// there is an unlikely possibility that we might lose one such event.
-	// This is not too bad, and next such event will clean things up.
-	if (oldest_old / m_transactionsPerBlock == lastInterestingBlockNumber)
-		return;
+		// If we didn't cross block boundary - there is nothing to do.
+		// Note that due to the fuzziness of our caller's memory access to variables
+		// there is an unlikely possibility that we might lose one such event.
+		// This is not too bad, and next such event will clean things up.
+		if (oldest_old / m_transactionsPerBlock == lastInterestingBlockNumber)
+			return;
+
+		if (lastInterestingBlockNumber < SAFETY_GAP_BLOCKS + 1)
+			return;
+
+		lastInterestingBlockNumber -= SAFETY_GAP_BLOCKS + 1;
+	}
 
 	// Populate array of blocks that might be unmapped and deleted.
 	// We scan for blocks to clean up in descending order, but delete them in
 	// ascending order to ensure for robust operation.
 	HalfStaticArray<TpcBlockNumber, 16> blocksToCleanup;
 
-	for (TpcBlockNumber cleanupCounter = lastInterestingBlockNumber - SAFETY_GAP_BLOCKS;
-		cleanupCounter; cleanupCounter--)
+	for (TpcBlockNumber blockNumber = lastInterestingBlockNumber; ;)
 	{
-		const TpcBlockNumber blockNumber = cleanupCounter - 1;
 		PathName fileName = StatusBlockData::makeSharedMemoryFileName(dbb, blockNumber, true);
 
 		struct stat st;
 		// If file is not found -- look no further
-		if (stat(fileName.c_str(), &st) != 0)
+		if (os_utils::stat(fileName.c_str(), &st) != 0)
 			break;
 
 		blocksToCleanup.add(blockNumber);
+
+		if (blockNumber-- == 0)
+			break;
 	}
 
 	if (blocksToCleanup.isEmpty())
@@ -831,7 +927,7 @@ void TipCache::releaseSharedMemory(thread_db* tdbb, TraNumber oldest_old, TraNum
 	}
 }
 
-SnapshotHandle TipCache::allocateSnapshotSlot()
+SnapshotHandle TipCache::allocateSnapshotSlot(SnapshotHandle minSlot)
 {
 	// Try finding available slot
 	SnapshotList* snapshots = m_snapshots->getHeader();
@@ -840,7 +936,7 @@ SnapshotHandle TipCache::allocateSnapshotSlot()
 	SnapshotHandle slotNumber;
 
 	const ULONG slots_used = snapshots->slots_used.load(std::memory_order_relaxed);
-	for (slotNumber = snapshots->min_free_slot; slotNumber < slots_used; slotNumber++)
+	for (slotNumber = MAX(snapshots->min_free_slot, minSlot); slotNumber < slots_used; slotNumber++)
 	{
 		if (!snapshots->slots[slotNumber].attachment_id.load(std::memory_order_relaxed))
 			return slotNumber;
@@ -862,9 +958,16 @@ SnapshotHandle TipCache::allocateSnapshotSlot()
 	}
 
 	snapshots = m_snapshots->getHeader();
+
+	const auto oldAllocated = snapshots->slots_allocated.load(std::memory_order_relaxed);
+
 	snapshots->slots_allocated.store(
 		static_cast<ULONG>((m_snapshots->sh_mem_length_mapped - offsetof(SnapshotList, slots[0])) / sizeof(SnapshotData)),
 		std::memory_order_release);
+
+	const auto nowAllocated = snapshots->slots_allocated.load(std::memory_order_relaxed);
+	memset(snapshots->slots + oldAllocated, 0, (nowAllocated - oldAllocated) * sizeof(SnapshotData));
+
 #else
 	// NS: I do not intend to assign a code to this condition, because I think that we do not
 	// support platforms without HAVE_OBJECT_MAP capability, and the code below needs to be cleaned out
@@ -910,7 +1013,7 @@ SnapshotHandle TipCache::beginSnapshot(thread_db* tdbb, AttNumber attachmentId, 
 {
 	// Can only be called on initialized TipCache
 	fb_assert(m_tpcHeader);
-	const GlobalTpcHeader* header = m_tpcHeader->getHeader();
+	GlobalTpcHeader* header = m_tpcHeader->getHeader();
 
 	fb_assert(attachmentId);
 
@@ -921,6 +1024,12 @@ SnapshotHandle TipCache::beginSnapshot(thread_db* tdbb, AttNumber attachmentId, 
 	remapSnapshots(false);
 
 	SnapshotList* snapshots = m_snapshots->getHeader();
+
+	// A snapshot with a shared commitNumber takes a slot above the slot of an existing
+	// snapshot with the same number. updateActiveSnapshots() reads the slots in ascending
+	// order without the mutex. If the existing snapshot is released while the slots are
+	// read, the new one is still ahead of the reader, thus the number is not missed.
+	SnapshotHandle minSlot = 0;
 
 	if (commitNumber != 0)
 	{
@@ -933,6 +1042,7 @@ SnapshotHandle TipCache::beginSnapshot(thread_db* tdbb, AttNumber attachmentId, 
 				snapshots->slots[slotNumber].snapshot.load(std::memory_order_relaxed) == commitNumber)
 			{
 				found = true;
+				minSlot = slotNumber + 1;
 				break;
 			}
 		}
@@ -941,24 +1051,40 @@ SnapshotHandle TipCache::beginSnapshot(thread_db* tdbb, AttNumber attachmentId, 
 			ERR_post(Arg::Gds(isc_tra_snapshot_does_not_exist));
 	}
 
-	SnapshotHandle slotNumber = allocateSnapshotSlot();
+	// Free slots below minSlot are not checked, thus the watermark can be moved
+	// only if the search starts at the watermark
+	const bool moveWatermark = (minSlot <= snapshots->min_free_slot);
+
+	SnapshotHandle slotNumber = allocateSnapshotSlot(minSlot);
 
 	// Note, that allocateSnapshotSlot might remap memory and thus invalidate pointers
 	snapshots = m_snapshots->getHeader();
 
-	// Store snapshot commit number and return handle
 	SnapshotData* slot = snapshots->slots + slotNumber;
+	fb_assert(slot->snapshot.load(std::memory_order_relaxed) == 0);
+
+	// The order of the next steps is important for updateActiveSnapshots(), which reads
+	// the list without the mutex:
+	// 1. Take the slot. With snapshot == 0 it is seen as a snapshot that is being created.
+	// 2. Signal that the list has changed. A slot can be reused, thus slots_used
+	//    does not show every new snapshot.
+	// 3. Only then read the commit number. So a reader that did not see step 1 or 2
+	//    has read latest_commit_number before us, and our number is not less than its one.
+	// Steps 2 and 3 must be sequentially consistent with the reads in updateActiveSnapshots()
+	// and with the increment of latest_commit_number in setState().
+
+	slot->attachment_id.store(attachmentId, std::memory_order_release);
+	header->snapshot_change_count++;
 
 	if (commitNumber == 0)
-		commitNumber = header->latest_commit_number.load(std::memory_order_acquire);
+		commitNumber = header->latest_commit_number.load(std::memory_order_seq_cst);
 
+	// Store snapshot commit number and return handle
 	slot->snapshot.store(commitNumber, std::memory_order_release);
 
-	// Only assign attachment_id after we completed all other work
-	slot->attachment_id.store(attachmentId, std::memory_order_release);
-
 	// And now move allocator watermark position after we used slot for sure
-	snapshots->min_free_slot = slotNumber + 1;
+	if (moveWatermark)
+		snapshots->min_free_slot = slotNumber + 1;
 
 	return slotNumber;
 }
@@ -1017,133 +1143,191 @@ void TipCache::endSnapshot(thread_db* tdbb, SnapshotHandle handle, AttNumber att
 	deallocateSnapshotSlot(handle);
 
 	// Increment release event count
-	header->snapshot_release_count++;
+	header->snapshot_change_count++;
+}
+
+void TipCache::releaseDeadSnapshots(thread_db* tdbb)
+{
+	// Release the slots of dead attachments, to prevent GC inhibition in case of
+	// sudden death of attachment process
+
+	SnapshotList* snapshots = m_snapshots->getHeader();
+
+	const ULONG slots_used_org = snapshots->slots_used.load(std::memory_order_acquire);
+
+	// Remap snapshot list if it has been grown by someone else
+	remapSnapshots(true);
+
+	snapshots = m_snapshots->getHeader();
+
+	GenericMap<Pair<NonPooled<AttNumber, bool> > > att_states;
+
+	// We modify snapshots list only while holding a mutex
+	SharedMutexGuard guard(m_snapshots, false);
+
+	for (ULONG slotNumber = 0; slotNumber < slots_used_org; slotNumber++)
+	{
+		const SnapshotData* slot = snapshots->slots + slotNumber;
+		const AttNumber slot_attachment_id = slot->attachment_id.load(std::memory_order_acquire);
+		if (slot_attachment_id)
+		{
+			bool isAttachmentDead;
+			if (!att_states.get(slot_attachment_id, isAttachmentDead))
+			{
+				ThreadStatusGuard temp_status(tdbb);
+				Lock temp_lock(tdbb, sizeof(AttNumber), LCK_attachment);
+				temp_lock.setKey(slot_attachment_id);
+				if ((isAttachmentDead = LCK_lock(tdbb, &temp_lock, LCK_EX, LCK_NO_WAIT)))
+					LCK_release(tdbb, &temp_lock);
+				att_states.put(slot_attachment_id, isAttachmentDead);
+			}
+
+			if (isAttachmentDead)
+			{
+				if (!guard.isLocked())
+				{
+					guard.lock();
+
+					// Check if slot was reused while we waited for the mutex
+					const AttNumber slot_attachment_id2 = slot->attachment_id.load(std::memory_order_acquire);
+					if (slot_attachment_id != slot_attachment_id2)
+					{
+						slotNumber--;
+						continue;
+					}
+				}
+
+				deallocateSnapshotSlot(slotNumber);
+			}
+		}
+	}
 }
 
 void TipCache::updateActiveSnapshots(thread_db* tdbb, ActiveSnapshots* activeSnapshots)
 {
 	// Can only be called on initialized TipCache
 	fb_assert(m_tpcHeader);
-	const GlobalTpcHeader* header = m_tpcHeader->getHeader();
+	GlobalTpcHeader* header = m_tpcHeader->getHeader();
 
 	fb_assert(activeSnapshots);
 
 	// This function is quite tricky as it reads snapshots list without locks (using atomics)
 
+	const bool populated = (activeSnapshots->m_lastCommit != CN_ACTIVE);
+
+	// Slow path. Initialization.
+	if (!populated)
+		releaseDeadSnapshots(tdbb);
+
 	SnapshotList* snapshots = m_snapshots->getHeader();
 
-	if (activeSnapshots->m_lastCommit == CN_ACTIVE)
+	// The rule to keep: a snapshot with CN less than m_lastCommit must not be missed
+	// at activeSnapshots. Else two record versions, that are different for this snapshot,
+	// get the same snapshot number and the older one is garbage collected.
+	//
+	// beginSnapshot() takes a slot and increments snapshot_change_count before it reads
+	// the commit number. We read latest_commit_number first. Therefore:
+	// - if the counters are not changed since the last read of the slots, every snapshot
+	//   created after that read has CN not less than the value that we read now;
+	// - a slot that we see as free can get only a snapshot with such CN, or a snapshot
+	//   with a shared CN. The latter takes a slot above its source, see beginSnapshot(),
+	//   thus we read the slots in ascending order and up to the current slots_used.
+	// The reads of latest_commit_number and of snapshot_change_count must not be reordered
+	// with regard to the increments in beginSnapshot() and in setState(), thus they are
+	// sequentially consistent. Acquire or release ordering is not enough for it on CPUs
+	// with weak memory ordering.
+
+	const CommitNumber lastCommit = header->latest_commit_number.load(std::memory_order_seq_cst);
+	const ULONG slots_used_org = snapshots->slots_used.load(std::memory_order_acquire);
+	const ULONG change_count = header->snapshot_change_count.load(std::memory_order_seq_cst);
+
+	// Fast path. If no snapshots were created or released since we were last called,
+	// update m_lastCommit only, to prevent active snapshots list from stalling.
+	// Stalled list of active snapshots could stop intermediate garbage collection
+	// by current list owner (attachment).
+
+	if (populated &&
+		activeSnapshots->m_changeCount == change_count &&
+		activeSnapshots->m_slots_used == slots_used_org)
 	{
-		// Slow path. Initialization.
-
-		activeSnapshots->m_lastCommit = header->latest_commit_number.load(std::memory_order_acquire);
-		activeSnapshots->m_releaseCount = header->snapshot_release_count.load(std::memory_order_relaxed);
-
-		// If new slots are allocated past this value - we don't care as we preserved
-		// lastCommit and new snapshots will have numbers >= lastCommit and we don't
-		// GC them anyways
-		const ULONG slots_used_org = snapshots->slots_used.load(std::memory_order_acquire);
-
-		// Remap snapshot list if it has been grown by someone else
-		remapSnapshots(true);
-
-		snapshots = m_snapshots->getHeader();
-
-		GenericMap<Pair<NonPooled<AttNumber, bool> > > att_states;
-
-		// We modify snapshots list only while holding a mutex
-		SharedMutexGuard guard(m_snapshots, false);
-
-		activeSnapshots->m_snapshots.clear();
-		for (ULONG slotNumber = 0; slotNumber < slots_used_org; slotNumber++)
-		{
-			const SnapshotData* slot = snapshots->slots + slotNumber;
-			const AttNumber slot_attachment_id = slot->attachment_id.load(std::memory_order_acquire);
-			if (slot_attachment_id)
-			{
-				bool isAttachmentDead;
-				if (!att_states.get(slot_attachment_id, isAttachmentDead))
-				{
-					ThreadStatusGuard temp_status(tdbb);
-					Lock temp_lock(tdbb, sizeof(AttNumber), LCK_attachment);
-					temp_lock.setKey(slot_attachment_id);
-					if ((isAttachmentDead = LCK_lock(tdbb, &temp_lock, LCK_EX, LCK_NO_WAIT)))
-						LCK_release(tdbb, &temp_lock);
-					att_states.put(slot_attachment_id, isAttachmentDead);
-				}
-
-				if (isAttachmentDead)
-				{
-					if (!guard.isLocked())
-					{
-						guard.lock();
-
-						// Check if slot was reused while we waited for the mutex
-						const AttNumber slot_attachment_id2 = slot->attachment_id.load(std::memory_order_acquire);
-						if (slot_attachment_id != slot_attachment_id2)
-						{
-							slotNumber--;
-							continue;
-						}
-					}
-
-					deallocateSnapshotSlot(slotNumber);
-				}
-				else
-				{
-					const CommitNumber slot_snapshot = slot->snapshot.load(std::memory_order_acquire);
-					if (slot_snapshot)
-						activeSnapshots->m_snapshots.set(slot_snapshot);
-				}
-			}
-		}
+		activeSnapshots->m_lastCommit = lastCommit;
+		return;
 	}
-	else
+
+	// Remap snapshot list if it has been grown by someone else
+	remapSnapshots(true);
+
+	snapshots = m_snapshots->getHeader();
+
+	// How many times a slot in a transitional state is read again before we give up
+	const int SLOT_SPIN_COUNT = 100;
+
+	activeSnapshots->m_snapshots.clear();
+
+	ULONG slots_used = slots_used_org;
+	for (ULONG slotNumber = 0; ; slotNumber++)
 	{
-		// Fast path. Quick update.
-
-		// Update m_lastCommit unconditionally, to prevent active snapshots list from
-		// stalling when there is no snapshots created\released since last update.
-		// Stalled list of active snapshots could stop intermediate garbage collection
-		// by current list owner (attachment).
-		// It is important to ensure that no snapshot with CN less than m_lastCommit
-		// could be missed at activeSnapshots, therefore we read slots_used after
-		// latest_commit_number using appropriate memory barriers.
-
-		activeSnapshots->m_lastCommit = header->latest_commit_number.load(std::memory_order_acquire);
-		ULONG slots_used_org = snapshots->slots_used.load(std::memory_order_acquire);
-		const ULONG release_count = header->snapshot_release_count.load(std::memory_order_relaxed);
-
-		// If no snapshots were released since we were last called - do nothing
-		// Do not care about race issues here, because worst-case consequences are benign
-		if (activeSnapshots->m_releaseCount == release_count &&
-			activeSnapshots->m_slots_used == slots_used_org)
+		if (slotNumber >= slots_used)
 		{
+			// A snapshot with a shared CN could get a slot above our limit
+			const ULONG slots_used_now = snapshots->slots_used.load(std::memory_order_acquire);
+			if (slots_used_now <= slots_used)
+				break;
+
+			remapSnapshots(true);
+
+			snapshots = m_snapshots->getHeader();
+			slots_used = slots_used_now;
+		}
+
+		SnapshotData* const slot = snapshots->slots + slotNumber;
+
+		// A slot with attachment_id != 0 and snapshot == 0 is in a transitional state:
+		// beginSnapshot() has not stored the CN yet, or deallocateSnapshotSlot() has not
+		// cleared attachment_id yet. The owner of such slot holds the mutex and is
+		// between two stores, thus read the slot again a few times.
+
+		CommitNumber slot_snapshot = 0;
+		bool used = false;
+
+		for (int spin = 0; spin < SLOT_SPIN_COUNT; spin++)
+		{
+			used = (slot->attachment_id.load(std::memory_order_acquire) != 0);
+			if (!used)
+				break;
+
+			slot_snapshot = slot->snapshot.load(std::memory_order_acquire);
+			if (slot_snapshot)
+				break;
+		}
+
+		if (!used)
+			continue;
+
+		if (!slot_snapshot)
+		{
+			// The snapshot number in this slot is not known, thus we have no complete list.
+			// The owner of the slot could be killed in the middle. Go back to the slow path,
+			// which releases the slots of dead attachments. No intermediate garbage collection
+			// is done by this attachment until then.
+
+			activeSnapshots->m_snapshots.clear();
+			activeSnapshots->m_lastCommit = CN_ACTIVE;
 			return;
 		}
 
-		activeSnapshots->m_slots_used = slots_used_org;
-		activeSnapshots->m_releaseCount = release_count;
+		// A snapshot with CN above lastCommit is necessary too: the fast path
+		// raises m_lastCommit later without a new read of the slots
 
-		// Remap snapshot list if it has been grown by someone else
-		remapSnapshots(true);
-
-		snapshots = m_snapshots->getHeader();
-
-		activeSnapshots->m_snapshots.clear();
-		for (SnapshotData* slot = snapshots->slots,
-				*end = snapshots->slots + slots_used_org;
-			 slot < end;
-			 slot++)
-		{
-			if (slot->attachment_id.load(std::memory_order_acquire))
-			{
-				const CommitNumber slot_snapshot = slot->snapshot.load(std::memory_order_acquire);
-				if (slot_snapshot)
-					activeSnapshots->m_snapshots.set(slot_snapshot);
-			}
-		}
+		activeSnapshots->m_snapshots.set(slot_snapshot);
 	}
+
+	// The saved counters are the ones that we read before the slots. If a snapshot was
+	// created or released meanwhile, the next call reads the slots again.
+
+	activeSnapshots->m_lastCommit = lastCommit;
+	activeSnapshots->m_slots_used = slots_used;
+	activeSnapshots->m_changeCount = change_count;
 }
 
 TraNumber TipCache::generateTransactionId()
@@ -1234,22 +1418,32 @@ int TPC_snapshot_state(thread_db* tdbb, TraNumber number)
 	if (!cache)
 		return TRA_fetch_state(tdbb, number);
 
-	const CommitNumber stateCn = cache->snapshotState(tdbb, number);
-	switch (stateCn)
-	{
-	case CN_ACTIVE:
-		return tra_active;
-
-	case CN_LIMBO:
-		return tra_limbo;
-
-	case CN_DEAD:
-		return tra_dead;
-
-	default:
-		return tra_committed;
-	}
+	return stateFromCommitNumber(cache->snapshotState(tdbb, number));
 }
 
+int TPC_locked_state(thread_db* tdbb, TraNumber number)
+{
+	TipCache* cache = tdbb->getDatabase()->dbb_tip_cache;
+
+	// This function might be called early during database initialization when
+	// TIP cache does not exist yet (the system transaction changes RDB$FILES
+	// in SDW_init). Do the same work as TipCache::lockedState(), without the cache.
+	if (!cache)
+	{
+		int state = TRA_fetch_state(tdbb, number);
+
+		if (state == tra_active)
+		{
+			// The caller holds the transaction lock, so this transaction has no owner
+			Replication::REPL_trans_cleanup(tdbb, number);
+			TRA_set_state(tdbb, 0, number, tra_dead);
+			state = tra_dead;
+		}
+
+		return state;
+	}
+
+	return stateFromCommitNumber(cache->lockedState(tdbb, number));
+}
 
 } // namespace Firebird::Jrd

@@ -63,7 +63,7 @@ void		CCH_forget_page(thread_db*, win*);
 void		CCH_flush(thread_db* tdbb, USHORT flush_flag, TraNumber tra_number, ULONG page_space_id = INVALID_PAGE_SPACE);
 bool		CCH_free_page(thread_db*);
 SLONG		CCH_get_incarnation(win*);
-void		CCH_get_related(thread_db*, PageNumber, Jrd::PagesArray&);
+void		CCH_get_related(thread_db*, PageNumber, PagesArray&);
 Ods::pag*	CCH_handoff(thread_db*, win*, PageNumber, int, SCHAR, int, const bool);
 void		CCH_init(thread_db*, ULONG);
 void		CCH_init2(thread_db*);
@@ -72,6 +72,7 @@ void		CCH_must_write(thread_db*, win*);
 void		CCH_precedence(thread_db*, win*, ULONG);
 void		CCH_precedence(thread_db*, win*, PageNumber);
 void		CCH_tra_precedence(thread_db*, win*, TraNumber traNum);
+bool		CCH_try_write(thread_db*, win*);
 #ifdef SUPERSERVER_V2
 void		CCH_prefetch(thread_db*, SLONG*, SSHORT);
 bool		CCH_prefetch_pages(thread_db*);
