@@ -12714,8 +12714,10 @@ void CreateAlterViewNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 			if (relField)	// modifying a view
 			{
 				// We're now modifying a field and it will be based on another one. So if the old
-				// field was an expression, delete it now.
+				// field was an expression, delete its domain once the field has left it - unless
+				// a field of another view still uses it, as a view on this one does - CORE-4844.
 
+				QualifiedName oldDomain;
 				AutoRequest request2;
 
 				FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
@@ -12733,11 +12735,14 @@ void CreateAlterViewNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 					fb_assert(wasInternalDomain);
 
 					if (wasInternalDomain)
-						ERASE FLD;
+						oldDomain = QualifiedName(FLD.RDB$FIELD_NAME, FLD.RDB$SCHEMA_NAME);
 				}
 				END_FOR
 
 				fieldDefinition.modify(tdbb, transaction);
+
+				if (oldDomain.object.hasData())
+					DropRelationNode::deleteGlobalField(tdbb, transaction, oldDomain);
 			}
 			else
 				fieldDefinition.store(tdbb, transaction);
