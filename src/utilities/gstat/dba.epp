@@ -732,10 +732,11 @@ int gstat(Firebird::UtilSvc* uSvc)
 	const Switches switches(dba_in_sw_table, FB_NELEM(dba_in_sw_table), false, true);
 	const char* name = NULL;
 
-	// The last switch that took a word as a name while the database name wasn't given
-	// yet. That word could as well have been the database name, and the ambiguity
-	// becomes an error only if none is found by the end of the command line.
-	const char* ambiguousSwitch = NULL;
+	// The switch that took a word as a name while the database name wasn't given yet.
+	// Only -ts can be ambiguous here, because -t and -sch require an object name, so
+	// the word can't be a database name. The ambiguity becomes an error only if the
+	// database name is not found by the end of the command line.
+	const char* ambiguousSwitch = nullptr;
 
 	const TEXT* const* const end = argv + argc;
 	++argv;
@@ -851,10 +852,7 @@ int gstat(Firebird::UtilSvc* uSvc)
 				// CVC: If the db name wasn't given yet, only one table name can be specified
 				// after -t to avoid ambiguity
 				if (!name)
-				{
-					ambiguousSwitch = str + 1;
 					break;
-				}
 			}
 			break;
 
@@ -876,10 +874,7 @@ int gstat(Firebird::UtilSvc* uSvc)
 				// If the db name wasn't given yet, only one schema name can be specified
 				// after -sch to avoid ambiguity
 				if (!name)
-				{
-					ambiguousSwitch = str + 1;
 					break;
-				}
 			}
 			break;
 
@@ -930,10 +925,10 @@ int gstat(Firebird::UtilSvc* uSvc)
 	}
 
 	if (sw_relation && !tddba->relations)
-		dba_error(41);	// option -t needs a table name.
+		dba_error(41);	// option -t needs a table name
 
 	if (sw_schema && !tddba->schemas)
-		dba_error(66);	// option -sch needs a schema name.
+		dba_error(66);	// option -sch needs a schema name
 
 	if (!sw_data && !sw_index)
 		sw_data = sw_index = true;
