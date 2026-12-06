@@ -5015,7 +5015,7 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 {
 	ULONG errorCode = FB_SUCCESS;
 
-	const USHORT origLen = DTYPE_IS_TEXT(origFld.dyn_dsc.dsc_dtype) ?
+	USHORT origLen = DTYPE_IS_TEXT(origFld.dyn_dsc.dsc_dtype) ?
 		origFld.dyn_charlen : DSC_string_length(&origFld.dyn_dsc);
 
 	// Check to make sure that the old and new types are compatible
@@ -5062,6 +5062,20 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 			{
 				// msg 208: New size specified for column %s must be at least %d characters.
 				errorCode = isc_dyn_char_fld_too_small;
+			}
+			else
+			{
+				// NONE and OCTETS take the old bytes as they are, one character per byte, so
+				// they need room for the old length in bytes - CORE-4730.
+				const auto newCharSet = newFld.dyn_dsc.getCharSet();
+
+				if ((newCharSet == CS_NONE || newCharSet == CS_BINARY) &&
+					newCharSet != origFld.dyn_dsc.getCharSet() &&
+					newFld.dyn_charbytelen < origFld.dyn_charbytelen)
+				{
+					origLen = origFld.dyn_charbytelen;
+					errorCode = isc_dyn_char_fld_too_small;
+				}
 			}
 			break;
 
