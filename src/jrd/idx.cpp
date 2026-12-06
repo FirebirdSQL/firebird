@@ -453,6 +453,10 @@ public:
 	{
 		Attachment* att = tdbb->getAttachment();
 
+		// Worker attachments evaluate index expressions and conditions in the creator's session
+		m_timeZone = att->att_current_timezone;
+		m_decStatus = att->att_dec_status;
+
 		if (att->isGbak())
 			m_flags |= IS_GBAK;
 
@@ -513,6 +517,7 @@ public:
 		Item(IndexCreateTask* task) : Task::WorkItem(task),
 			m_inuse(false),
 			m_ownAttach(true),
+			m_sessionSet(false),
 			m_tra(NULL),
 			m_sort(NULL),
 			m_ppSequence(0)
@@ -537,6 +542,14 @@ public:
 				if (!att)
 					return;
 				fb_assert(att->att_use_count > 0);
+
+				// Give the pooled worker attachment its own session back
+				if (m_sessionSet)
+				{
+					att->att_current_timezone = m_savedTimeZone;
+					att->att_dec_status = m_savedDecStatus;
+					m_sessionSet = false;
+				}
 			}
 
 			FbLocalStatus status;
@@ -584,6 +597,18 @@ public:
 
 			if (getTask()->isGbak())
 				att->att_utility = Attachment::UTIL_GBAK;
+
+			// A worker attachment comes from a pool with its own session settings: build the keys
+			// of an expression or partial index in the creator's time zone and DECFLOAT rounding,
+			// as the creator's own share of the work is - #9280.
+			if (m_ownAttach && !m_sessionSet)
+			{
+				m_savedTimeZone = att->att_current_timezone;
+				m_savedDecStatus = att->att_dec_status;
+				att->att_current_timezone = getTask()->m_timeZone;
+				att->att_dec_status = getTask()->m_decStatus;
+				m_sessionSet = true;
+			}
 
 			IndexCreation* creation = getTask()->m_creation;
 			tdbb->setDatabase(att->att_database);
@@ -647,6 +672,9 @@ public:
 
 		bool m_inuse;
 		bool m_ownAttach;
+		bool m_sessionSet;					// worker session replaced by the creator's settings
+		USHORT m_savedTimeZone = 0;
+		Firebird::DecimalStatus m_savedDecStatus = Firebird::DecimalStatus::DEFAULT;
 		RefPtr<StableAttachmentPart> m_attStable;
 		jrd_tra* m_tra;
 		index_desc m_idx;
@@ -683,6 +711,8 @@ private:
 	volatile bool m_stop;
 	ULONG m_countPP;
 	ULONG m_nextPP;
+	USHORT m_timeZone;
+	Firebird::DecimalStatus m_decStatus = Firebird::DecimalStatus::DEFAULT;
 };
 
 bool IndexCreateTask::handler(WorkItem& _item)
