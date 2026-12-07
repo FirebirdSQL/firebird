@@ -42,6 +42,7 @@
 namespace Firebird {
 
 
+// Instances placed in shared memory are deliberately never destroyed - see ~IpcMessageReceiver.
 class IpcSharedSignal final
 {
 public:
@@ -136,8 +137,8 @@ inline bool IpcSharedSignal::wait(std::chrono::microseconds timeout)
 	const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(deadlineDuration - seconds);
 
 	const timespec timer{
-		.tv_sec = (time_t) seconds.count(),
-		.tv_nsec = (long) nanoseconds.count()
+		.tv_sec = static_cast<time_t>(seconds.count()),
+		.tv_nsec = static_cast<long>(nanoseconds.count())
 	};
 
 	bool ret = true;

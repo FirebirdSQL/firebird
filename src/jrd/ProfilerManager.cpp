@@ -1168,6 +1168,9 @@ void ProfilerListener::watcherThread()
 	{
 		iscLogException("Error in profiler watcher thread\n", ex);
 	}
+
+	// Nobody answers from now on: let clients see that instead of waiting forever
+	chatServer.disconnect();
 }
 
 IpcResponseMessage ProfilerListener::processCommand(thread_db* tdbb, const IpcRequestMessage& requestMessage)

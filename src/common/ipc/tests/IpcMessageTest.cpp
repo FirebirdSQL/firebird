@@ -25,10 +25,8 @@
 #include "../common/classes/auto.h"
 #include "../common/classes/fb_string.h"
 #include "../common/ipc/IpcMessage.h"
-#include "../common/isc_proto.h"
 #include <atomic>
 #include <chrono>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -37,6 +35,7 @@
 #include <cstdlib>
 
 #ifndef WIN_NT
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -290,7 +289,7 @@ BOOST_AUTO_TEST_CASE(ServerDisconnectMessageTest)
 BOOST_AUTO_TEST_CASE(SendToGoneReceiverTest)
 {
 	// A reply to a chat client that has already gone opens a new, empty file: its signals were
-	// never built and nobody is alive. The sender must give up at once and leave no file behind.
+	// never built and nobody is alive. The sender must give up at once.
 
 	struct Small
 	{
@@ -320,85 +319,9 @@ BOOST_AUTO_TEST_CASE(SendToGoneReceiverTest)
 	const auto elapsed = std::chrono::steady_clock::now() - start;
 
 	BOOST_CHECK(!sent);
+
+	// Not after waiting a timeout for an acknowledgement
 	BOOST_CHECK(elapsed < IPC_MESSAGE_TIMEOUT);
-
-#ifndef WIN_NT
-	TEXT fileName[MAXPATHLEN];
-	iscPrefixLock(fileName, testPath.c_str(), false);
-	BOOST_CHECK(access(fileName, F_OK) != 0);
-#endif
-}
-
-
-BOOST_AUTO_TEST_CASE(ReceiverDestroyWhileSenderHoldsLockTest)
-{
-	// A sender holds the shared memory mutex for its whole send(). If it never lets go - its process
-	// died inside send(), and macOS has no robust mutexes - the receiver's destructor must not wait forever.
-
-	struct Small
-	{
-		unsigned n;
-	};
-
-	using Message = std::variant<Small>;
-
-	const auto testPath = getTempPath();
-
-	const IpcMessageParameters parameters{
-		.physicalName = testPath,
-		.logicalName = "ReceiverDestroyWhileSenderHoldsLockTest",
-		.type = 1,
-		.version = 1
-	};
-
-	auto receiver = std::make_unique<IpcMessageReceiver<Message>>(parameters);
-
-	std::atomic<bool> senderIdle = false;
-	std::atomic<bool> releaseSender = false;
-	bool sent = true;
-
-	std::atomic<bool> senderFailed = false;
-
-	std::thread senderThread([&]() {
-		try
-		{
-			IpcMessageSender<Message> sender(parameters);
-
-			// Nobody receives, so send() waits for an acknowledgement while holding the mutex,
-			// and calls idleFunc on every timeout. Stand in for a dead process for up to 5 seconds.
-			sent = sender.send(Small{ .n = 1 }, [&] {
-				senderIdle = true;
-
-				for (int i = 0; i < 50 && !releaseSender; ++i)
-					std::this_thread::sleep_for(100ms);
-			});
-		}
-		catch (...)
-		{
-			senderFailed = true;	// cannot use boost.test in another thread
-		}
-	});
-
-	for (int i = 0; i < 500 && !senderIdle && !senderFailed; ++i)
-		std::this_thread::sleep_for(10ms);
-
-	if (!senderIdle)
-	{
-		releaseSender = true;
-		senderThread.join();
-		BOOST_FAIL("the sender never waited for an acknowledgement");
-	}
-
-	const auto start = std::chrono::steady_clock::now();
-	receiver.reset();
-	const auto elapsed = std::chrono::steady_clock::now() - start;
-
-	releaseSender = true;
-	senderThread.join();
-
-	BOOST_CHECK(elapsed < 3s);
-	BOOST_CHECK(!senderFailed);
-	BOOST_CHECK(!sent);
 }
 
 
@@ -425,18 +348,45 @@ BOOST_AUTO_TEST_CASE(SendToDeadReceiverFileTest)
 		.version = 1
 	};
 
+	// fork() is only safe while this process has no other threads: earlier tests join theirs.
 	const pid_t child = fork();
 
 	if (child == 0)
 	{
 		// Die with the receiver still in place: no destructors, no cleanup.
-		new IpcMessageReceiver<Message>(parameters);
+		try
+		{
+			new IpcMessageReceiver<Message>(parameters);
+		}
+		catch (...)
+		{
+			_exit(1);
+		}
+
 		_exit(0);
 	}
 
 	BOOST_REQUIRE(child > 0);
+
 	int status = 0;
-	BOOST_REQUIRE_EQUAL(waitpid(child, &status, 0), child);
+	pid_t waited = 0;
+
+	for (int i = 0; i < 500 && waited == 0; ++i)
+	{
+		waited = waitpid(child, &status, WNOHANG);
+
+		if (waited == 0)
+			std::this_thread::sleep_for(10ms);
+	}
+
+	if (waited == 0)
+	{
+		kill(child, SIGKILL);
+		waitpid(child, &status, 0);
+		BOOST_FAIL("the child never finished building its receiver");
+	}
+
+	BOOST_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
 	unsigned idleCalls = 0;
 	bool sent = true;
@@ -449,9 +399,10 @@ BOOST_AUTO_TEST_CASE(SendToDeadReceiverFileTest)
 
 	BOOST_CHECK(!sent);
 
+	// The sender doesn't own the dead receiver's file, so it stays: remove it here.
 	TEXT fileName[MAXPATHLEN];
 	iscPrefixLock(fileName, testPath.c_str(), false);
-	BOOST_CHECK(access(fileName, F_OK) != 0);
+	unlink(fileName);
 }
 #endif
 

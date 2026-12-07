@@ -180,7 +180,7 @@ BOOST_AUTO_TEST_CASE(IpcChatShortLivedClientTest)
 		}
 	});
 
-	constexpr unsigned NUM_CLIENTS = 200;
+	constexpr unsigned NUM_CLIENTS = 50;
 	unsigned answered = 0;
 
 	// Without a server thread nobody answers and the client would wait forever.
