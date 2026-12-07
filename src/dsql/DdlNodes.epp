@@ -128,6 +128,8 @@ static void checkFkPairTypes(const rel_t masterType, const QualifiedName& master
 	const rel_t childType, const QualifiedName& childName);
 static void modifyLocalFieldPosition(thread_db* tdbb, jrd_tra* transaction,
 	const QualifiedName& relationName, const MetaName& fieldName, USHORT newPosition);
+static void modifyViewFieldSource(thread_db* tdbb, jrd_tra* transaction,
+	const QualifiedName& relationName, const MetaName& fieldName, const QualifiedName& fieldSource);
 static rel_t relationType(SSHORT relationTypeNull, SSHORT relationType) noexcept;
 static void saveField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, const MetaName& fieldName);
 static dsql_rel* saveRelation(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
@@ -830,6 +832,37 @@ static void modifyLocalFieldPosition(thread_db* tdbb, jrd_tra* transaction,
 
 			FLD.RDB$FIELD_POSITION.NULL = FALSE;
 		END_MODIFY
+	}
+	END_FOR
+}
+
+// Point the fields of the views based on a relation field, and of the views based on those at
+// any depth, to the field's new source.
+static void modifyViewFieldSource(thread_db* tdbb, jrd_tra* transaction,
+	const QualifiedName& relationName, const MetaName& fieldName, const QualifiedName& fieldSource)
+{
+	AutoRequest request;
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
+		RFR IN RDB$RELATION_FIELDS CROSS
+		VRL IN RDB$VIEW_RELATIONS
+		WITH VRL.RDB$RELATION_SCHEMA_NAME EQ relationName.schema.c_str() AND
+			 VRL.RDB$RELATION_NAME EQ relationName.object.c_str() AND
+			 VRL.RDB$PACKAGE_NAME EQUIV NULLIF(relationName.package.c_str(), '') AND
+			 VRL.RDB$CONTEXT_TYPE BETWEEN VCT_TABLE AND VCT_VIEW AND
+			 RFR.RDB$SCHEMA_NAME EQ VRL.RDB$SCHEMA_NAME AND
+			 RFR.RDB$PACKAGE_NAME MISSING AND
+			 RFR.RDB$RELATION_NAME EQ VRL.RDB$VIEW_NAME AND
+			 RFR.RDB$VIEW_CONTEXT EQ VRL.RDB$VIEW_CONTEXT AND
+			 RFR.RDB$BASE_FIELD EQ fieldName.c_str()
+	{
+		MODIFY RFR
+			strcpy(RFR.RDB$FIELD_SOURCE_SCHEMA_NAME, fieldSource.schema.c_str());
+			strcpy(RFR.RDB$FIELD_SOURCE, fieldSource.object.c_str());
+		END_MODIFY
+
+		modifyViewFieldSource(tdbb, transaction,
+			QualifiedName(RFR.RDB$RELATION_NAME, RFR.RDB$SCHEMA_NAME), RFR.RDB$FIELD_NAME, fieldSource);
 	}
 	END_FOR
 }
@@ -11045,6 +11078,7 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 	try
 	{
 		bool found = false;
+		QualifiedName oldInternalDomain;
 		AutoRequest request;
 
 		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
@@ -11278,11 +11312,12 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 					DDL_resolve_intl_type(dsqlScratch, field, dummyCollationName);
 
 					// If the original definition was a base field type, remove the
-					// entries from RDB$FIELDS.
+					// entries from RDB$FIELDS once the fields of the views on it are moved
+					// to the new domain (CORE-6135).
 					if (wasInternalDomain)
 					{
 						// Case a1: Internal domain -> domain.
-						ERASE FLD;
+						oldInternalDomain = origDom.dyn_fld_source;
 					}
 				}
 				else
@@ -11436,30 +11471,13 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 			}
 			END_FOR
 
-			request2.reset();
-
-			FOR (REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
-				RFR2 IN RDB$RELATION_FIELDS CROSS
-				VRL IN RDB$VIEW_RELATIONS
-				WITH VRL.RDB$RELATION_SCHEMA_NAME EQ name.schema.c_str() AND
-					 VRL.RDB$RELATION_NAME EQ name.object.c_str() AND
-					 VRL.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
-					 VRL.RDB$CONTEXT_TYPE EQ VCT_TABLE AND
-					 RFR2.RDB$SCHEMA_NAME EQ VRL.RDB$SCHEMA_NAME AND
-					 RFR2.RDB$PACKAGE_NAME MISSING AND
-					 RFR2.RDB$RELATION_NAME EQ VRL.RDB$VIEW_NAME AND
-					 RFR2.RDB$VIEW_CONTEXT EQ VRL.RDB$VIEW_CONTEXT AND
-					 RFR2.RDB$BASE_FIELD = field->fld_name.c_str()
-			{
-				MODIFY RFR2
-				{
-					strcpy(RFR2.RDB$FIELD_SOURCE, RFR.RDB$FIELD_SOURCE);
-				}
-				END_MODIFY
-			}
-			END_FOR
+			modifyViewFieldSource(tdbb, transaction, name, field->fld_name,
+				QualifiedName(RFR.RDB$FIELD_SOURCE, RFR.RDB$FIELD_SOURCE_SCHEMA_NAME));
 		}
 		END_FOR
+
+		if (oldInternalDomain.object.hasData())
+			DropRelationNode::deleteGlobalField(tdbb, transaction, oldInternalDomain);
 
 		if (!found)
 		{
