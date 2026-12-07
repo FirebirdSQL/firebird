@@ -141,12 +141,14 @@ public:
 		{
 			header->ownerPid = (int) getpid();
 			header->ownerId = ++IPC_MESSAGE_COUNTER;
-			header->alive = 1;
 
 #ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
 			new (&header->receiverSignal) IpcSharedSignal();
 			new (&header->senderSignal) IpcSharedSignal();
 #endif
+
+			// Senders use the signals only after they see alive, so build them first
+			header->alive.store(1, std::memory_order_release);
 		}
 
 		string signalPrefix;
@@ -163,8 +165,10 @@ public:
 
 	~IpcMessageObjectImpl()
 	{
-		// A sender that created the file found no receiver: nobody else will remove it.
-		if (isOwner || created)
+		// A sender that created the file found no receiver, so nobody else will remove it.
+		// Receivers are always constructed before anybody sends to them, so a receiver
+		// can't have opened it in the meantime - unless it's alive, then leave it.
+		if (isOwner || (fileCreated && !sharedMemory.getHeader()->alive))
 			sharedMemory.removeMapFile();
 	}
 
@@ -174,7 +178,7 @@ public:
 public:
 	bool initialize(SharedMemoryBase* sm, bool init) override
 	{
-		created = init;
+		fileCreated = init;
 
 		if (init)
 		{
@@ -182,6 +186,11 @@ public:
 
 			// Initialize the shared data header.
 			initHeader(header);
+
+			// A file left by a receiver that died keeps its contents: nobody is alive now
+			header->alive = 0;
+			header->receiverFlag = 0;
+			header->senderFlag = 0;
 		}
 
 		return true;
@@ -210,7 +219,7 @@ public:
 
 public:
 	IpcMessageParameters parameters;
-	bool created = false;	// set by initialize() while sharedMemory is constructed, so declared before it
+	bool fileCreated = false;	// set by initialize() while sharedMemory is constructed, so declared before it
 	SharedMemory<Header> sharedMemory;
 #ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
 	IpcSharedSignal* receiverSignal = nullptr;
@@ -303,27 +312,16 @@ inline IpcMessageReceiver<Message>::IpcMessageReceiver(const IpcMessageParameter
 template <MessageConcept Message>
 inline IpcMessageReceiver<Message>::~IpcMessageReceiver()
 {
-	const auto header = ipc.sharedMemory.getHeader();
-
 	disconnect();
 
 #ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
-	{	// scope
-		// A sender may still be inside send() on these signals after we have received its
-		// message - it waits for our acknowledgement. Senders hold the shared memory mutex for
-		// the whole send(), so take it before destroying them: on macOS a destroyed pthread
-		// mutex fails with EINVAL. A sender that holds it too long may belong to a dead
-		// process (no robust mutexes on macOS): then leave the signals alone, the memory
-		// is unmapped and the file removed anyway.
-		SharedMutexGuard guard(&ipc.sharedMemory, false);
-
-		if (guard.tryLock(IPC_MESSAGE_TIMEOUT * 2))
-		{
-			header->receiverSignal.~IpcSharedSignal();
-			header->senderSignal.~IpcSharedSignal();
-		}
-	}
+	// The signals are not destroyed: a sender may still be inside send() on them after we have
+	// received its message, and on macOS a destroyed pthread mutex fails with EINVAL. On Linux
+	// pthread_cond_destroy() waits forever for a waiter whose process died inside the wait.
+	// The memory is unmapped and the file removed anyway, and senders check alive first.
 #elif !defined(WIN_NT)
+	const auto header = ipc.sharedMemory.getHeader();
+
 	string signalPrefix;
 	signalPrefix.printf(IPC_MESSAGE_SIGNAL_FORMAT, (int) header->ownerPid, (int) header->ownerId);
 
@@ -461,7 +459,7 @@ inline bool IpcMessageSender<Message>::send(const Message& message, std::functio
 	}
 
 	// The receiver may have gone while we waited for the mutex, or before we opened its file:
-	// then its signals are destroyed, or were never built.
+	// then nobody will acknowledge, and the signals of a file we created were never built.
 	if (!header->alive.load(std::memory_order_acquire))
 	{
 		disconnected = true;
