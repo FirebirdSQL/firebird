@@ -165,7 +165,12 @@ BOOST_AUTO_TEST_CASE(IpcChatShortLivedClientTest)
 				const auto& [requestMessage, clientAddress] = requestMessageOpt.value();
 				const auto& request = std::get<Request>(requestMessage);
 
-				server.sendTo(clientAddress, Response{ .n = request.n * 2 });
+				if (!server.sendTo(clientAddress, Response{ .n = request.n * 2 }))
+				{
+					serverError = "sendTo failed";
+					serverFailed = true;
+					break;
+				}
 			}
 		}
 		catch (const Exception& ex)

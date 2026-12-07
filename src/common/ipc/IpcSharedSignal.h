@@ -99,8 +99,8 @@ inline IpcSharedSignal::IpcSharedSignal()
 
 inline IpcSharedSignal::~IpcSharedSignal()
 {
-	pthread_cond_destroy(cond);
 	pthread_mutex_destroy(mutex);
+	pthread_cond_destroy(cond);
 }
 
 inline void IpcSharedSignal::reset()

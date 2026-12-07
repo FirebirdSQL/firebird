@@ -1169,7 +1169,8 @@ void ProfilerListener::watcherThread()
 		iscLogException("Error in profiler watcher thread\n", ex);
 	}
 
-	// Nobody answers from now on: let clients see that instead of waiting forever
+	// Nobody answers from now on: a client that hasn't delivered its request yet
+	// gets an error instead of waiting forever
 	chatServer.disconnect();
 }
 

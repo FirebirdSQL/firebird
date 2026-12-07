@@ -179,13 +179,12 @@ public:
 		{
 			const auto header = reinterpret_cast<Header*>(sm->sh_mem_header);
 
+			// A file left by a receiver that died can keep its contents (its space is
+			// fallocate()d on Linux): nobody is alive in it now.
+			memset(static_cast<MemoryHeader*>(header) + 1, 0, sizeof(Header) - sizeof(MemoryHeader));
+
 			// Initialize the shared data header.
 			initHeader(header);
-
-			// A file left by a receiver that died keeps its contents where its space is
-			// fallocate()d: nobody is alive in it now.
-			memset(reinterpret_cast<UCHAR*>(header) + sizeof(MemoryHeader), 0,
-				sizeof(Header) - sizeof(MemoryHeader));
 		}
 
 		return true;

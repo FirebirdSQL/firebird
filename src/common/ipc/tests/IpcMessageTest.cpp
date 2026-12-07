@@ -322,6 +322,13 @@ BOOST_AUTO_TEST_CASE(SendToGoneReceiverTest)
 
 	// Not after waiting a timeout for an acknowledgement
 	BOOST_CHECK(elapsed < IPC_MESSAGE_TIMEOUT);
+
+#ifndef WIN_NT
+	// The sender doesn't own the file it opened, so it stays: remove it here.
+	TEXT fileName[MAXPATHLEN];
+	iscPrefixLock(fileName, testPath.c_str(), false);
+	unlink(fileName);
+#endif
 }
 
 
@@ -348,7 +355,7 @@ BOOST_AUTO_TEST_CASE(SendToDeadReceiverFileTest)
 		.version = 1
 	};
 
-	// fork() is only safe while this process has no other threads: earlier tests join theirs.
+	// fork() is only safe while this process has no other threads: no test here leaves one running.
 	const pid_t child = fork();
 
 	if (child == 0)
