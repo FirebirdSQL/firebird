@@ -685,7 +685,8 @@ private:
 	volatile bool m_stop;
 	ULONG m_countPP;
 	ULONG m_nextPP;
-	const USHORT m_timeZone;			// creator's session settings, for the workers
+	// The creator's session settings, which the workers build their keys with
+	const USHORT m_timeZone;
 	const DecimalStatus m_decStatus;
 };
 
