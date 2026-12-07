@@ -247,7 +247,7 @@ CreateGrant checkCreateDatabaseGrant(const MetaString& userName, const MetaStrin
 
 	check("IResultSet::fetchNext", &st);
 
-	return wrk.test(CREATE_DATABASE) ? CreateGrant::GRANTED : CreateGrant::NONE;
+	return privileges.test(CREATE_DATABASE) ? CreateGrant::GRANTED : CreateGrant::NONE;
 }
 
 
