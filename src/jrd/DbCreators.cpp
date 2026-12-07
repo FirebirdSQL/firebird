@@ -247,7 +247,7 @@ bool checkCreateDatabaseGrant(const MetaString& userName, const MetaString& trus
 
 	check("IResultSet::fetchNext", &st);
 
-	return wrk.test(CREATE_DATABASE);
+	return privileges.test(CREATE_DATABASE);
 }
 
 
