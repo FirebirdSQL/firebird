@@ -323,7 +323,6 @@ public:
 	static_assert(sizeof(InstanceId) >= sizeof(TraNumber), "InstanceId must fit TraNumber");
 	static_assert(sizeof(InstanceId) >= sizeof(AttNumber), "InstanceId must fit AttNumber");
 
-	ULONG rel_data_pages = 0;			// count of relation data pages
 	ULONG rel_slot_space = 0;			// lowest pointer page sequence with slot space
 	ULONG rel_pri_data_space = 0;		// lowest pointer page sequence with primary data page space
 	ULONG rel_sec_data_space = 0;		// lowest pointer page sequence with secondary data page space
@@ -369,7 +368,7 @@ public:
 		clearPointerPages();
 		m_indexRootPage = 0;
 
-		rel_data_pages = 0;
+		resetDataPages();
 		rel_slot_space = 0;
 		rel_pri_data_space = 0;
 		rel_sec_data_space = 0;
@@ -615,6 +614,60 @@ public:
 		}
 	}
 
+	ULONG getDataPages() const noexcept
+	{
+		return m_dataPages.load(std::memory_order_relaxed);
+	}
+
+	ULONG initDataPages(ULONG pages) noexcept
+	{
+		if (!pages)
+			return 0;
+
+		ULONG expected = 0;
+		if (m_dataPages.compare_exchange_strong(expected, pages, std::memory_order_relaxed))
+			return pages;
+
+		return expected;
+	}
+
+	void incDataPages(ULONG count = 1) noexcept
+	{
+		if (!count)
+			return;
+
+		// Zero means the counter is not calculated yet (see DPM_data_pages()),
+		// so leave it untouched rather than accumulating a partial delta.
+		ULONG current = m_dataPages.load(std::memory_order_relaxed);
+		while (current)
+		{
+			const ULONG next = (current <= MAX_ULONG - count) ? (current + count) : 0;
+			if (m_dataPages.compare_exchange_weak(current, next, std::memory_order_relaxed))
+				break;
+		}
+	}
+
+	void decDataPages(ULONG count = 1) noexcept
+	{
+		if (!count)
+			return;
+
+		// The cached counter may be less than the number of released pages;
+		// reset it to 0 in that case so it is recalculated on demand.
+		ULONG current = m_dataPages.load(std::memory_order_relaxed);
+		while (current)
+		{
+			const ULONG next = (current > count) ? (current - count) : 0;
+			if (m_dataPages.compare_exchange_weak(current, next, std::memory_order_relaxed))
+				break;
+		}
+	}
+
+	void resetDataPages() noexcept
+	{
+		m_dataPages.store(0, std::memory_order_relaxed);
+	}
+
 private:
 	ULONG m_pageSpaceId;
 	InstanceId m_instanceId; // 0 or att_attachment_id or tra_number
@@ -633,6 +686,7 @@ private:
 
 	PageList m_pointerPages;
 	std::atomic<ULONG> m_pageCount = 0;
+	std::atomic<ULONG> m_dataPages = 0;		// cached count of non-empty primary data pages
 	ULONG m_indexRootPage = 0;
 	RelationPages* m_freePages = nullptr;
 	std::atomic<int> m_useCount = 0;
