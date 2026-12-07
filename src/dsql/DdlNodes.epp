@@ -130,6 +130,8 @@ static void modifyLocalFieldPosition(thread_db* tdbb, jrd_tra* transaction,
 	const QualifiedName& relationName, const MetaName& fieldName, USHORT newPosition);
 static void modifyViewFieldSource(thread_db* tdbb, jrd_tra* transaction,
 	const QualifiedName& relationName, const MetaName& fieldName, const QualifiedName& fieldSource);
+static void replaceFieldSource(thread_db* tdbb, jrd_tra* transaction,
+	const QualifiedName& oldSource, const QualifiedName& newSource);
 static rel_t relationType(SSHORT relationTypeNull, SSHORT relationType) noexcept;
 static void saveField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, const MetaName& fieldName);
 static dsql_rel* saveRelation(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
@@ -857,12 +859,64 @@ static void modifyViewFieldSource(thread_db* tdbb, jrd_tra* transaction,
 			 RFR.RDB$BASE_FIELD EQ fieldName.c_str()
 	{
 		MODIFY RFR
+			RFR.RDB$FIELD_SOURCE_SCHEMA_NAME.NULL = FALSE;
 			strcpy(RFR.RDB$FIELD_SOURCE_SCHEMA_NAME, fieldSource.schema.c_str());
 			strcpy(RFR.RDB$FIELD_SOURCE, fieldSource.object.c_str());
 		END_MODIFY
 
 		modifyViewFieldSource(tdbb, transaction,
 			QualifiedName(RFR.RDB$RELATION_NAME, RFR.RDB$SCHEMA_NAME), RFR.RDB$FIELD_NAME, fieldSource);
+	}
+	END_FOR
+}
+
+// Point the relation fields and the procedure and function parameters still using a field source
+// to another one.
+static void replaceFieldSource(thread_db* tdbb, jrd_tra* transaction,
+	const QualifiedName& oldSource, const QualifiedName& newSource)
+{
+	AutoRequest request;
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
+		RFR IN RDB$RELATION_FIELDS
+		WITH RFR.RDB$FIELD_SOURCE_SCHEMA_NAME EQ oldSource.schema.c_str() AND
+			 RFR.RDB$FIELD_SOURCE EQ oldSource.object.c_str()
+	{
+		MODIFY RFR
+			RFR.RDB$FIELD_SOURCE_SCHEMA_NAME.NULL = FALSE;
+			strcpy(RFR.RDB$FIELD_SOURCE_SCHEMA_NAME, newSource.schema.c_str());
+			strcpy(RFR.RDB$FIELD_SOURCE, newSource.object.c_str());
+		END_MODIFY
+	}
+	END_FOR
+
+	request.reset();
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
+		PRM IN RDB$PROCEDURE_PARAMETERS
+		WITH PRM.RDB$FIELD_SOURCE_SCHEMA_NAME EQ oldSource.schema.c_str() AND
+			 PRM.RDB$FIELD_SOURCE EQ oldSource.object.c_str()
+	{
+		MODIFY PRM
+			PRM.RDB$FIELD_SOURCE_SCHEMA_NAME.NULL = FALSE;
+			strcpy(PRM.RDB$FIELD_SOURCE_SCHEMA_NAME, newSource.schema.c_str());
+			strcpy(PRM.RDB$FIELD_SOURCE, newSource.object.c_str());
+		END_MODIFY
+	}
+	END_FOR
+
+	request.reset();
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
+		ARG IN RDB$FUNCTION_ARGUMENTS
+		WITH ARG.RDB$FIELD_SOURCE_SCHEMA_NAME EQ oldSource.schema.c_str() AND
+			 ARG.RDB$FIELD_SOURCE EQ oldSource.object.c_str()
+	{
+		MODIFY ARG
+			ARG.RDB$FIELD_SOURCE_SCHEMA_NAME.NULL = FALSE;
+			strcpy(ARG.RDB$FIELD_SOURCE_SCHEMA_NAME, newSource.schema.c_str());
+			strcpy(ARG.RDB$FIELD_SOURCE, newSource.object.c_str());
+		END_MODIFY
 	}
 	END_FOR
 }
@@ -11078,7 +11132,7 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 	try
 	{
 		bool found = false;
-		QualifiedName oldInternalDomain;
+		QualifiedName oldInternalDomain, newFieldSource;
 		AutoRequest request;
 
 		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
@@ -11312,12 +11366,20 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 					DDL_resolve_intl_type(dsqlScratch, field, dummyCollationName);
 
 					// If the original definition was a base field type, remove the
-					// entries from RDB$FIELDS once the fields of the views on it are moved
-					// to the new domain (CORE-6135).
+					// entries from RDB$FIELDS once what uses them is moved to the new
+					// domain (CORE-6135).
 					if (wasInternalDomain)
 					{
 						// Case a1: Internal domain -> domain.
 						oldInternalDomain = origDom.dyn_fld_source;
+
+						// Revalidate what depends on the fields using it, as erasing it here did.
+						dsc schemaDesc, nameDesc;
+						schemaDesc.makeText(oldInternalDomain.schema.length(), CS_METADATA,
+							(UCHAR*) oldInternalDomain.schema.c_str());
+						nameDesc.makeText(oldInternalDomain.object.length(), CS_METADATA,
+							(UCHAR*) oldInternalDomain.object.c_str());
+						MET_change_fields(tdbb, transaction, &schemaDesc, &nameDesc);
 					}
 				}
 				else
@@ -11404,6 +11466,8 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 
 				if (newDomainName.object.hasData())
 				{
+					newFieldSource = newDomainName;
+
 					MODIFY RFR USING
 						RFR.RDB$FIELD_SOURCE_SCHEMA_NAME.NULL = FALSE;
 						strcpy(RFR.RDB$FIELD_SOURCE_SCHEMA_NAME, newDomainName.schema.c_str());
@@ -11471,13 +11535,18 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 			}
 			END_FOR
 
-			modifyViewFieldSource(tdbb, transaction, name, field->fld_name,
-				QualifiedName(RFR.RDB$FIELD_SOURCE, RFR.RDB$FIELD_SOURCE_SCHEMA_NAME));
+			if (newFieldSource.object.hasData())
+				modifyViewFieldSource(tdbb, transaction, name, field->fld_name, newFieldSource);
 		}
 		END_FOR
 
 		if (oldInternalDomain.object.hasData())
+		{
+			// Case a1: what else uses the old implicit domain is based on this field, as a view
+			// over a procedure returning TYPE OF COLUMN of it.
+			replaceFieldSource(tdbb, transaction, oldInternalDomain, newFieldSource);
 			DropRelationNode::deleteGlobalField(tdbb, transaction, oldInternalDomain);
+		}
 
 		if (!found)
 		{
