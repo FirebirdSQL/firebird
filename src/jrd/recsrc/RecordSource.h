@@ -136,6 +136,8 @@ namespace Jrd
 										  const Firebird::string& alias);
 
 		static Firebird::string printIndent(unsigned level);
+
+		static bool isInversionDependent(const InversionNode* node, const StreamList& streams);
 		static void printInversion(thread_db* tdbb, const InversionNode* inversion,
 								   Firebird::string& plan, bool detailed,
 								   unsigned level, bool navigation = false);
@@ -202,6 +204,8 @@ namespace Jrd
 		void print(thread_db* tdbb, Firebird::string& plan,
 				   bool detailed, unsigned level, bool recurse) const override;
 
+		bool isDependent(const StreamList& streams) const override;
+
 	protected:
 		void internalOpen(thread_db* tdbb) const override;
 		bool internalGetRecord(thread_db* tdbb) const override;
@@ -230,6 +234,8 @@ namespace Jrd
 
 		void print(thread_db* tdbb, Firebird::string& plan,
 				   bool detailed, unsigned level, bool recurse) const override;
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalOpen(thread_db* tdbb) const override;
@@ -281,6 +287,8 @@ namespace Jrd
 			m_inversion = inversion;
 			m_condition = condition;
 		}
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalOpen(thread_db* tdbb) const override;
