@@ -12699,6 +12699,24 @@ void CreateAlterViewNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 		fieldDefinition.position = position;
 		fieldDefinition.fieldSource.schema = name.schema;
 
+		QualifiedName oldFieldSource;
+
+		if (relField)	// modifying a view
+		{
+			AutoRequest request2;
+
+			FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
+				RFL IN RDB$RELATION_FIELDS
+				WITH RFL.RDB$FIELD_NAME EQ fieldStr AND
+					 RFL.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
+					 RFL.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
+					 RFL.RDB$RELATION_NAME EQ name.object.c_str()
+			{
+				oldFieldSource = QualifiedName(RFL.RDB$FIELD_SOURCE, RFL.RDB$FIELD_SOURCE_SCHEMA_NAME);
+			}
+			END_FOR
+		}
+
 		// CVC: Not sure if something should be done now that isc_dyn_view_context is used here,
 		// but if alter view is going to work, maybe we need here the context type and package, too.
 		if (field)
@@ -12712,38 +12730,7 @@ void CreateAlterViewNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 				fieldDefinition.collationId = field->collationId;
 
 			if (relField)	// modifying a view
-			{
-				// We're now modifying a field and it will be based on another one. So if the old
-				// field was an expression, delete its domain once the field has left it - unless
-				// a field of another view still uses it, as a view on this one does - CORE-4844.
-
-				QualifiedName oldDomain;
-				AutoRequest request2;
-
-				FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
-					RFL IN RDB$RELATION_FIELDS CROSS
-					FLD IN RDB$FIELDS
-					WITH RFL.RDB$FIELD_NAME EQ fieldStr AND
-						 RFL.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
-						 RFL.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
-						 RFL.RDB$RELATION_NAME EQ name.object.c_str() AND
-						 RFL.RDB$BASE_FIELD MISSING AND
-						 FLD.RDB$SCHEMA_NAME EQ RFL.RDB$FIELD_SOURCE_SCHEMA_NAME AND
-						 FLD.RDB$FIELD_NAME EQ RFL.RDB$FIELD_SOURCE
-				{
-					const bool wasInternalDomain = fb_utils::implicit_domain(FLD.RDB$FIELD_NAME);
-					fb_assert(wasInternalDomain);
-
-					if (wasInternalDomain)
-						oldDomain = QualifiedName(FLD.RDB$FIELD_NAME, FLD.RDB$SCHEMA_NAME);
-				}
-				END_FOR
-
 				fieldDefinition.modify(tdbb, transaction);
-
-				if (oldDomain.object.hasData())
-					DropRelationNode::deleteGlobalField(tdbb, transaction, oldDomain);
-			}
 			else
 				fieldDefinition.store(tdbb, transaction);
 		}
@@ -12841,6 +12828,11 @@ void CreateAlterViewNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 				fieldDefinition.store(tdbb, transaction);
 			}
 		}
+
+		// If the field left an implicit domain, delete it unless another view's field
+		// still uses it, as a field of a view on this one does (CORE-4844).
+		if (oldFieldSource.object.hasData())
+			DropRelationNode::deleteGlobalField(tdbb, transaction, oldFieldSource);
 
 		if (fieldStr)
 			saveField(tdbb, dsqlScratch, fieldStr);
