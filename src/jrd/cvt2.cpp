@@ -482,11 +482,7 @@ Cmp CVT2_compare(const dsc* arg1, const dsc* arg2, Firebird::DecimalStatus decSt
 	// Handle heterogeneous compares
 
 	if (CVT2_compare_priority[arg1->dsc_dtype] < CVT2_compare_priority[arg2->dsc_dtype])
-	{
-		auto rc = CVT2_compare(arg2, arg1, decSt);
-		rc.negate();
-		return rc;
-	}
+		return -CVT2_compare(arg2, arg1, decSt);
 
 	// At this point, the type of arg1 is guaranteed to be "greater than" arg2,
 	// in the sense that it is the preferred type for comparing the two.

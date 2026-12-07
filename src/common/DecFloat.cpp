@@ -102,7 +102,9 @@ public:
 
 	Cmp makeError()
 	{
-		return Cmp(Arg::Gds(findException()));
+		Cmp rc;
+		rc.setError(findException());
+		return rc;
 	}
 
 private:
@@ -498,9 +500,13 @@ Decimal64 Decimal64::floor(DecimalStatus decSt) const
 Cmp Decimal64::compare(DecimalStatus decSt, Decimal64 tgt) const
 {
 	DecimalContext context(this, decSt);
-	decDouble r;
-	decDoubleCompare(&r, &dec, &tgt.dec, &context);
-	int rc = decDoubleToInt32(&r, &context, DEC_ROUND_HALF_UP);
+	Decimal64 r;
+	decDoubleCompare(&r.dec, &dec, &tgt.dec, &context);
+
+	if (r.isNan())
+		return Cmp();		// Empty undefined context
+
+	int rc = decDoubleToInt32(&r.dec, &context, DEC_ROUND_HALF_UP);
 
 	if (context.hasExceptions())
 		return context.makeError();
@@ -858,10 +864,13 @@ void Decimal128::setScale(DecimalStatus decSt, int scale)
 Cmp Decimal128::compare(DecimalStatus decSt, Decimal128 tgt) const
 {
 	DecimalContext context(this, decSt);
-	decQuad r;
-	decQuadCompare(&r, &dec, &tgt.dec, &context);
+	Decimal128 r;
+	decQuadCompare(&r.dec, &dec, &tgt.dec, &context);
 
-	int rc = decQuadToInt32(&r, &context, DEC_ROUND_HALF_UP);
+	if (r.isNan())
+		return Cmp();		// Empty undefined context
+
+	int rc = decQuadToInt32(&r.dec, &context, DEC_ROUND_HALF_UP);
 
 	if (context.hasExceptions())
 		return context.makeError();

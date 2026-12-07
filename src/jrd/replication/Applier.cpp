@@ -839,7 +839,7 @@ void Applier::updateRecord(thread_db* tdbb, TraNumber traNum,
 				const auto orgFlag = EVL_field(NULL, orgRecord, id, &from);
 				const auto newFlag = EVL_field(NULL, newRecord, id, &to);
 
-				if (orgFlag == newFlag && (!newFlag || MOV_compare2(tdbb, &from, &to).is(Cmp::Distinct)))
+				if (orgFlag == newFlag && (!newFlag || MOV_compare2(tdbb, &from, &to).is(Cmp::Equal)))
 				{
 					const auto flag = EVL_field(NULL, orgRpb.rpb_record, id, &from);
 
