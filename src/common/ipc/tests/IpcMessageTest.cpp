@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <cstdio>
 #include <cstdlib>
 
 #ifndef WIN_NT
@@ -90,6 +91,8 @@ BOOST_AUTO_TEST_CASE(ProducerConsumerMessageTest)
 	constexpr unsigned MESSAGE_COUNT = 8'000;
 	constexpr unsigned THREAD_COUNT = 2;
 
+	// Run by hand across processes: start the receiver process first, a sender to a receiver
+	// that isn't alive yet gives up.
 	constexpr auto ENV_NAME = "FB_PRODUCER_CONSUMER_MESSAGE_TEST_NAME";
 	constexpr auto ENV_RECEIVER = "FB_PRODUCER_CONSUMER_MESSAGE_TEST_RECEIVER";
 	constexpr auto ENV_PRODUCER_PROCESSES = "FB_PRODUCER_CONSUMER_MESSAGE_TEST_PRODUCER_PROCESSES";
@@ -323,12 +326,10 @@ BOOST_AUTO_TEST_CASE(SendToGoneReceiverTest)
 	// Not after waiting a timeout for an acknowledgement
 	BOOST_CHECK(elapsed < IPC_MESSAGE_TIMEOUT);
 
-#ifndef WIN_NT
 	// The sender doesn't own the file it opened, so it stays: remove it here.
 	TEXT fileName[MAXPATHLEN];
 	iscPrefixLock(fileName, testPath.c_str(), false);
-	unlink(fileName);
-#endif
+	std::remove(fileName);
 }
 
 
@@ -355,7 +356,7 @@ BOOST_AUTO_TEST_CASE(SendToDeadReceiverFileTest)
 		.version = 1
 	};
 
-	// fork() is only safe while this process has no other threads: no test here leaves one running.
+	// fork() is only safe while this process has no other threads: no test in this binary leaves one running.
 	const pid_t child = fork();
 
 	if (child == 0)
@@ -409,7 +410,7 @@ BOOST_AUTO_TEST_CASE(SendToDeadReceiverFileTest)
 	// The sender doesn't own the dead receiver's file, so it stays: remove it here.
 	TEXT fileName[MAXPATHLEN];
 	iscPrefixLock(fileName, testPath.c_str(), false);
-	unlink(fileName);
+	std::remove(fileName);
 }
 #endif
 
