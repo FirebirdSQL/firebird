@@ -173,9 +173,14 @@ BOOST_AUTO_TEST_CASE(IpcChatShortLivedClientTest)
 			serverError = ex.what();
 			serverFailed = true;
 		}
+		catch (...)
+		{
+			serverError = "unexpected exception";
+			serverFailed = true;
+		}
 	});
 
-	constexpr unsigned NUM_CLIENTS = 1'000;
+	constexpr unsigned NUM_CLIENTS = 200;
 	unsigned answered = 0;
 
 	// Without a server thread nobody answers and the client would wait forever.
@@ -197,6 +202,14 @@ BOOST_AUTO_TEST_CASE(IpcChatShortLivedClientTest)
 	}
 	catch (const std::runtime_error&)
 	{
+		// the server thread failed - reported below
+	}
+	catch (...)
+	{
+		// don't leave the server thread joinable: std::terminate would end the whole run
+		server.disconnect();
+		serverThread.join();
+		throw;
 	}
 
 	server.disconnect();

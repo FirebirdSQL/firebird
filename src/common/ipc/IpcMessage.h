@@ -163,7 +163,8 @@ public:
 
 	~IpcMessageObjectImpl()
 	{
-		if (isOwner)
+		// A sender that created the file found no receiver: nobody else will remove it.
+		if (isOwner || created)
 			sharedMemory.removeMapFile();
 	}
 
@@ -173,6 +174,8 @@ public:
 public:
 	bool initialize(SharedMemoryBase* sm, bool init) override
 	{
+		created = init;
+
 		if (init)
 		{
 			const auto header = reinterpret_cast<Header*>(sm->sh_mem_header);
@@ -207,6 +210,7 @@ public:
 
 public:
 	IpcMessageParameters parameters;
+	bool created = false;	// set by initialize() while sharedMemory is constructed, so declared before it
 	SharedMemory<Header> sharedMemory;
 #ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
 	IpcSharedSignal* receiverSignal = nullptr;
@@ -305,14 +309,19 @@ inline IpcMessageReceiver<Message>::~IpcMessageReceiver()
 
 #ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
 	{	// scope
-		// A sender may still be inside send(), waiting on these signals - it signals or
-		// waits after we have received its message. Senders hold the shared memory mutex
-		// for the whole send, so take it before destroying them: a destroyed pthread mutex
-		// can't be locked again on macOS, and the sender's thread would fail.
-		SharedMutexGuard guard(&ipc.sharedMemory);
+		// A sender may still be inside send() on these signals after we have received its
+		// message - it waits for our acknowledgement. Senders hold the shared memory mutex for
+		// the whole send(), so take it before destroying them: on macOS a destroyed pthread
+		// mutex fails with EINVAL. A sender that holds it too long may belong to a dead
+		// process (no robust mutexes on macOS): then leave the signals alone, the memory
+		// is unmapped and the file removed anyway.
+		SharedMutexGuard guard(&ipc.sharedMemory, false);
 
-		header->receiverSignal.~IpcSharedSignal();
-		header->senderSignal.~IpcSharedSignal();
+		if (guard.tryLock(IPC_MESSAGE_TIMEOUT * 2))
+		{
+			header->receiverSignal.~IpcSharedSignal();
+			header->senderSignal.~IpcSharedSignal();
+		}
 	}
 #elif !defined(WIN_NT)
 	string signalPrefix;
@@ -449,6 +458,14 @@ inline bool IpcMessageSender<Message>::send(const Message& message, std::functio
 
 		if (idleFunc)
 			idleFunc();
+	}
+
+	// The receiver may have gone while we waited for the mutex, or before we opened its file:
+	// then its signals are destroyed, or were never built.
+	if (!header->alive.load(std::memory_order_acquire))
+	{
+		disconnected = true;
+		return false;
 	}
 
 	if constexpr (IpcMessageObjectImpl<Message>::isMessagePair)
