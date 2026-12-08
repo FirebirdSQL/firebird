@@ -2943,7 +2943,7 @@ DmlNode* DeclareSubProcNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 			PAR_error(csb, Arg::Gds(isc_prc_out_param_mismatch) << name);
 
 		Format* format = Format::newFormat(pool, paramArray.getCount());
-		subProc->prc_record_format = format;
+		subProc->setRecordFormat(format);
 		format->fmt_length = FLAG_BYTES(format->fmt_count);
 
 		for (USHORT i = 0; i < count - 1u; i += 2u)
@@ -4577,6 +4577,8 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	auto& pool = dsqlScratch->getPool();
 
+	SortedObjectsArray<MetaName> namedOutputs;
+
 	if (dsqlCallSyntax && !dsqlScratch->isPsql() && inputSources && inputSources->items.hasData())
 	{
 		const auto positionalArgCount = inputSources->items.getCount() -
@@ -4636,6 +4638,28 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (outputTargets && outputTargets->items.hasData())
 			{
+				// In DSQL, an unresolved :name used as output argument is the same as a question mark.
+				for (auto& target : outputTargets->items)
+				{
+					if (const auto varNode = nodeAs<VariableNode>(target);
+						varNode &&
+						varNode->dsqlNamedParamIndex &&
+						!dsqlScratch->mainScratch &&
+						!dsqlScratch->resolveVariable(varNode->dsqlName))
+					{
+						if (namedOutputs.exist(varNode->dsqlName))
+						{
+							ERRD_post(
+								Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+								Arg::Gds(isc_dsql_named_param_output_conflict) <<
+									Arg::Str(varNode->dsqlName.toQuotedString()));
+						}
+
+						namedOutputs.add(varNode->dsqlName);
+						target = FB_NEW_POOL(pool) ParameterNode(pool);
+					}
+				}
+
 				auto targetArgIt = outputTargets->items.begin();
 				const auto targetArgEnd = outputTargets->items.end();
 				const auto positionalArgCount = outputTargets->items.getCount() -
@@ -4776,6 +4800,22 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (mismatchStatus.hasData())
 				status_exception::raise(Arg::Gds(isc_prcmismat) << dsqlName.toQuotedString() << mismatchStatus);
+		}
+	}
+
+	// A named output argument cannot also be an input parameter.
+
+	if (namedOutputs.hasData())
+	{
+		for (const auto parameter : dsqlScratch->getDsqlStatement()->getSendMsg()->msg_parameters)
+		{
+			if (parameter->par_name.hasData() && namedOutputs.exist(parameter->par_name))
+			{
+				ERRD_post(
+					Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+					Arg::Gds(isc_dsql_named_param_output_conflict) <<
+						Arg::Str(parameter->par_name.toQuotedString()));
+			}
 		}
 	}
 
@@ -6161,15 +6201,25 @@ ExecBlockNode* ExecBlockNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 		newParam->type->fld_id = paramIt - node->parameters.begin();
 
+		dsql_var* variable = nullptr;
+
 		if (!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_SUB_ROUTINE))
 		{
 			newParam->type->resolve(dsqlScratch);
 
-			dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
+			variable = dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
 				dsql_var::TYPE_INPUT, 0, (USHORT) (2 * index), index);
 		}
 
 		newParam->parameterExpr = doDsqlPass(dsqlScratch, newParam->parameterExpr);
+
+		// A named parameter may be shared by more than one input, so the input must be read
+		// from the message item of its parameter.
+		if (const auto paramNode = nodeAs<ParameterNode>(newParam->parameterExpr);
+			variable && paramNode && paramNode->dsqlParameter)
+		{
+			variable->msgItem = paramNode->dsqlParameter->par_parameter;
+		}
 
 		if (newParam->defaultClause)
 			newParam->defaultClause->value = doDsqlPass(dsqlScratch, newParam->defaultClause->value);
@@ -10722,7 +10772,7 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 					DeclareLocalTableNode::validateRecord(localTable, rpb->rpb_record);
 
 				if (localTable && !localTable->useLtt)
-					localTableImpure->recordBuffer->store(rpb->rpb_record);
+					localTableImpure->recordBuffer->store(tdbb, rpb->rpb_record);
 				else if (auto* extFile = relation->getExtFile())
 					extFile->store(tdbb, rpb);
 				else if (relation->isVirtual())
@@ -11059,15 +11109,16 @@ const StmtNode* SetGeneratorNode::execute(thread_db* tdbb, Request* request, Exe
 	if (request->req_operation == Request::req_evaluate)
 	{
 		jrd_tra* const transaction = request->req_transaction;
+		const auto& sqlText = request->getStatement()->sqlText;
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_BEFORE,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		dsc* const desc = EVL_expr(tdbb, request, value);
 		DPM_gen_id(tdbb, generator.id, true, MOV_get_int64(tdbb, desc, 0));
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_AFTER,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		request->req_operation = Request::req_return;
 	}
@@ -12380,7 +12431,7 @@ StmtNode* UsingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (const auto paramNode = nodeAs<ParameterNode>(temp))
 			{
-				if (paramNode->dsqlParameter)
+				if (paramNode->dsqlParameter && paramNode->dsqlName.isEmpty())
 				{
 					paramNode->dsqlParameter->par_name = newParam->name;
 					paramNode->dsqlParameter->par_alias = newParam->name;
@@ -12388,8 +12439,18 @@ StmtNode* UsingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 			}
 		}
 
+		USHORT msgItem = (USHORT) (2 * index);
+
+		// A named parameter may be shared by more than one input, so the input must be read
+		// from the message item of its parameter.
+		if (const auto paramNode = nodeAs<ParameterNode>(newParam->parameterExpr);
+			paramNode && paramNode->dsqlParameter)
+		{
+			msgItem = paramNode->dsqlParameter->par_parameter;
+		}
+
 		dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
-			dsql_var::TYPE_INPUT, 0, (USHORT) (2 * index), index);
+			dsql_var::TYPE_INPUT, 0, msgItem, index);
 
 		++index;
 	}

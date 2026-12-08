@@ -623,6 +623,12 @@ public:
 
 	static void cleanup(thread_db* tdbb, CacheElement* element)
 	{
+		// Release locks before destroying the element: its destructor deletes
+		// the lock object, which is only allowed for a released (unposted)
+		// lock. Normally the cleanup queue does it for us, but the cache is
+		// also cleaned up at detach without any prior release.
+		element->releaseLocks(tdbb);
+
 		auto* ptr = element->list.load(atomics::memory_order_relaxed);
 		if (ptr)
 		{

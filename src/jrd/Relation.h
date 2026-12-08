@@ -1042,8 +1042,6 @@ public:
 	Lock* createLock(thread_db* tdbb, lck_t, bool);
 	Lock* createLock(thread_db* tdbb, MemoryPool& pool, lck_t, bool);
 
-	void extFile(thread_db* tdbb, const TEXT* file_name);		// impl in ext.cpp
-
 	IndexVersion* lookup_index(thread_db* tdbb, MetaId id, ObjectBase::Flag flags);
 	IndexVersion* lookup_index(thread_db* tdbb, const QualifiedName& name, ObjectBase::Flag flags);
 	Cached::Index* lookupIndex(thread_db* tdbb, MetaId id, ObjectBase::Flag flags);
@@ -1286,6 +1284,7 @@ class jrd_rel final : public ObjectBase
 
 public:
 	jrd_rel(MemoryPool& p, Cached::Relation* r);
+	~jrd_rel();
 
 	MemoryPool* rel_pool;
 
