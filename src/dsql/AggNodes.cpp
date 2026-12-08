@@ -126,6 +126,18 @@ AggNode* AggNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	return dsqlCopy(dsqlScratch);
 }
 
+const char* AggNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// AVG and SUM of DECFLOAT values round with the session's DECFLOAT settings.
+	dsc desc;
+	getDesc(tdbb, csb, &desc);
+
+	if (desc.isDecFloat() && (strcmp(aggInfo.name, "AVG") == 0 || strcmp(aggInfo.name, "SUM") == 0))
+		return "SET DECFLOAT ROUND";
+
+	return ExprNode::sessionDependency(tdbb, csb);
+}
+
 string AggNode::internalPrint(NodePrinter& printer) const
 {
 	ValueExprNode::internalPrint(printer);

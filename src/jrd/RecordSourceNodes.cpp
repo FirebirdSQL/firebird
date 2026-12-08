@@ -853,6 +853,27 @@ LocalTableSourceNode* LocalTableSourceNode::parse(thread_db* tdbb, CompilerScrat
 	return node;
 }
 
+// The compiled subquery doesn't list its parts as children, so walk them here (see
+// ExprNode::sessionDependency).
+static const char* sessionDependencyOf(thread_db* tdbb, CompilerScratch* csb, NestValueArray& values)
+{
+	for (auto& value : values)
+	{
+		if (value)
+		{
+			if (const auto dependency = value->sessionDependency(tdbb, csb))
+				return dependency;
+		}
+	}
+
+	return nullptr;
+}
+
+const char* LocalTableSourceNode::sessionDependency(thread_db*, CompilerScratch*)
+{
+	return nullptr;
+}
+
 string LocalTableSourceNode::internalPrint(NodePrinter& printer) const
 {
 	RecordSourceNode::internalPrint(printer);
@@ -1062,6 +1083,11 @@ RelationSourceNode* RelationSourceNode::parse(thread_db* tdbb, CompilerScratch* 
 	}
 
 	return node;
+}
+
+const char* RelationSourceNode::sessionDependency(thread_db*, CompilerScratch*)
+{
+	return nullptr;
 }
 
 string RelationSourceNode::internalPrint(NodePrinter& printer) const
@@ -1664,6 +1690,12 @@ ProcedureSourceNode* ProcedureSourceNode::parse(thread_db* tdbb, CompilerScratch
 	return node;
 }
 
+const char* ProcedureSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// The procedure body isn't checked, like a stored function's; its inputs are.
+	return inputSources ? inputSources->sessionDependency(tdbb, csb) : nullptr;
+}
+
 string ProcedureSourceNode::internalPrint(NodePrinter& printer) const
 {
 	RecordSourceNode::internalPrint(printer);
@@ -2038,21 +2070,6 @@ AggregateSourceNode* AggregateSourceNode::parse(thread_db* tdbb, CompilerScratch
 	return node;
 }
 
-// The compiled subquery doesn't list its parts as children, so walk them here (see
-// ExprNode::sessionDependency).
-static const char* sessionDependencyOf(thread_db* tdbb, CompilerScratch* csb, NestValueArray& values)
-{
-	for (auto& value : values)
-	{
-		if (value)
-		{
-			if (const auto dependency = value->sessionDependency(tdbb, csb))
-				return dependency;
-		}
-	}
-
-	return nullptr;
-}
 
 const char* AggregateSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 {
@@ -2864,6 +2881,29 @@ WindowSourceNode* WindowSourceNode::parse(thread_db* tdbb, CompilerScratch* csb)
 	}
 
 	return node;
+}
+
+const char* WindowSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	for (auto& window : windows)
+	{
+		for (const auto sort : {window.group.getObject(), window.regroup.getObject(), window.order.getObject()})
+		{
+			if (sort)
+			{
+				if (const auto dependency = sessionDependencyOf(tdbb, csb, sort->expressions))
+					return dependency;
+			}
+		}
+
+		if (window.map)
+		{
+			if (const auto dependency = sessionDependencyOf(tdbb, csb, window.map->sourceList))
+				return dependency;
+		}
+	}
+
+	return rse ? rse->sessionDependency(tdbb, csb) : nullptr;
 }
 
 string WindowSourceNode::internalPrint(NodePrinter& printer) const
@@ -4604,6 +4644,11 @@ TableValueFunctionSourceNode* TableValueFunctionSourceNode::parseFunction(thread
 	}
 
 	return node;
+}
+
+const char* TableValueFunctionSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	return inputList ? inputList->sessionDependency(tdbb, csb) : nullptr;
 }
 
 Firebird::string TableValueFunctionSourceNode::internalPrint(NodePrinter& printer) const

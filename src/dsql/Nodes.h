@@ -1131,6 +1131,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override = 0;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 
 	bool dsqlAggregateFinder(AggregateFinder& visitor) override;
 	bool dsqlAggregate2Finder(Aggregate2Finder& visitor) override;
@@ -1284,6 +1285,13 @@ public:
 		  stream(INVALID_STREAM),
 		  dsqlFlags(0)
 	{
+	}
+
+	// A compiled record source doesn't list its parts as children. The ones that can be checked
+	// walk them; any other kind is taken to depend on the session.
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "SELECT";
 	}
 
 	Kind getKind() override

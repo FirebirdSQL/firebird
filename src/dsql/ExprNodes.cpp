@@ -430,7 +430,7 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 	getChildren(holder, false);
 
 	bool withTz = false, withoutTz = false, withText = false;
-	bool withDecFloat = false, roundsToDecFloat = false, withExact = false;
+	bool withDecFloat = false, roundsToDecFloat = false;
 
 	const auto addDesc = [&](ValueExprNode* value)
 	{
@@ -450,8 +450,6 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 			withDecFloat = true;
 		else if (text || desc.isApprox() || desc.dsc_dtype == dtype_int64 || desc.dsc_dtype == dtype_int128)
 			roundsToDecFloat = true;
-		else if (desc.isExact())
-			withExact = true;
 	};
 
 	for (const auto ref : holder.refs)
@@ -501,12 +499,13 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 	if (withDecFloat && roundsToDecFloat)
 		return "SET DECFLOAT ROUND";
 
-	if (withDecFloat && withExact && getKind() == KIND_VALUE)
+	// A DECFLOAT turned into an integer or a date/time value is rounded on the way.
+	if (withDecFloat && getKind() == KIND_VALUE)
 	{
 		dsc desc;
 		static_cast<ValueExprNode*>(this)->getDesc(tdbb, csb, &desc);
 
-		if (!desc.isDecFloat())
+		if (desc.isExact() || desc.isDateTime())
 			return "SET DECFLOAT ROUND";
 	}
 
@@ -5059,6 +5058,17 @@ const char* DecodeNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 			(desc.isDateTimeTz() && (testText || (testDesc.isDateTime() && !testDesc.isDateTimeTz()))))
 		{
 			return "SET TIME ZONE";
+		}
+
+		const auto roundsInto = [](const dsc& from, bool fromText)
+		{
+			return fromText || from.isApprox() || from.dsc_dtype == dtype_int64 || from.dsc_dtype == dtype_int128;
+		};
+
+		if ((testDesc.isDecFloat() && !desc.isDecFloat() && roundsInto(desc, text)) ||
+			(desc.isDecFloat() && !testDesc.isDecFloat() && roundsInto(testDesc, testText)))
+		{
+			return "SET DECFLOAT ROUND";
 		}
 	}
 
@@ -12732,38 +12742,39 @@ const char* SysFuncCallNode::sessionDependency(thread_db* tdbb, CompilerScratch*
 
 	// ROUND and QUANTIZE round a DECFLOAT with the session's rounding mode, and so do the math
 	// functions returning one. ABS, SIGN, CEIL, FLOOR, TRUNC and the choosing functions don't round.
-	if ((strcmp(function->name, "ROUND") == 0 || strcmp(function->name, "QUANTIZE") == 0) &&
-		args->items.hasData())
+	const auto named = [this](std::initializer_list<const char*> names)
+	{
+		for (const auto name : names)
+		{
+			if (strcmp(function->name, name) == 0)
+				return true;
+		}
+
+		return false;
+	};
+
+	if (named({"ROUND", "QUANTIZE", "NORMALIZE_DECFLOAT"}) && args->items.hasData())
 	{
 		dsc desc;
 		args->items[0]->getDesc(tdbb, csb, &desc);
 
-		if (desc.isDecFloat())
+		// ROUND and QUANTIZE round a DECFLOAT; QUANTIZE and NORMALIZE_DECFLOAT round anything else
+		// into one.
+		if (desc.isDecFloat() ? !named({"NORMALIZE_DECFLOAT"}) : !named({"ROUND"}))
 			return "SET DECFLOAT ROUND";
 	}
-
-	static const char* const notRounding[] = {"ABS", "SIGN", "CEIL", "CEILING", "FLOOR", "TRUNC",
-		"MAXVALUE", "MINVALUE", "NORMALIZE_DECFLOAT", "TOTALORDER", "COMPARE_DECFLOAT"};
 
 	dsc result;
 	getDesc(tdbb, csb, &result);
 
-	if (result.isDecFloat())
+	if (result.isDecFloat() && !named({"ABS", "CEIL", "CEILING", "FLOOR", "TRUNC", "NORMALIZE_DECFLOAT",
+			"MAXVALUE", "MINVALUE", "GREATEST", "LEAST"}))
 	{
-		bool rounds = true;
-
-		for (const auto name : notRounding)
-		{
-			if (strcmp(function->name, name) == 0)
-				rounds = false;
-		}
-
-		if (rounds)
-			return "SET DECFLOAT ROUND";
+		return "SET DECFLOAT ROUND";
 	}
 
-	// MAXVALUE and MINVALUE compare their arguments.
-	const bool compares = strcmp(function->name, "MAXVALUE") == 0 || strcmp(function->name, "MINVALUE") == 0;
+	// MAXVALUE, MINVALUE and their 6.0 names compare their arguments.
+	const bool compares = named({"MAXVALUE", "MINVALUE", "GREATEST", "LEAST"});
 
 	return childrenSessionDependency(tdbb, csb, true, compares);
 }
