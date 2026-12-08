@@ -13351,12 +13351,22 @@ void ModifyIndexList::erase(thread_db* tdbb, MetaName name)
 
 // An index key is computed in the session that stores the row and looked up in the session that reads
 // it, so an expression or condition that depends on the session gives two keys for one value (#9420).
-// The caller has released the statements compiled for the index.
-static void raiseIndexSessionDependent(const QualifiedName& indexName, const char* dependency)
+// Runs on the compiled node, while the compiler scratch still describes its streams.
+static std::function<void (ExprNode*)> indexSessionCheck(thread_db* tdbb, CompilerScratch*& csb,
+	const QualifiedName& indexName, bool check)
 {
-	// Expression or condition of index @1 depends on the session (@2)
-	status_exception::raise(Arg::Gds(isc_dyn_index_session_dependent) <<
-		indexName.toQuotedString() << dependency);
+	if (!check)
+		return nullptr;
+
+	return [tdbb, &csb, &indexName](ExprNode* node)
+	{
+		if (const auto dependency = node->sessionDependency(tdbb, csb))
+		{
+			// Expression or condition of index @1 depends on the session (@2)
+			status_exception::raise(Arg::Gds(isc_dyn_index_session_dependent) <<
+				indexName.toQuotedString() << dependency);
+		}
+	};
 }
 
 void StoreIndexNode::step2(thread_db* tdbb, jrd_tra* transaction)
@@ -13481,7 +13491,6 @@ MetaId StoreIndexNode::create(thread_db* tdbb, jrd_tra* transaction)
 			// for index condition
 			const auto new_pool = dbb->createPool();
 			CompilerScratch* csb = nullptr;
-			const char* dependency = nullptr;
 
 			try
 			{
@@ -13492,10 +13501,8 @@ MetaId StoreIndexNode::create(thread_db* tdbb, jrd_tra* transaction)
 					transaction);
 
 				idx.idx_condition_statement = Statement::makeBoolExpression(tdbb,
-					idx.idx_condition_node, csb, false);
-
-				if (checkSessionIndependent)
-					dependency = idx.idx_condition_node->sessionDependency(tdbb, csb);
+					idx.idx_condition_node, csb, false,
+					indexSessionCheck(tdbb, csb, indexName, checkSessionIndependent));
 
 				idx.idx_flags |= idx_condition;
 			}
@@ -13506,13 +13513,6 @@ MetaId StoreIndexNode::create(thread_db* tdbb, jrd_tra* transaction)
 			}
 
 			delete csb;
-
-			if (dependency)
-			{
-				idx.idx_condition_statement->release(tdbb);
-				idx.idx_condition_statement = nullptr;
-				raiseIndexSessionDependent(indexName, dependency);
-			}
 		}
 
 		// Here we need dirty reads from database (first of all from
@@ -13719,7 +13719,6 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 	}
 
 	CompilerScratch* csb = nullptr;
-	const char* dependency = nullptr;
 
 	const auto dbb = tdbb->getDatabase();
 	const auto attachment = tdbb->getAttachment();
@@ -13785,10 +13784,8 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 				transaction);
 
 			idx.idx_expression_statement = Statement::makeValueExpression(tdbb,
-				idx.idx_expression_node, idx.idx_expression_desc, csb, false);
-
-			if (checkSessionIndependent)
-				dependency = idx.idx_expression_node->sessionDependency(tdbb, csb);
+				idx.idx_expression_node, idx.idx_expression_desc, csb, false,
+				indexSessionCheck(tdbb, csb, indexName, checkSessionIndependent));
 
 			// fake a description of the index
 
@@ -13822,16 +13819,18 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 					transaction);
 
 				idx.idx_condition_statement = Statement::makeBoolExpression(tdbb,
-					idx.idx_condition_node, csb, false);
-
-				if (checkSessionIndependent && !dependency)
-					dependency = idx.idx_condition_node->sessionDependency(tdbb, csb);
+					idx.idx_condition_node, csb, false,
+					indexSessionCheck(tdbb, csb, indexName, checkSessionIndependent));
 
 				idx.idx_flags |= idx_condition;
 			}
 			catch (const Exception&)
 			{
 				dbb->deletePool(new_pool);
+
+				// The expression compiled; its statement owns the pool it lives in.
+				idx.idx_expression_statement->release(tdbb);
+				idx.idx_expression_statement = nullptr;
 				throw;
 			}
 		}
@@ -13846,16 +13845,6 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 	}
 
 	delete csb;
-
-	if (dependency)
-	{
-		if (idx.idx_expression_statement)
-			idx.idx_expression_statement->release(tdbb);
-		if (idx.idx_condition_statement)
-			idx.idx_condition_statement->release(tdbb);
-
-		raiseIndexSessionDependent(indexName, dependency);
-	}
 
 	if (active)
 	{
