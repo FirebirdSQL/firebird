@@ -6261,6 +6261,7 @@ const
 	 isc_nbackup_clean_hist_missed = 337117270;
 	 isc_nbackup_keep_hist_missed = 337117271;
 	 isc_nbackup_second_keep_switch = 337117272;
+	 isc_nbackup_miss_backup_file = 337117274;
 	 isc_trace_conflict_acts = 337182750;
 	 isc_trace_act_notfound = 337182751;
 	 isc_trace_switch_once = 337182752;

@@ -420,7 +420,12 @@ SINT64 ProfilerManager::startSession(thread_db* tdbb, Nullable<SLONG> flushInter
 	if (flushInterval.isAssigned())
 		checkFlushInterval(flushInterval.value);
 
-	AutoSetRestore<bool> pauseProfiler(&paused, true);
+	// Keep the profiler paused while the session is being (re)started and restore the previous state
+	// only on failure. On success, the new session starts unpaused.
+	const bool oldPaused = paused;
+	bool started = false;
+	paused = true;
+	Cleanup restorePaused([&] { paused = started ? false : oldPaused; });
 
 	const auto attachment = tdbb->getAttachment();
 	ThrowLocalStatus status;
@@ -474,6 +479,7 @@ SINT64 ProfilerManager::startSession(thread_db* tdbb, Nullable<SLONG> flushInter
 	currentSession->plugin = std::move(plugin);
 	currentSession->flags = currentSession->pluginSession->getFlags();
 
+	started = true;
 	paused = false;
 
 	if (flushInterval.isAssigned())
@@ -617,6 +623,8 @@ void ProfilerManager::cancelSession()
 		currentSession->pluginSession->cancel(&status);
 		currentSession = nullptr;
 	}
+
+	paused = false;
 }
 
 void ProfilerManager::finishSession(thread_db* tdbb, bool flushData)
@@ -630,6 +638,8 @@ void ProfilerManager::finishSession(thread_db* tdbb, bool flushData)
 		currentSession->pluginSession->finish(&status, timestamp);
 		currentSession = nullptr;
 	}
+
+	paused = false;
 
 	if (flushData)
 		flush();
@@ -665,6 +675,7 @@ void ProfilerManager::setFlushInterval(SLONG interval)
 void ProfilerManager::discard()
 {
 	currentSession = nullptr;
+	paused = false;
 	activePlugins.clear();
 }
 

@@ -7551,7 +7551,8 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
-			*(SLONG*) p = gds__vax_integer(q, 2);
+			*(USHORT*) p = (USHORT) gds__vax_integer(q, 2);
+			*(USHORT*) (p + sizeof(USHORT)) = 0;	// padding
 			break;
 
 		case dtype_timestamp:
@@ -7570,7 +7571,8 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
-			*(SLONG*) p = gds__vax_integer(q, 2);
+			*(USHORT*) p = (USHORT) gds__vax_integer(q, 2);
+			*(USHORT*) (p + sizeof(USHORT)) = 0;	// padding
 			break;
 
 		case dtype_int64:
@@ -8638,6 +8640,9 @@ string DerivedFieldNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* DerivedFieldNode::dsqlPass(DsqlCompilerScratch* /*dsqlScratch*/)
 {
+	// The value is already resolved by pass1 (derived fields are created while
+	// compiling a derived table / CTE), so it must not be passed again. Doing so
+	// would re-resolve field and dbkey references in a wrong context scope.
 	return this;
 }
 
@@ -10006,6 +10011,11 @@ string RecordKeyNode::internalPrint(NodePrinter& printer) const
 // Resolve a dbkey to an available context.
 ValueExprNode* RecordKeyNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
+	// Already resolved during the initial pass. The relation context it refers to
+	// is no longer on the current scope stack, so re-resolving it would fail.
+	if (dsqlRelation)
+		return this;
+
 	thread_db* tdbb = JRD_get_thread_data();
 
 	if (dsqlQualifier.isEmpty())
@@ -11266,7 +11276,9 @@ bool SubQueryNode::dsqlSubSelectFinder(SubSelectFinder& /*visitor*/)
 
 bool SubQueryNode::dsqlFieldFinder(FieldFinder& visitor)
 {
-	return visitor.visit(rse);	// Pass only the rse.
+	// Fields inside a sub-select are not related to the scope level being checked,
+	// see AggNode::dsqlAggregate2Finder() and SubQueryNode::dsqlAggregateFinder().
+	return !visitor.ignoreSubSelects && visitor.visit(rse);	// Pass only the rse.
 }
 
 ValueExprNode* SubQueryNode::dsqlFieldRemapper(FieldRemapper& visitor)
@@ -12308,7 +12320,7 @@ DmlNode* SysFuncCallNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScrat
 		// Special handling for system function MAKE_DBKEY:
 		// convert constant relation name into ID at the parsing time
 
-		auto literal = node->args->items.getCount() ? 
+		auto literal = node->args->items.getCount() ?
 			nodeAs<LiteralNode>(node->args->items[0]) : nullptr;
 
 		if (literal && literal->litDesc.isText())
@@ -13209,6 +13221,11 @@ dsc* UdfCallNode::execute(thread_db* tdbb, Request* request) const
 		const_cast<Function*>(function.getObject())->checkReload(tdbb);
 
 		Jrd::Attachment* attachment = tdbb->getAttachment();
+
+		// Replace the effective user according to the function's SQL SECURITY clause,
+		// so that dynamic SQL (EXECUTE STATEMENT) is checked against the proper user
+		UserId* invoker = function->invoker ? function->invoker : attachment->att_ss_user;
+		AutoSetRestore<UserId*> userIdHolder(&attachment->att_ss_user, invoker);
 
 		const ULONG inMsgLength = function->getInputFormat() ? function->getInputFormat()->fmt_length : 0;
 		const ULONG outMsgLength = function->getOutputFormat()->fmt_length;

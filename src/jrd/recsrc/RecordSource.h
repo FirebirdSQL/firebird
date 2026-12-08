@@ -136,6 +136,8 @@ namespace Jrd
 										  const Firebird::string& alias);
 
 		static Firebird::string printIndent(unsigned level);
+
+		static bool isInversionDependent(const InversionNode* node, const StreamList& streams);
 		static void printInversion(thread_db* tdbb, const InversionNode* inversion,
 								   Firebird::string& plan, bool detailed,
 								   unsigned level, bool navigation = false);
@@ -202,6 +204,8 @@ namespace Jrd
 		void print(thread_db* tdbb, Firebird::string& plan,
 				   bool detailed, unsigned level, bool recurse) const override;
 
+		bool isDependent(const StreamList& streams) const override;
+
 	protected:
 		void internalOpen(thread_db* tdbb) const override;
 		bool internalGetRecord(thread_db* tdbb) const override;
@@ -230,6 +234,8 @@ namespace Jrd
 
 		void print(thread_db* tdbb, Firebird::string& plan,
 				   bool detailed, unsigned level, bool recurse) const override;
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalOpen(thread_db* tdbb) const override;
@@ -281,6 +287,8 @@ namespace Jrd
 			m_inversion = inversion;
 			m_condition = condition;
 		}
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalOpen(thread_db* tdbb) const override;
@@ -972,6 +980,9 @@ namespace Jrd
 				SINT64 partitionPending, rangePending;
 				Block partitionBlock, windowBlock;
 				impure_value_ex startOffset, endOffset;
+
+				// Peer group of the current record, for RANGE frames located per record.
+				SINT64 peerGroupStart, peerGroupEnd;
 			};
 
 		public:
@@ -1002,8 +1013,11 @@ namespace Jrd
 
 		private:
 			const void getFrameValue(thread_db* tdbb, Request* request,
-				const Frame* frame, impure_value_ex* impureValue) const;
+				const Frame* frame, impure_value_ex* impureValue, bool* changed = nullptr) const;
 
+			bool reusesPeerFrame() const;
+			SINT64 locatePeerGroupEnd(thread_db* tdbb, Request* request, Impure* impure,
+				SINT64 position) const;
 			SINT64 locateFrameRange(thread_db* tdbb, Request* request, Impure* impure,
 				const Frame* frame, const dsc* offsetDesc, SINT64 position) const;
 
@@ -1225,11 +1239,13 @@ namespace Jrd
 		};
 
 	public:
-		HashJoin(thread_db* tdbb, CompilerScratch* csb, JoinType joinType,
+		HashJoin(thread_db* tdbb, CompilerScratch* csb,
 				 FB_SIZE_T count, RecordSource* const* args, NestValueArray* const* keys,
 				 double selectivity = 0);
-		HashJoin(thread_db* tdbb, CompilerScratch* csb,
-				 BoolExprNode* boolean,
+		HashJoin(thread_db* tdbb, CompilerScratch* csb, JoinType joinType, BoolExprNode* boolean,
+				 FB_SIZE_T count, RecordSource* const* args, NestValueArray* const* keys,
+				 double selectivity = 0);
+		HashJoin(thread_db* tdbb, CompilerScratch* csb, BoolExprNode* boolean,
 				 RecordSource* const* args, NestValueArray* const* keys,
 				 double selectivity = 0);
 

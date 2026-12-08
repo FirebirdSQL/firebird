@@ -193,7 +193,7 @@ public:
 private:
 	Firebird::SparseBitmap<CommitNumber> m_snapshots;		// List of active snapshots as of the moment of time
 	CommitNumber m_lastCommit;		// CN_ACTIVE here means object is not populated
-	ULONG m_releaseCount;			// Release event counter when list was last updated
+	ULONG m_changeCount;			// Snapshot change counter when list was last updated
 	ULONG m_slots_used;				// Snapshot slots used when list was last updated
 
 	friend class TipCache;
@@ -581,7 +581,7 @@ public:
 	const ULONG	att_lock_owner_id;			// ID for the lock manager
 	SLONG		att_lock_owner_handle;		// Handle for the lock manager
 	ULONG		att_backup_state_counter;	// Counter of backup state locks for attachment
-	SLONG		att_event_session;			// Event session id, if any
+	std::atomic<SLONG>	att_event_session;	// Event session id, if any
 	SecurityClass*	att_security_class;		// security class for database
 	SecurityClassList*	att_security_classes;	// security classes
 	RuntimeStatistics	att_stats;

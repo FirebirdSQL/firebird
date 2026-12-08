@@ -324,17 +324,27 @@ USHORT DsqlRequest::parseMetadata(IMessageMetadata* meta, const Array<dsql_par*>
 
 DsqlDmlRequest::DsqlDmlRequest(thread_db* tdbb, MemoryPool& pool, dsql_dbb* dbb, DsqlStatement* aStatement)
 	: DsqlRequest(pool, dbb, aStatement),
-	  req_msg_buffers(pool)
+	  req_msg_buffers(pool),
+	  req_msg_data(pool)
 {
-	// Create the messages buffers
-	for (auto message : aStatement->getPorts())
+	// Create the messages buffers.
+	// They are allocated as a single block owned by this request, so they are released
+	// together with it and do not accumulate in the (possibly cached) statement pool.
+	const auto& ports = aStatement->getPorts();
+
+	ULONG totalLen = 0;
+	for (const auto message : ports)
+		totalLen = FB_ALIGN(totalLen, FB_DOUBLE_ALIGN) + message->msg_length;
+
+	const auto base = FB_ALIGN(req_msg_data.getBuffer(totalLen + FB_DOUBLE_ALIGN), FB_DOUBLE_ALIGN);
+	ULONG offset = 0;
+
+	for (const auto message : ports)
 	{
-		// Allocate buffer for message
-		const ULONG newLen = message->msg_length + FB_DOUBLE_ALIGN - 1;
-		UCHAR* msgBuffer = FB_NEW_POOL(getPool()) UCHAR[newLen];
-		msgBuffer = FB_ALIGN(msgBuffer, FB_DOUBLE_ALIGN);
+		offset = FB_ALIGN(offset, FB_DOUBLE_ALIGN);
 		fb_assert(message->msg_buffer_number == req_msg_buffers.getCount());
-		req_msg_buffers.add(msgBuffer);
+		req_msg_buffers.add(base + offset);
+		offset += message->msg_length;
 	}
 
 	request = aStatement->getStatement()->findRequest(tdbb);

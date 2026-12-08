@@ -1686,17 +1686,24 @@ void NBackup::restore_database(const BackupFiles& files, bool repl_seq, bool inc
 						bakname = ".";
 					else
 					{
-						//Enter name of the backup file of level %d (\".\" - do not restore further):\n
-						printMsg(69, SafeArg() << curLevel);
+						printMsg(inc_rest ? 89 : 69, SafeArg() << curLevel);
+							//Msg 69: Enter name of the backup file of level %d (\".\" - do not restore further):\n
+							//Msg 89: Enter name of the incremental backup file (\".\" - do not restore further):\n
+
 						char temp[256];
-						FB_UNUSED(scanf("%255s", temp));
-						bakname = temp;
+						if (scanf("%255s", temp) == 1)
+							bakname = temp;
+						else
+							bakname = ".";
 					}
 					if (bakname == ".")
 					{
 						close_database();
 						if (!curLevel)
 						{
+							if (inc_rest)
+								status_exception::raise(Arg::Gds(isc_nbackup_miss_backup_file));
+
 							remove(dbname.c_str());
 							status_exception::raise(Arg::Gds(isc_nbackup_failed_lzbk));
 						}
