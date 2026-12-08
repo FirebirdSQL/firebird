@@ -189,8 +189,10 @@ public:
 #ifdef DARWIN
 		// dlopen of a bare name searches the DYLD_* paths and the fallback /usr/local/lib:/usr/lib only (and not even
 		// that when DYLD_FALLBACK_LIBRARY_PATH is set); macOS ships no OpenSSL 3, so the package managers' directories
-		// are tried too: Homebrew on Apple silicon, Homebrew on Intel, MacPorts. libssl comes from libcrypto's directory.
-		static const char* const dirs[] = {"", "/opt/homebrew/lib/", "/usr/local/lib/", "/opt/local/lib/"};
+		// are tried too: Homebrew on Apple silicon, Homebrew on Intel (openssl@3 is keg-only: its opt/ directory always
+		// holds it, the shared lib/ only when linked), MacPorts. libssl comes from libcrypto's directory.
+		static const char* const dirs[] = {"", "/opt/homebrew/opt/openssl@3/lib/", "/opt/homebrew/lib/",
+			"/usr/local/opt/openssl@3/lib/", "/usr/local/lib/", "/opt/local/lib/"};
 #else
 		static const char* const dirs[] = {""};
 #endif
