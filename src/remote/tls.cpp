@@ -124,6 +124,7 @@ using namespace Firebird;
 	F(SSL_set1_host) \
 	F(SSL_set_accept_state) \
 	F(SSL_set_bio) \
+	F(SSL_set_fd) \
 	F(SSL_shutdown) \
 	F(SSL_write) \
 	F(TLS_client_method) \
@@ -319,6 +320,7 @@ InitInstance<OsslLib> osslLib;
 #define SSL_set1_host ossl.SSL_set1_host
 #define SSL_set_accept_state ossl.SSL_set_accept_state
 #define SSL_set_bio ossl.SSL_set_bio
+#define SSL_set_fd ossl.SSL_set_fd		// Windows only (bindSocket); loaded everywhere, part of libssl 3
 #define SSL_shutdown ossl.SSL_shutdown
 #define SSL_write ossl.SSL_write
 #define TLS_client_method ossl.TLS_client_method

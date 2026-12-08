@@ -951,9 +951,17 @@ AC_ARG_WITH(openssl,
 	TLS_TEST_LIBDIR="-L$withval/lib"
   fi])
 AC_CHECK_HEADERS(openssl/ssl.h,,AC_MSG_WARN(OpenSSL 3 headers not found - building without Tls (install the development OpenSSL 3 package, or --with-openssl=DIR)))
+dnl Headers alone are not enough for the tests: a toolchain or sysroot can carry the headers without the libraries, so
+dnl the test program is only linked with OpenSSL when libssl / libcrypto 3 really link (else the Tls tests are skipped).
 if test "x$ac_cv_header_openssl_ssl_h" = "xyes" && test "$IS_CROSS" = "N"; then
-	TLS_TEST_LIBS="$TLS_TEST_LIBDIR -lssl -lcrypto"
-	AC_DEFINE(HAVE_TLS_TESTS, 1, [Define this if the Tls tests are built (OpenSSL headers found, not a cross build)])
+	save_LDFLAGS="$LDFLAGS"
+	LDFLAGS="$LDFLAGS $TLS_TEST_LIBDIR"
+	AC_CHECK_LIB(ssl, OPENSSL_init_ssl,
+		[TLS_TEST_LIBS="$TLS_TEST_LIBDIR -lssl -lcrypto"
+		 AC_DEFINE(HAVE_TLS_TESTS, 1, [Define this if the Tls tests are built (OpenSSL 3 headers and libraries found, not a cross build)])],
+		AC_MSG_WARN(OpenSSL 3 headers found but libssl / libcrypto 3 do not link - the Tls tests are not built),
+		[-lcrypto])
+	LDFLAGS="$save_LDFLAGS"
 fi
 AC_SUBST(TLS_TEST_LIBS)
 
