@@ -5,6 +5,8 @@
 #include "boost/test/unit_test.hpp"
 #include "../common/isc_s_proto.h"
 #include "../common/StatusHolder.h"
+#include "../common/config/config.h"
+#include "../common/utils_proto.h"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -36,6 +38,15 @@ public:
 	explicit TestMemory(const char* existingName = nullptr)
 		: owner(!existingName)
 	{
+		// common_test has no master interface for discovering the Firebird root.
+		if (!Config::getCommandLineRootDirectory())
+		{
+			PathName root;
+			if (!fb_utils::readenv("FIREBIRD", root))
+				root = ".";
+			Config::setRootDirectoryFromCommandLine(root);
+		}
+
 		static unsigned sequence = 0;
 		if (existingName)
 			name = existingName;
