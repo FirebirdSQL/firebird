@@ -185,8 +185,25 @@ public:
 		PathName cryptoName("libcrypto.so.3"), sslName("libssl.so.3");
 #endif
 		ISC_STATUS_ARRAY st;
-		crypto = ModuleLoader::fixAndLoadModule(st, cryptoName);		// first: libssl needs it
-		ssl = crypto ? ModuleLoader::fixAndLoadModule(st, sslName) : nullptr;
+#ifdef DARWIN
+		// dlopen of a bare name searches the DYLD_* paths and the fallback /usr/local/lib:/usr/lib only (and not even
+		// that when DYLD_FALLBACK_LIBRARY_PATH is set); macOS ships no OpenSSL 3, so the package managers' directories
+		// are tried too: Homebrew on Apple silicon, Homebrew on Intel, MacPorts. libssl comes from libcrypto's directory.
+		static const char* const dirs[] = {"", "/opt/homebrew/lib/", "/usr/local/lib/", "/opt/local/lib/"};
+#else
+		static const char* const dirs[] = {""};
+#endif
+		for (const char* dir : dirs)
+		{
+			PathName cryptoPath(PathName(dir) + cryptoName);
+			crypto = ModuleLoader::fixAndLoadModule(st, cryptoPath);		// first: libssl needs it
+			if (crypto)
+			{
+				PathName sslPath(PathName(dir) + sslName);
+				ssl = ModuleLoader::fixAndLoadModule(st, sslPath);
+				break;
+			}
+		}
 		if (!crypto || !ssl)
 		{
 			err.printf("Tls: OpenSSL 3 is not installed (%s cannot be loaded)", crypto ? sslName.c_str() : cryptoName.c_str());

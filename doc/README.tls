@@ -189,3 +189,6 @@ Limitations:
 - XNET (Windows local protocol) cannot carry TLS and is not affected by Tls; use -i to
   accept TCP (and so TLS) connections only.
 - The TLS layer needs OpenSSL 3.0 or later on both sides.
+  It is loaded at run time by its standard name (libcrypto.so.3 / libssl.so.3,
+  libcrypto-3-x64.dll / libssl-3-x64.dll); on macOS, which ships no OpenSSL 3, also from
+  /opt/homebrew/lib, /usr/local/lib and /opt/local/lib (Homebrew, MacPorts).
