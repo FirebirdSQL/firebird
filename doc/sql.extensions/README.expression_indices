@@ -44,7 +44,8 @@ Expression indices
          LAG(X, D); CAST(D AS VARCHAR(n)) or D || '' keeps it exact);
        - CURRENT_DATE, CURRENT_TIME[STAMP], LOCALTIME[STAMP], CURRENT_USER, CURRENT_ROLE,
          CURRENT_SCHEMA, CURRENT_CONNECTION, RDB$GET_CONTEXT, GEN_UUID, RAND, RSA_ENCRYPT,
-         RSA_SIGN_HASH or a sequence, and a TIME turned into or compared with a TIMESTAMP
+         RSA_SIGN_HASH or a sequence, a DECFLOAT window frame offset, and a TIME turned into
+         or compared with a TIMESTAMP
          (it takes today's date).
        The same holds for an argument converted to a stored function's or procedure's parameter
        type. A COMPUTED BY column is checked through to its expression, and a subquery through to
@@ -55,7 +56,9 @@ Expression indices
        ALTER TABLE ... ALTER COLUMN ... TYPE or COMPUTED BY, and ALTER DOMAIN ... TYPE, check the
        indices they rebuild the same way, so an older index that depends on the session stops
        such an ALTER. Otherwise existing indices, and indices restored by gbak, are not checked.
-       Nor are the bodies of stored functions and procedures, an index on a COMPUTED BY column
+       Nor are the bodies of stored functions and procedures, the arguments of legacy UDFs and
+       custom aggregates, a parameter type changed under an index by ALTER FUNCTION or ALTER
+       PROCEDURE, an index on a COMPUTED BY column
        whose underlying column changes type (it isn't rebuilt), or text converted to a
        date/time type without a zone when the text itself holds a zone, a two-digit year or
        'NOW'.

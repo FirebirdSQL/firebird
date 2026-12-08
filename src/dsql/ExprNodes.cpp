@@ -506,9 +506,21 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 	if ((withTz && withoutTz) || textToTz)
 		return "SET TIME ZONE";
 
-	// A time brought together with a timestamp becomes today's timestamp.
+	// A time compared with a timestamp, or turned into one, becomes today's timestamp.
 	if (withTime && withTimeStamp)
-		return "CURRENT_DATE";
+	{
+		if (compares || getKind() == KIND_BOOLEAN)
+			return "CURRENT_DATE";
+
+		if (getKind() == KIND_VALUE)
+		{
+			dsc desc;
+			static_cast<ValueExprNode*>(this)->getDesc(tdbb, csb, &desc);
+
+			if (desc.isTimeStamp())
+				return "CURRENT_DATE";
+		}
+	}
 
 	if ((withDecFloat && roundsToDecFloat) || (withDec64 && roundsToDec64))
 		return "SET DECFLOAT ROUND";

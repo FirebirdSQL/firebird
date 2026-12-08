@@ -2931,9 +2931,22 @@ const char* WindowSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch
 			if (const auto dependency = window.frameExtent->sessionDependency(tdbb, csb))
 				return dependency;
 
-			// A RANGE bound is added to or taken from a DECFLOAT order key in the session's mode.
+			// A DECFLOAT offset is rounded into a count of rows or groups, or into days for a date key.
 			const auto frameExtent = window.frameExtent.getObject();
 
+			for (const auto frame : {frameExtent->frame1.getObject(), frameExtent->frame2.getObject()})
+			{
+				if (frame && frame->value)
+				{
+					dsc desc;
+					frame->value->getDesc(tdbb, csb, &desc);
+
+					if (desc.isDecFloat())
+						return "SET DECFLOAT ROUND";
+				}
+			}
+
+			// A RANGE bound is added to or taken from a DECFLOAT order key in the session's mode.
 			if (frameExtent->unit == WindowClause::FrameExtent::Unit::RANGE && window.order &&
 				window.order->expressions.hasData() &&
 				((frameExtent->frame1 && frameExtent->frame1->value) ||

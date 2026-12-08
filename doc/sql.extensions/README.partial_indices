@@ -44,5 +44,6 @@ Partial indices
        and the like, or depends on the session time zone or DECFLOAT rounding, as described in
        README.expression_indices. A subquery in the condition is checked the same way, and so
        are the indices ALTER COLUMN ... TYPE, ALTER COLUMN ... COMPUTED BY and ALTER DOMAIN ...
-       TYPE rebuild. Existing indices, and indices restored by gbak, are not checked.
+       TYPE rebuild, so an older index that depends on the session stops such an ALTER.
+       Otherwise existing indices, and indices restored by gbak, are not checked.
 
