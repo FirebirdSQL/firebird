@@ -430,7 +430,9 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 	getChildren(holder, false);
 
 	bool withTz = false, withoutTz = false, withText = false;
-	bool withDecFloat = false, roundsToDecFloat = false;
+	// A double or an INT64 (17 and 19 digits) fits DECFLOAT(34) exactly but is rounded into
+	// DECFLOAT(16); text and INT128 can be rounded into either.
+	bool withDecFloat = false, withDec64 = false, roundsToDec64 = false, roundsToDecFloat = false;
 
 	const auto addDesc = [&](ValueExprNode* value)
 	{
@@ -447,9 +449,14 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 			withText = true;
 
 		if (desc.isDecFloat())
+		{
 			withDecFloat = true;
-		else if (text || desc.isApprox() || desc.dsc_dtype == dtype_int64 || desc.dsc_dtype == dtype_int128)
+			withDec64 = withDec64 || desc.dsc_dtype == dtype_dec64;
+		}
+		else if (text || desc.dsc_dtype == dtype_int128)
 			roundsToDecFloat = true;
+		else if (desc.isApprox() || desc.dsc_dtype == dtype_int64)
+			roundsToDec64 = true;
 	};
 
 	for (const auto ref : holder.refs)
@@ -496,7 +503,7 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 	if ((withTz && withoutTz) || textToTz)
 		return "SET TIME ZONE";
 
-	if (withDecFloat && roundsToDecFloat)
+	if ((withDecFloat && roundsToDecFloat) || (withDec64 && roundsToDec64))
 		return "SET DECFLOAT ROUND";
 
 	// A DECFLOAT turned into an integer or a date/time value is rounded on the way.
@@ -3691,8 +3698,8 @@ const char* CastNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 		return "SET DECFLOAT ROUND";
 
 	if (to.isDecFloat() && !from.isDecFloat() &&
-		(fromText || from.isApprox() || from.dsc_dtype == dtype_int128 ||
-		 (from.dsc_dtype == dtype_int64 && to.dsc_dtype == dtype_dec64)))
+		(fromText || from.dsc_dtype == dtype_int128 ||
+		 ((from.isApprox() || from.dsc_dtype == dtype_int64) && to.dsc_dtype == dtype_dec64)))
 	{
 		return "SET DECFLOAT ROUND";
 	}
@@ -5060,13 +5067,14 @@ const char* DecodeNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 			return "SET TIME ZONE";
 		}
 
-		const auto roundsInto = [](const dsc& from, bool fromText)
+		const auto roundsInto = [](const dsc& from, bool fromText, const dsc& to)
 		{
-			return fromText || from.isApprox() || from.dsc_dtype == dtype_int64 || from.dsc_dtype == dtype_int128;
+			return fromText || from.dsc_dtype == dtype_int128 ||
+				((from.isApprox() || from.dsc_dtype == dtype_int64) && to.dsc_dtype == dtype_dec64);
 		};
 
-		if ((testDesc.isDecFloat() && !desc.isDecFloat() && roundsInto(desc, text)) ||
-			(desc.isDecFloat() && !testDesc.isDecFloat() && roundsInto(testDesc, testText)))
+		if ((testDesc.isDecFloat() && !desc.isDecFloat() && roundsInto(desc, text, testDesc)) ||
+			(desc.isDecFloat() && !testDesc.isDecFloat() && roundsInto(testDesc, testText, desc)))
 		{
 			return "SET DECFLOAT ROUND";
 		}
