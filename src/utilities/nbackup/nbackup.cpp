@@ -1580,7 +1580,8 @@ void NBackup::backup_database(int level, const string& guidStr, const PathName& 
 			in_sqlda->sqlvar[0].sqlind = &null_ind;
 		}
 
-		in_sqlda->sqlvar[1].sqldata = (char*) backup_guid.value().toString().c_str();
+		const auto guid_str = backup_guid->toString();
+		in_sqlda->sqlvar[1].sqldata = (char*) guid_str.c_str();
 		in_sqlda->sqlvar[1].sqlind = &null_flag;
 		in_sqlda->sqlvar[2].sqldata = (char*) &backup_scn;
 		in_sqlda->sqlvar[2].sqlind = &null_flag;
