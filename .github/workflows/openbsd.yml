@@ -33,4 +33,19 @@ jobs:
 
       - name: Build, test and check staged installation
         shell: cpa.sh {0}
-        run: JOBS=2 sh builds/posix/check-openbsd.sh
+        run: |
+          JOBS=2 sh builds/posix/check-openbsd.sh || {
+            status=$?
+            if grep -Fq 'Abort trap' .openbsd-check/common-tests.log 2>/dev/null &&
+               sudo pkg_add -I gdb; then
+              export FIREBIRD="$PWD/gen/Release/firebird"
+              export FIREBIRD_LOCK="$PWD/.openbsd-check/locks"
+              export FIREBIRD_TMP="$PWD/.openbsd-check/tmp" TMPDIR="$PWD/.openbsd-check/tmp"
+              export LD_LIBRARY_PATH="$FIREBIRD/lib:/usr/local/lib"
+              export ISC_USER=SYSDBA
+              /usr/local/bin/egdb -nx -batch -ex 'set pagination off' \
+                -ex 'handle SIGABRT stop print nopass' -ex run -ex 'bt 30' \
+                --args "$FIREBIRD/tests/common_test" --log_level=all || :
+            fi
+            exit "$status"
+          }
