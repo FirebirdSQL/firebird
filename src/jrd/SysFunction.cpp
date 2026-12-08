@@ -3871,8 +3871,6 @@ dsc* evlRsaSign(thread_db* tdbb, const SysFunction* function, const NestValueArr
 	DscValue key(tdbb, dscs[RSA_SIGN_ARG_KEY], "private key");
 	if (!key.getBytes())
 		return nullptr;
-	rsa_key rsaKey;
-	tomCheck(rsa_import(key.getBytes(), key.getLength(), &rsaKey), Arg::Gds(isc_tom_rsa_import));
 
 	SLONG saltLength = 8;
 	if (dscHasData(dscs[RSA_SIGN_ARG_SALTLEN]))
@@ -3881,6 +3879,9 @@ dsc* evlRsaSign(thread_db* tdbb, const SysFunction* function, const NestValueArr
 		if (saltLength < 0 || saltLength > 32)
 			status_exception::raise(Arg::Gds(isc_arith_except) << Arg::Gds(isc_numeric_out_of_range));
 	}
+
+	rsa_key rsaKey;
+	tomCheck(rsa_import(key.getBytes(), key.getLength(), &rsaKey), Arg::Gds(isc_tom_rsa_import));
 
 	unsigned long signLen = 1024;
 	UCharBuffer sign;
@@ -3943,8 +3944,6 @@ dsc* evlRsaVerify(thread_db* tdbb, const SysFunction* function, const NestValueA
 	DscValue key(tdbb, dscs[RSA_VERIFY_ARG_KEY], "public key");
 	if (!key.getBytes())
 		return boolResult(tdbb, impure, false);
-	rsa_key rsaKey;
-	tomCheck(rsa_import(key.getBytes(), key.getLength(), &rsaKey), Arg::Gds(isc_tom_rsa_import));
 
 	SLONG saltLength = 8;
 	if (dscHasData(dscs[RSA_VERIFY_ARG_SALTLEN]))
@@ -3953,6 +3952,9 @@ dsc* evlRsaVerify(thread_db* tdbb, const SysFunction* function, const NestValueA
 		if (saltLength < 0 || saltLength > 32)
 			status_exception::raise(Arg::Gds(isc_arith_except) << Arg::Gds(isc_numeric_out_of_range));
 	}
+
+	rsa_key rsaKey;
+	tomCheck(rsa_import(key.getBytes(), key.getLength(), &rsaKey), Arg::Gds(isc_tom_rsa_import));
 
 	int state = 0;
 	int cryptRc = rsa_verify_hash_ex(sign.getBytes(), sign.getLength(), data.getBytes(), data.getLength(),
