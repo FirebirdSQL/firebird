@@ -53,6 +53,29 @@ struct PluginLogWriterHeader : public Firebird::MemoryHeader
 {
 };
 
+// the audit trail to syslog. log_filename = syslog:<facility> (authpriv, auth, daemon, user, local0..local7)
+// sends every trace record to syslog instead of a file -- one message per record (its lines joined by " | "), records
+// longer than one syslog message are split into numbered parts, so a central log server / SIEM receives the full trail.
+// On Windows the same setting writes to the Application event log, source Firebird (event ID 1; the facility has no
+// meaning there and is ignored), so one fbtrace.conf serves both platforms.
+class SyslogLogWriter final :
+	public Firebird::RefCntIface<Firebird::ITraceLogWriterImpl<SyslogLogWriter, Firebird::CheckStatusWrapper> >
+{
+public:
+	explicit SyslogLogWriter(const char* facility);
+
+	// "syslog:<facility>" -> true and the facility name; anything else -> false
+	static bool isSyslogName(const char* logName, Firebird::string& facility);
+
+	virtual FB_SIZE_T write(const void* buf, FB_SIZE_T size) override;
+	virtual FB_SIZE_T write_s(Firebird::CheckStatusWrapper* status, const void* buf, unsigned size) override;
+	~SyslogLogWriter();
+
+private:
+	int m_priority;
+	void* m_eventSource;	// Windows: the registered event source (HANDLE); unused elsewhere
+};
+
 class PluginLogWriter final :
 	public Firebird::RefCntIface<Firebird::ITraceLogWriterImpl<PluginLogWriter, Firebird::CheckStatusWrapper> >,
 	public Firebird::IpcObject

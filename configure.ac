@@ -933,6 +933,19 @@ dnl setting ICU_OK here is done to only avoid default action
 AC_CHECK_LIB(icuuc, main, ICU_OK=yes, AC_MSG_ERROR(ICU support not found - please install development ICU package))
 fi
 
+dnl check for the OpenSSL 3 headers (Tls: TLS under the wire protocol, src/remote/tls.cpp). Optional, and nothing
+dnl is LINKED: libssl / libcrypto 3 are loaded at run time on the first TLS connection. Without the headers Firebird builds
+dnl without TLS (a TLS connection is refused with the reason; plain connections are unchanged).
+dnl The Tls tests make their own certificates with OpenSSL, so the test program links libssl / libcrypto. Not in a
+dnl cross build: the headers found are the build host's, and the target (Android) has no OpenSSL to link against.
+TLS_TEST_LIBS=
+AC_CHECK_HEADERS(openssl/ssl.h,,AC_MSG_WARN(OpenSSL 3 headers not found - building without Tls (install the development OpenSSL 3 package for TLS)))
+if test "x$ac_cv_header_openssl_ssl_h" = "xyes" && test "$IS_CROSS" = "N"; then
+	TLS_TEST_LIBS="-lssl -lcrypto"
+	AC_DEFINE(HAVE_TLS_TESTS, 1, [Define this if the Tls tests are built (OpenSSL headers found, not a cross build)])
+fi
+AC_SUBST(TLS_TEST_LIBS)
+
 dnl check for tommath presence
 if test "$TOMMATH_BUILD" = "Y"; then
 	MATHLIB=-ltommath

@@ -31,12 +31,16 @@
 #include "firebird.h"
 #include <stdio.h>
 #include <string.h>
+#ifndef WIN_NT
+#include <syslog.h>		// refused logins to the security log
+#endif
 #include "ibase.h"			// fb_shutdown_callback() is used from it
 #include "../common/gdsassert.h"
 #ifdef UNIX
 #include "../common/file_params.h"
 #endif
 #include "../remote/remote.h"
+#include "../remote/tls.h"
 #include "../common/file_params.h"
 #include "../common/ThreadStart.h"
 #include "../common/classes/timestamp.h"
@@ -497,6 +501,26 @@ bool engine_shutdown = false;
 
 void loginFail(const string& login, const string& remId)
 {
+	// every refused login (wrong password, unknown user, refused method) goes to the security log -- the
+	// engine's audit trace never sees it, because the login is refused here, before any database is attached.
+	// Windows: the Application event log, source Firebird (a Warning, event ID 1)
+#ifdef WIN_NT
+	{
+		string line;
+		line.printf("Firebird audit: LOGIN REFUSED | user %s | from %s",
+			login.hasData() ? login.c_str() : "(none)", remId.hasData() ? remId.c_str() : "(unknown)");
+		HANDLE h = RegisterEventSourceA(NULL, "Firebird");
+		if (h)
+		{
+			const char* strings[1] = {line.c_str()};
+			ReportEventA(h, EVENTLOG_WARNING_TYPE, 0, 1, NULL, 1, 0, strings, NULL);
+			DeregisterEventSource(h);
+		}
+	}
+#else
+	syslog(LOG_AUTHPRIV | LOG_WARNING, "Firebird audit: LOGIN REFUSED | user %s | from %s",
+		login.hasData() ? login.c_str() : "(none)", remId.hasData() ? remId.c_str() : "(unknown)");
+#endif
 	// do not remove variables - both functions should be called
 	bool f1 = usernameFailedLogins->loginFail(login);
 	bool f2 = remoteFailedLogins->loginFail(remId);
@@ -2439,6 +2463,9 @@ static void addClumplets(ClumpletWriter* dpb_buffer,
 		address_record.insertString(isc_dpb_addr_crypt, port->port_crypt_name);
 	}
 
+	if (port->port_tls_state == PORT_TLS_ACTIVE)
+		flags |= isc_dpb_addr_flag_conn_tls;
+
 	if (flags)
 		address_record.insertInt(isc_dpb_addr_flags, flags);
 
@@ -2466,6 +2493,30 @@ static void addClumplets(ClumpletWriter* dpb_buffer,
 			dpb_buffer->deleteClumplet();
 		else
 			dpb_buffer->moveNext();
+	}
+
+	// Tls: the verified client certificate. Only this server may say who the certificate names -- remove any
+	// such item a client sent, then add the one from this connection's TLS session (if it carries a certificate).
+	static_assert(isc_dpb_tls_subject == isc_spb_tls_subject && isc_dpb_tls_issuer == isc_spb_tls_issuer &&
+		isc_dpb_tls_serial == isc_spb_tls_serial && isc_dpb_tls_user == isc_spb_tls_user,
+		"the DPB and SPB certificate tags must be the same numbers");
+	const UCHAR tlsTags[] = {isc_dpb_tls_subject, isc_dpb_tls_issuer, isc_dpb_tls_serial, isc_dpb_tls_user};
+	for (const UCHAR tag : tlsTags)
+		dpb_buffer->deleteWithTag(tag);
+
+	if (port->port_tls_state == PORT_TLS_ACTIVE)
+	{
+		string subject, issuer, serial, user;
+		if (Tls::peerIdentity(port->port_tls, subject, issuer, serial, user))
+		{
+			// a clumplet holds at most 255 bytes; a longer name is cut (the user name is far shorter)
+			const string* const values[] = {&subject, &issuer, &serial, &user};
+			for (unsigned i = 0; i < FB_NELEM(tlsTags); ++i)
+			{
+				if (values[i]->hasData())
+					dpb_buffer->insertString(tlsTags[i], values[i]->substr(0, MAX_UCHAR));
+			}
+		}
 	}
 
 	// Append information about the remote protocol

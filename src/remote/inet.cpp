@@ -123,6 +123,7 @@ constexpr int INET_RETRY_CALL = 5;
 #include "../remote/remote.h"
 #include "../remote/SockAddr.h"
 #include "ibase.h"
+#include "../remote/tls.h"
 #include "../remote/inet_proto.h"
 #include "../remote/proto_proto.h"
 #include "../remote/remot_proto.h"
@@ -338,6 +339,11 @@ public:
 		port = slct_port;
 		if (!slct_port)
 			return SEL_NO_DATA;
+		if (Tls::pending(slct_port->port_tls))
+		{
+			slct_port = slct_port->port_next;
+			return SEL_READY;
+		}
 
 #ifdef WIRE_COMPRESS_SUPPORT
 		if (slct_port->port_z_data)
@@ -357,6 +363,8 @@ public:
 
 	HandleState ok(const rem_port* port)
 	{
+		if (Tls::pending(port->port_tls))
+			return SEL_READY;
 #ifdef WIRE_COMPRESS_SUPPORT
 		if (port->port_z_data)
 			return SEL_READY;
@@ -612,6 +620,10 @@ static void packet_print(const TEXT*, const UCHAR*, int, ULONG);
 static bool		packet_receive(rem_port*, UCHAR*, SSHORT, SSHORT*);
 static bool		packet_receive2(rem_port*, UCHAR*, SSHORT, SSHORT*);
 static bool		packet_send(rem_port*, const SCHAR*, SSHORT);
+static bool		tls_client(rem_port*, const Firebird::string&, const addrinfo*);
+static bool		tls_server(rem_port*);
+enum TlsStep { TLS_STEP_READ, TLS_STEP_CONTINUE, TLS_STEP_DROP };
+static TlsStep		tls_server_step(rem_port*);
 static rem_port*		receive(rem_port*, PACKET *);
 static rem_port*		select_accept(rem_port*);
 static bool		is_listener(const rem_port*);
@@ -1204,7 +1216,7 @@ rem_port* INET_connect(const TEXT* name,
 			{
 				port->port_peer_name = host;
 				get_peer_info(port);
-				if (send_full(port, packet))
+				if (tls_client(port, host, pai) && send_full(port, packet))
 					return port;
 			}
 		}
@@ -1876,8 +1888,20 @@ static rem_port* aux_connect(rem_port* port, PACKET* packet)
 		}
 
 		SOCLOSE(port->port_channel);
-		port->port_handle = n;
 		port->port_flags |= PORT_async;
+
+		string tlsErr;
+		if (port->port_tls_state == PORT_TLS_ACTIVE)
+		{
+			// the handshake runs on the bare socket BEFORE port_handle is set. A SuperServer's select loop
+			// watches every connected event port (select_wait skips only those whose handle is still invalid); with the
+			// handle set during the handshake it could wake on the client's handshake bytes and read them as a packet,
+			// and SSL_accept then waits for records that never come (a client that sends its TLS 1.3 change cipher
+			// spec early -- Bouncy Castle -- hit this every time).
+			port->port_tls = Tls::serverStart(n, port->getPortConfig(), port->port_connect_timeout, tlsErr);
+		}
+
+		port->port_handle = n;
 
 		if (port->port_flags & PORT_unix)
 		{
@@ -1889,6 +1913,12 @@ static rem_port* aux_connect(rem_port* port, PACKET* packet)
 		}
 		else
 			get_peer_info(port);
+
+		if (port->port_tls_state == PORT_TLS_ACTIVE && !port->port_tls)
+		{
+			gds__log("INET/aux_connect: event channel %s (client %s)", tlsErr.c_str(), port->port_address.c_str());
+			inet_error(false, port, "TLS accept", isc_net_event_connect_err, ECONNABORTED);
+		}
 
 		return port;
 	}
@@ -1984,6 +2014,22 @@ static rem_port* aux_connect(rem_port* port, PACKET* packet)
 
 	new_port->port_peer_name = port->port_peer_name;
 	get_peer_info(new_port);
+
+	// Tls: the event channel is TLS exactly when the main connection is
+	new_port->port_tls_state = PORT_TLS_PLAIN;
+	if (port->port_tls)
+	{
+		string err;
+		new_port->port_tls = Tls::clientStart(n, port->port_peer_name.c_str(), port->getPortConfig(),
+			port->port_connect_timeout, err, port->port_tls_user.c_str());
+		if (!new_port->port_tls)
+		{
+			gds__log("INET/aux_connect: event channel %s (server %s)", err.c_str(), port->port_peer_name.c_str());
+			port->auxAcceptError(packet);
+			inet_gen_error(false, port, Arg::Gds(isc_net_event_connect_err) << Arg::Gds(isc_random) << Arg::Str(err));
+		}
+		new_port->port_tls_state = PORT_TLS_ACTIVE;
+	}
 
 	return new_port;
 }
@@ -2109,6 +2155,8 @@ static rem_port* aux_request( rem_port* port, PACKET* packet)
 
 	new_port->port_server_flags = port->port_server_flags;
 	new_port->port_channel = (int) n;
+	// Tls: the event channel is TLS exactly when the main connection is (no separate negotiation, no downgrade)
+	new_port->port_tls_state = port->port_tls ? PORT_TLS_ACTIVE : PORT_TLS_PLAIN;
 
 	P_RESP* response = &packet->p_resp;
 
@@ -2202,6 +2250,9 @@ static void disconnect(rem_port* port)
 		setsockopt(port->port_handle, SOL_SOCKET, SO_LINGER,
 				   (SCHAR*) &port->port_linger, sizeof(port->port_linger));
 	}
+
+	if (port->port_tls_state == PORT_TLS_ACTIVE)
+		Tls::notifyClose(port->port_tls);	// close_notify; the session is freed with the port
 
 	if (port->port_handle != INVALID_SOCKET)
 	{
@@ -2576,6 +2627,26 @@ static bool select_multi(rem_port* main_port, UCHAR* buffer, SSHORT bufsize, SSH
 		}
 		if (port)
 		{
+			// a new connection (Tls): its first byte and the TLS handshake advance here as bytes arrive, so one
+			// slow or stalled client never holds up the others
+			if ((port->port_flags & PORT_server) &&
+				(port->port_tls_state == PORT_TLS_UNDECIDED || port->port_tls_state == PORT_TLS_HANDSHAKE ||
+				 port->port_tls_state == PORT_TLS_REFUSED))
+			{
+				// a refused port can come round once more before it is closed (seen on Windows): drop it, no second log line
+				const TlsStep step = port->port_tls_state == PORT_TLS_REFUSED ? TLS_STEP_DROP : tls_server_step(port);
+				if (step == TLS_STEP_CONTINUE)
+				{
+					port = NULL;
+					continue;
+				}
+				if (step == TLS_STEP_DROP)
+				{
+					port->port_tls_state = PORT_TLS_REFUSED;
+					*length = 0;
+					return false;
+				}
+			}
 			if (port->port_dummy_timeout < 0)
 			{
 				port->port_dummy_timeout = port->port_dummy_packet_interval;
@@ -2714,6 +2785,7 @@ static bool select_wait( rem_port* main_port, Select* selct)
  *
  **************************************/
 	bool checkPorts = false;
+	bool tlsBuffered = false;		// a TLS port holds decrypted data: poll without waiting
 
 	for (;;)
 	{
@@ -2796,6 +2868,8 @@ static bool select_wait( rem_port* main_port, Select* selct)
 					{
 						selct->set(port->port_handle);
 						found = true;
+						if (Tls::pending(port->port_tls))
+							tlsBuffered = true;
 					}
 				}
 			}
@@ -2823,7 +2897,8 @@ static bool select_wait( rem_port* main_port, Select* selct)
 			// Some platforms change the timeout in the select call.
 			// Reset timeout for each iteration to avoid problems.
 			timeval timeout {};
-			timeout.tv_sec = SELECT_TIMEOUT;
+			timeout.tv_sec = tlsBuffered ? 0 : SELECT_TIMEOUT;
+			tlsBuffered = false;
 			selct->select(&timeout);
 			const int inetErrNo = INET_ERRNO;
 
@@ -3463,6 +3538,13 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 		return false;
 	}
 
+	// A new server connection: TLS or plain, from its first byte (Tls). The SuperServer listener decides in
+	// select_multi() without waiting (tls_server_step); here only a process / thread per connection (blocking is fine)
+	if (port->port_tls_state == PORT_TLS_HANDSHAKE || port->port_tls_state == PORT_TLS_REFUSED)
+		return false;
+	if (port->port_tls_state == PORT_TLS_UNDECIDED && (port->port_flags & PORT_server) && !tls_server(port))
+		return false;
+
 	// Unsed to send a dummy packet, but too big to be defined in the loop.
 	PACKET packet;
 
@@ -3485,7 +3567,7 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 		// Don't send op_dummy packets on aux port; the server won't
 		// read them because it only writes to aux ports.
 
-		if ( !(port->port_flags & PORT_async) )
+		if (!(port->port_flags & PORT_async) && !Tls::pending(port->port_tls))
 		{
 			Select slct;
 			slct.set(ph);
@@ -3540,7 +3622,8 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 			}
 		}
 
-		n = recv(port->port_handle, reinterpret_cast<char*>(buffer), buffer_length, 0);
+		n = port->port_tls ? Tls::recv(port->port_tls, buffer, buffer_length) :
+			recv(port->port_handle, reinterpret_cast<char*>(buffer), buffer_length, 0);
 		inetErrNo = INET_ERRNO;
 
 		// decrypt
@@ -3647,7 +3730,8 @@ static bool packet_send( rem_port* port, const SCHAR* buffer, SSHORT buffer_leng
 			fflush(stdout);
 		}
 #endif
-		SSHORT n = send(port->port_handle, data, length, FB_SEND_FLAGS);
+		SSHORT n = port->port_tls ? Tls::send(port->port_tls, data, length) :
+			send(port->port_handle, data, length, FB_SEND_FLAGS);
 #if COMPRESS_DEBUG > 1
 		fprintf(stderr, "send(%d, %p, %d, FB_SEND_FLAGS) == %d\n", port->port_handle, data, length, n);
 #endif
@@ -3685,7 +3769,8 @@ static bool packet_send( rem_port* port, const SCHAR* buffer, SSHORT buffer_leng
 	struct sigaction internal_handler, client_handler;
 #endif // HAVE_SETITIMER
 
-	if ((port->port_flags & PORT_async) && !(port->port_flags & PORT_no_oob))
+	// out-of-band bytes bypass TLS (they would cross the wire unencrypted): never on a TLS port
+	if ((port->port_flags & PORT_async) && !(port->port_flags & PORT_no_oob) && !port->port_tls)
 	{
 		int count = 0;
 		SSHORT n;
@@ -3892,3 +3977,183 @@ SOCKET accept(SOCKET sockfd, struct sockaddr* addr, socklen_t* addrlen)
 }
 
 } // namespace os_utils
+
+static bool tls_client(rem_port* port, const string& host, const addrinfo* pai)
+{
+/**************************************
+ *
+ *	t l s _ c l i e n t
+ *
+ **************************************
+ *
+ * Functional description
+ *	A client socket has just connected: start TLS as Tls says.
+ *	Disabled: plain.  Required: TLS or an error naming the reason.
+ *	Enabled: TLS; if the server does not answer TLS, a fresh plain
+ *	connection to the same address (servers without Tls).
+ *	Returns false when no usable connection is left on this address.
+ *
+ **************************************/
+	const RefPtr<const Config> conf(port->getPortConfig());
+	const int mode = conf->getTls();
+	port->port_tls_state = PORT_TLS_PLAIN;
+	if (mode == TLS_DISABLED)
+		return true;
+
+	string err;
+	port->port_tls_user = Tls::getConnectUser();		// the login INET_analyze is connecting (per-login certificates)
+	port->port_tls = Tls::clientStart(port->port_handle, host.c_str(), conf, port->port_connect_timeout, err,
+		port->port_tls_user.c_str());
+	if (port->port_tls)
+	{
+		port->port_tls_state = PORT_TLS_ACTIVE;
+		return true;
+	}
+
+	gds__log("INET/tls_client: %s (server %s)", err.c_str(), host.c_str());
+	SOCLOSE(port->port_handle);
+	if (mode == TLS_REQUIRED)
+		inet_gen_error(true, port, Arg::Gds(isc_net_connect_err) << Arg::Gds(isc_random) << Arg::Str(err));
+
+	port->port_handle = os_utils::socket(pai->ai_family, pai->ai_socktype, pai->ai_protocol);
+	if (port->port_handle == INVALID_SOCKET)
+		return false;
+	setKeepAlive(port->port_handle);
+	setNoNagleOption(port);
+	return connect(port->port_handle, pai->ai_addr, pai->ai_addrlen) != -1;
+}
+
+static bool tls_server(rem_port* port)
+{
+/**************************************
+ *
+ *	t l s _ s e r v e r
+ *
+ **************************************
+ *
+ * Functional description
+ *	First read on a new server connection: a TLS handshake record
+ *	(0x16) or the wire protocol's op_connect (0x00) -- one byte peeked
+ *	tells, so TLS and plain clients share the port.
+ *	Disabled: no peek, plain as before.  Enabled: both.
+ *	Required: plain connections refused (logged).
+ *	Returns false = drop the connection.
+ *
+ **************************************/
+	const RefPtr<const Config> conf(port->getPortConfig());
+	const int mode = conf->getTls();
+	if (mode == TLS_DISABLED)
+	{
+		port->port_tls_state = PORT_TLS_PLAIN;
+		return true;
+	}
+	if (port->port_address.isEmpty())
+		get_peer_info(port);	// the client's address for the log lines below (before op_connect has filled it)
+
+	switch (Tls::peekFirst(port->port_handle, port->port_connect_timeout))
+	{
+	case Tls::FIRST_PLAIN:
+		if (mode == TLS_REQUIRED)
+		{
+			gds__log("INET/tls_server: plain connection from %s refused (Tls = Required)",
+				port->port_address.c_str());
+			port->port_tls_state = PORT_TLS_REFUSED;	// later reads on this port drop it without a second log line
+			return false;
+		}
+		port->port_tls_state = PORT_TLS_PLAIN;
+		return true;
+
+	case Tls::FIRST_TLS:
+	{
+		string err;
+		port->port_tls = Tls::serverStart(port->port_handle, conf, port->port_connect_timeout, err);
+		if (!port->port_tls)
+		{
+			gds__log("INET/tls_server: %s (client %s)", err.c_str(), port->port_address.c_str());
+			port->port_tls_state = PORT_TLS_REFUSED;
+			return false;
+		}
+		port->port_tls_state = PORT_TLS_ACTIVE;
+		return true;
+	}
+
+	default:	// nothing arrived in time, or the client went away
+		port->port_tls_state = PORT_TLS_REFUSED;
+		return false;
+	}
+}
+
+static TlsStep tls_server_step(rem_port* port)
+{
+/**************************************
+ *
+ *	t l s _ s e r v e r _ s t e p
+ *
+ **************************************
+ *
+ * Functional description
+ *	SuperServer, a new connection whose socket is readable: what tls_server() does, without ever waiting --
+ *	the first byte decides TLS or plain; a TLS handshake advances with whatever bytes have arrived.
+ *	TLS_STEP_READ = plain, read the packet now; TLS_STEP_CONTINUE = nothing to deliver yet (handshake in
+ *	progress, or done and op_connect not here yet), back to select; TLS_STEP_DROP = refuse the connection.
+ *
+ **************************************/
+	const RefPtr<const Config> conf(port->getPortConfig());
+	if (port->port_tls_state == PORT_TLS_UNDECIDED)
+	{
+		const int mode = conf->getTls();
+		if (mode == TLS_DISABLED)
+		{
+			port->port_tls_state = PORT_TLS_PLAIN;
+			return TLS_STEP_READ;
+		}
+		if (port->port_address.isEmpty())
+			get_peer_info(port);	// the client's address for the log lines below
+
+		switch (Tls::peekNow(port->port_handle))
+		{
+		case Tls::FIRST_PLAIN:
+			if (mode == TLS_REQUIRED)
+			{
+				gds__log("INET/tls_server: plain connection from %s refused (Tls = Required)",
+					port->port_address.c_str());
+				return TLS_STEP_DROP;
+			}
+			port->port_tls_state = PORT_TLS_PLAIN;
+			return TLS_STEP_READ;
+
+		case Tls::FIRST_TLS:
+		{
+			string err;
+			port->port_tls = Tls::serverBegin(port->port_handle, conf, err);
+			if (!port->port_tls)
+			{
+				gds__log("INET/tls_server: %s (client %s)", err.c_str(), port->port_address.c_str());
+				return TLS_STEP_DROP;
+			}
+			port->port_tls_state = PORT_TLS_HANDSHAKE;
+			break;
+		}
+
+		default:	// readable but nothing to peek: the client closed
+			return TLS_STEP_DROP;
+		}
+	}
+
+	string err;
+	switch (Tls::serverStep(port->port_tls, err))
+	{
+	case Tls::STEP_DONE:
+		port->port_tls_state = PORT_TLS_ACTIVE;
+		return TLS_STEP_CONTINUE;	// op_connect comes next, readable (or pending in the session) as it arrives
+
+	case Tls::STEP_WAIT:
+		return TLS_STEP_CONTINUE;
+
+	default:
+		gds__log("INET/tls_server: %s (client %s)", err.c_str(), port->port_address.c_str());
+		Tls::release(port->port_tls);	// nobody else uses the port yet; the socket closes with it
+		port->port_tls_state = PORT_TLS_PLAIN;
+		return TLS_STEP_DROP;
+	}
+}

@@ -111,6 +111,15 @@ TracePluginImpl::TracePluginImpl(IPluginBase* plugin,
 		if (logname.empty()) {
 			logname = DEFAULT_LOG_NAME;
 		}
+		// log_filename = syslog:<facility> -- the audit trail goes to syslog (Windows: the event log), not a file
+		string facility;
+		if (SyslogLogWriter::isSyslogName(logname.c_str(), facility))
+		{
+			logWriter = FB_NEW SyslogLogWriter(facility.c_str());
+			logWriter->addRef();
+		}
+		else
+		{
 
 		if (PathUtils::isRelative(logname))
 		{
@@ -121,6 +130,7 @@ TracePluginImpl::TracePluginImpl(IPluginBase* plugin,
 
 		logWriter = FB_NEW PluginLogWriter(logname.c_str(), config.max_log_size * 1024 * 1024);
 		logWriter->addRef();
+		}
 	}
 
 	// Compile filtering regular expressions

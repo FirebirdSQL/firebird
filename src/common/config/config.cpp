@@ -390,6 +390,24 @@ void Config::checkValues()
 		}
 	}
 
+	strVal = values[KEY_TLS].strVal;
+	if (strVal)
+	{
+		NoCaseString tlsMode(strVal);
+		if (tlsMode != "DISABLED" && tlsMode != "ENABLED" && tlsMode != "REQUIRED")
+		{
+			// user-provided value is invalid - fail to default
+			values[KEY_TLS] = defaults[KEY_TLS];
+		}
+	}
+
+	strVal = values[KEY_TLS_MIN_VERSION].strVal;
+	if (strVal && strcmp(strVal, "1.2") != 0 && strcmp(strVal, "1.3") != 0)
+	{
+		// user-provided value is invalid - fail to default (1.3)
+		values[KEY_TLS_MIN_VERSION] = defaults[KEY_TLS_MIN_VERSION];
+	}
+
 	strVal = values[KEY_SERVER_MODE].strVal;
 	if (strVal && !fb_utils::bootBuild())
 	{
@@ -722,6 +740,47 @@ int Config::getWireCrypt(WireCryptMode wcMode) const
 	}
 
 	return wcMode == WC_CLIENT ? WIRE_CRYPT_ENABLED : WIRE_CRYPT_REQUIRED;
+}
+
+int Config::getTls() const
+{
+	DECLARE_PER_DB_KEY(KEY_TLS);
+
+	const char* wt = getStr(key);
+	if (wt)
+	{
+		NoCaseString tlsMode(wt);
+		if (tlsMode == "ENABLED")
+			return TLS_ENABLED;
+		if (tlsMode == "REQUIRED")
+			return TLS_REQUIRED;
+	}
+
+	return TLS_DISABLED;
+}
+
+bool Config::getTlsClientCertificateRequired() const
+{
+	DECLARE_PER_DB_KEY(KEY_TLS_CLIENT_CERTIFICATE);
+
+	const char* v = getStr(key);
+	return v && NoCaseString(v) == "REQUIRED";
+}
+
+bool Config::getTlsCertificateUserMatch() const
+{
+	DECLARE_PER_DB_KEY(KEY_TLS_CERTIFICATE_USER);
+
+	const char* v = getStr(key);
+	return v && NoCaseString(v) == "MATCH";
+}
+
+bool Config::getTlsAllow12() const
+{
+	DECLARE_PER_DB_KEY(KEY_TLS_MIN_VERSION);
+
+	const char* v = getStr(key);
+	return v && strcmp(v, "1.2") == 0;
 }
 
 

@@ -327,3 +327,133 @@ void PluginLogWriter::onIdleTimer(TimerImpl*)
 	::close(m_fileHandle);
 	m_fileHandle = -1;
 }
+
+
+#ifdef WIN_NT
+#include <windows.h>
+#else
+#include <syslog.h>
+#endif
+
+namespace
+{
+#ifdef WIN_NT
+	const unsigned SYSLOG_PART = 16000;	// characters per event log entry (an entry's strings hold up to ~31,800)
+#else
+	const unsigned SYSLOG_PART = 1800;	// bytes of record text per syslog message (well under rsyslog's 8 KB default)
+#endif
+
+	// one record on one line: trailing line breaks dropped, its lines joined by " | ", tabs as spaces
+	string flatRecord(const void* buf, FB_SIZE_T size)
+	{
+		string text(static_cast<const char*>(buf), size);
+		while (text.hasData() && (text[text.length() - 1] == '\n' || text[text.length() - 1] == '\r'))
+			text.erase(text.length() - 1, 1);
+		string flat;
+		for (FB_SIZE_T i = 0; i < text.length(); ++i)
+		{
+			const char ch = text[i];
+			if (ch == '\r')
+				continue;
+			if (ch == '\n')
+				flat += " | ";
+			else if (ch == '\t')
+				flat += ' ';
+			else
+				flat += ch;
+		}
+		return flat;
+	}
+}
+
+bool SyslogLogWriter::isSyslogName(const char* logName, string& facility)
+{
+	const char* const PREFIX = "syslog:";
+	if (!logName || strncmp(logName, PREFIX, strlen(PREFIX)) != 0)
+		return false;
+	facility = logName + strlen(PREFIX);
+	facility.trim();
+	facility.lower();
+	return true;
+}
+
+#ifdef WIN_NT
+SyslogLogWriter::SyslogLogWriter(const char* /*facility*/)
+	: m_priority(0), m_eventSource(RegisterEventSourceA(NULL, "Firebird"))
+{
+}
+
+SyslogLogWriter::~SyslogLogWriter()
+{
+	if (m_eventSource)
+		DeregisterEventSource(static_cast<HANDLE>(m_eventSource));
+}
+
+FB_SIZE_T SyslogLogWriter::write(const void* buf, FB_SIZE_T size)
+{
+	if (!m_eventSource)
+		return size;
+	const string flat = flatRecord(buf, size);
+	const FB_SIZE_T parts = flat.isEmpty() ? 1 : (flat.length() + SYSLOG_PART - 1) / SYSLOG_PART;
+	for (FB_SIZE_T p = 0; p < parts; ++p)
+	{
+		string line;
+		if (parts == 1)
+			line.printf("Firebird audit: %s", flat.substr(p * SYSLOG_PART, SYSLOG_PART).c_str());
+		else
+			line.printf("Firebird audit [%u/%u]: %s", (unsigned) (p + 1), (unsigned) parts,
+				flat.substr(p * SYSLOG_PART, SYSLOG_PART).c_str());
+		const char* strings[1] = {line.c_str()};
+		ReportEventA(static_cast<HANDLE>(m_eventSource), EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 1, 0, strings, NULL);
+	}
+	return size;
+}
+#else
+SyslogLogWriter::SyslogLogWriter(const char* facility)
+	: m_eventSource(NULL)
+{
+	struct { const char* name; int value; } const FACILITIES[] = {
+		{"authpriv", LOG_AUTHPRIV}, {"auth", LOG_AUTH}, {"daemon", LOG_DAEMON}, {"user", LOG_USER},
+		{"local0", LOG_LOCAL0}, {"local1", LOG_LOCAL1}, {"local2", LOG_LOCAL2}, {"local3", LOG_LOCAL3},
+		{"local4", LOG_LOCAL4}, {"local5", LOG_LOCAL5}, {"local6", LOG_LOCAL6}, {"local7", LOG_LOCAL7}};
+	int f = LOG_AUTHPRIV;		// the default: security records belong in the protected authpriv log
+	for (const auto& x : FACILITIES)
+	{
+		if (strcmp(facility, x.name) == 0)
+			f = x.value;
+	}
+	m_priority = f | LOG_NOTICE;
+}
+
+SyslogLogWriter::~SyslogLogWriter()
+{
+}
+
+FB_SIZE_T SyslogLogWriter::write(const void* buf, FB_SIZE_T size)
+{
+	const string flat = flatRecord(buf, size);
+	const FB_SIZE_T parts = flat.isEmpty() ? 1 : (flat.length() + SYSLOG_PART - 1) / SYSLOG_PART;
+	for (FB_SIZE_T p = 0; p < parts; ++p)
+	{
+		const string piece = flat.substr(p * SYSLOG_PART, SYSLOG_PART);
+		if (parts == 1)
+			syslog(m_priority, "Firebird audit: %s", piece.c_str());
+		else
+			syslog(m_priority, "Firebird audit [%u/%u]: %s", (unsigned) (p + 1), (unsigned) parts, piece.c_str());
+	}
+	return size;
+}
+#endif
+
+FB_SIZE_T SyslogLogWriter::write_s(CheckStatusWrapper* status, const void* buf, unsigned size)
+{
+	try
+	{
+		return write(buf, size);
+	}
+	catch (Exception& ex)
+	{
+		ex.stuffException(status);
+	}
+	return 0;
+}

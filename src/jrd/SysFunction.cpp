@@ -396,6 +396,10 @@ constexpr char
 	WIRE_COMPRESSED_NAME[] = "WIRE_COMPRESSED",
 	WIRE_ENCRYPTED_NAME[] = "WIRE_ENCRYPTED",
 	WIRE_CRYPT_PLUGIN_NAME[] = "WIRE_CRYPT_PLUGIN",
+	WIRE_TLS_NAME[] = "WIRE_TLS",
+	WIRE_TLS_SUBJECT_NAME[] = "WIRE_TLS_SUBJECT",
+	WIRE_TLS_ISSUER_NAME[] = "WIRE_TLS_ISSUER",
+	WIRE_TLS_SERIAL_NAME[] = "WIRE_TLS_SERIAL",
 	CLIENT_ADDRESS_NAME[] = "CLIENT_ADDRESS",
 	CLIENT_HOST_NAME[] = "CLIENT_HOST",
 	CLIENT_OS_USER_NAME[] = "CLIENT_OS_USER",
@@ -4691,6 +4695,23 @@ dsc* evlGetContext(thread_db* tdbb, const SysFunction*, const NestValueArray& ar
 				return NULL;
 
 			resultStr = (attachment->att_remote_flags & isc_dpb_addr_flag_conn_encrypted) ? TRUE_VALUE : FALSE_VALUE;
+		}
+		else if (nameStr == WIRE_TLS_NAME)
+		{
+			if (attachment->att_network_protocol.isEmpty())
+				return NULL;
+
+			resultStr = (attachment->att_remote_flags & isc_dpb_addr_flag_conn_tls) ? TRUE_VALUE : FALSE_VALUE;
+		}
+		else if (nameStr == WIRE_TLS_SUBJECT_NAME || nameStr == WIRE_TLS_ISSUER_NAME || nameStr == WIRE_TLS_SERIAL_NAME)
+		{
+			// the verified client certificate of this connection (NULL = none)
+			const string& v = nameStr == WIRE_TLS_SUBJECT_NAME ? attachment->att_tls_subject :
+				nameStr == WIRE_TLS_ISSUER_NAME ? attachment->att_tls_issuer : attachment->att_tls_serial;
+			if (v.isEmpty())
+				return NULL;
+
+			resultStr = v;
 		}
 		else if (nameStr == WIRE_CRYPT_PLUGIN_NAME)
 		{

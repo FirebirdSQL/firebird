@@ -1,0 +1,191 @@
+  TLS under the wire protocol (Tls).
+
+
+Description:
+
+  The feature carries the Firebird remote protocol inside a TLS session (OpenSSL 3), between
+the client library and the server, and on the auxiliary (event) channel. It is an alternative
+to WireCrypt (Arc4 / ChaCha after SRP) for sites that must use standard, approved cryptography
+(TLS 1.3, optionally 1.2, with AES-GCM and ECDHE on the NIST curves), authenticate the server with an X.509
+certificate, and optionally authenticate the client with a certificate as well.
+
+  The feature is off by default. With Tls = Disabled on both sides nothing changes: the
+same bytes go over the wire as before, and an unchanged client or server interoperates
+exactly as it does today.
+
+  Tls and WireCrypt are independent. With TLS, WireCrypt may be Disabled; if both are on,
+the wire-crypt layer runs inside the TLS session.
+
+
+How it works:
+
+- Client: when Tls is Enabled or Required, the client starts a TLS handshake right after
+  the TCP connect, before op_connect. Enabled falls back to a plain connection if the server
+  does not answer TLS; Required never falls back (the connection fails and the status vector
+  says why).
+- Server: one port serves both kinds of client. The first byte a new connection sends tells
+  them apart: 0x16 (a TLS ClientHello) starts a TLS session, anything else is the plain
+  protocol (op_connect). With Required, plain connections are refused and logged once per
+  connection with the client's address.
+- The server handshake is non-blocking: a slow or silent client cannot stall the listener.
+- The auxiliary (event) channel uses TLS exactly when the main connection does.
+- The connection's version string shows T among its options for a TLS connection, after C (wire crypt)
+  and Z (compression), e.g. "WI-V6.0.0.xxxx Firebird 6.0/tcp (host)/P20:T" (isql SHOW VERSION,
+  isc_info_firebird_version).
+- Out-of-band data is never used on a TLS connection; select loops treat data already
+  buffered inside the TLS layer as readable.
+- Writes to a closed peer return an error (MSG_NOSIGNAL), as on plain connections; they never
+  raise SIGPIPE.
+- Windows: XNET (local shared memory) is unchanged and does not carry TLS. Tls applies to
+  TCP connections only, so a local XNET client is not asked for TLS or a client certificate,
+  whatever Tls says. A server that must accept TLS connections only is started with -i
+  (TCP only); without -i or -x it listens on both, as before.
+
+
+Settings (firebird.conf; the per-connection ones may also be given in databases.conf or in
+the isc_dpb_config / isc_spb_config parameter):
+
+  Tls = Disabled | Enabled | Required                default Disabled, per connection
+
+      Server  Disabled  plain connections only (unchanged behaviour)
+              Enabled   TLS and plain clients on the same port
+              Required  TLS clients only; plain connections are refused and logged
+      Client  Disabled  plain
+              Enabled   TLS; plain if the server does not answer TLS
+              Required  TLS or no connection
+
+  TlsCertificateFile = <file>                             per connection
+      The certificate chain (PEM) this side presents. Required on a server with Tls
+      Enabled or Required. Optional on a client (a client certificate). On a client, %u is
+      replaced with the login in lower case, so one configuration can serve several logins,
+      each with its own certificate. A client presents the certificate only when its extended
+      key usage allows client authentication: a server's outgoing connections (EXECUTE
+      STATEMENT ON EXTERNAL), which read the server's firebird.conf, never present a
+      server-only certificate.
+
+  TlsKeyFile = <file>                                     per connection
+      The private key (PEM) of TlsCertificateFile. When not set, the key is read from
+      TlsCertificateFile itself. %u as above.
+
+  TlsCaFile = <file>                                      per connection
+      The certificate authorities (PEM bundle) this side trusts.
+      Client: when set, the server certificate must chain to one of them and must name the
+      host given in the connection string; when not set, the connection is encrypted but the
+      server is not verified.
+      Server: when set, a client certificate is verified against them when the client sends
+      one.
+
+  TlsClientCertificate = Optional | Required              server, default Optional
+      Required: a client without a certificate from the authorities in TlsCaFile cannot
+      connect; each refusal is logged with the client's address. Needs TlsCaFile.
+
+  TlsCrlFile = <file>
+      Certificate revocation lists (PEM, one or more) for the authorities in TlsCaFile. When
+      set, every certificate in the peer's chain must have a current list from its issuer,
+      and a revoked certificate is refused.
+
+  TlsCertificateUser = Any | Match                        per database, default Any
+      Match: a network login (databases and the services manager) must come with a client
+      certificate whose Common Name is the user name (compared after user mapping). A password
+      alone, or another user's certificate, is refused and the refusal is written to
+      firebird.log. The services manager's own attachments (for example an encrypted backup)
+      carry the certificate user and are not refused. Local (embedded) connections are not
+      checked.
+
+  TlsMinVersion = 1.3 | 1.2                               default 1.3
+      The oldest TLS version accepted, on both sides. 1.2 adds TLS 1.2 for peers without TLS
+      1.3 (for example older Windows), with the same ECDHE / AES-GCM limits. A peer that offers
+      only an older version is refused, and the reason names this setting.
+
+  The certificate, key, CA and CRL files are read again when they change: the next connection
+uses the new files, without a restart. Certificate files are read through OpenSSL BIOs (no C
+FILE*), so the Windows client DLL needs no OPENSSL_Applink.
+
+
+Cryptography:
+
+  TLS 1.3: TLS_AES_256_GCM_SHA384, TLS_AES_128_GCM_SHA256.
+  TLS 1.2 (only with TlsMinVersion = 1.2): ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-RSA-AES256-GCM-SHA384.
+  Key agreement: P-384, P-256. Nothing older than TLS 1.2 is ever offered or accepted.
+
+  Handshake cost: a full TLS 1.3 handshake takes one round trip. Session resumption is on: the
+client keeps the last session per server (and per TLS settings) and offers it on the next
+connection, which then skips the certificate exchange but still agrees a fresh ECDHE key
+(psk_dhe_ke; key exchange without ECDHE is not allowed). The server issues one ticket per
+handshake, valid 10 minutes -- the longest time a session made before a certificate was
+revoked can be resumed. A session is used once, a connection that ended without close_notify
+leaves no resumable session, and the client forgets all sessions when its certificate, CA or
+CRL files change. 0-RTT early data is never sent or accepted: it can be replayed.
+
+  Every TLS context is created in a private OpenSSL library context. When the file
+ssl/firebird-openssl.cnf exists in the Firebird configuration directory (the name is provisional),
+it is loaded into that context -- for example the FIPS provider with
+default_properties = fips=yes -- so server and client use the configured provider without the
+OPENSSL_CONF variable, and the host program's own use of OpenSSL is not affected. A
+configuration that fails to load refuses TLS; there is no fallback. Without that file the
+default library context applies (on Red Hat Enterprise Linux, the platform's FIPS mode).
+
+  For FIPS 140-3 operation configure only the FIPS provider for both server and client. The
+feature uses a validated module; the feature itself is not a validated module.
+
+
+The client certificate in SQL:
+
+  RDB$GET_CONTEXT('SYSTEM', <name>), see README.context_variables2:
+
+  WIRE_TLS            'TRUE' / 'FALSE'; NULL for local connections
+  WIRE_TLS_SUBJECT    subject of the verified client certificate (RFC 2253, "CN=ALICE,O=Site")
+  WIRE_TLS_ISSUER     its issuer
+  WIRE_TLS_SERIAL     its serial number
+
+  The values are set by the server only (DPB / SPB tags isc_dpb_tls_subject, _issuer,
+_serial, _user, 240-243, and the same isc_spb_ tags); copies of those tags sent by a client
+are removed. Triggers can record them for audit.
+
+
+Compatibility (old = Firebird without this feature; new = with it):
+
+                                  old server    new server   new server   new server
+                                                Disabled     Enabled      Required
+  old client                      plain         plain        plain        refused
+  new client, Tls Disabled    plain         plain        plain        refused
+  new client, Tls Enabled     plain         plain        TLS          TLS
+  new client, Tls Required    refused       refused      TLS          TLS
+
+  "refused" means the connection fails with an error that names the reason; a refusal on a
+Required server is logged with the client's address. All 18 combinations, including the
+exact refusal texts, are covered by an automated test.
+
+
+Example (server with TLS required and client certificates bound to logins):
+
+  firebird.conf on the server:
+    Tls = Required
+    TlsCertificateFile = /opt/firebird/tls/server.pem
+    TlsKeyFile = /opt/firebird/tls/server.key
+    TlsCaFile = /opt/firebird/tls/ca.pem
+    TlsCrlFile = /opt/firebird/tls/ca.crl
+    TlsClientCertificate = Required
+    TlsCertificateUser = Match
+
+  firebird.conf on the client:
+    Tls = Required
+    TlsCaFile = /etc/firebird/tls/ca.pem
+    TlsCertificateFile = /etc/firebird/tls/users/%u.pem
+    TlsKeyFile = /etc/firebird/tls/users/%u.key
+
+  The server certificate must name the host the clients connect to (subjectAltName). Each
+user certificate has the user name as its Common Name (SYSDBA's is SYSDBA) and the
+clientAuth extended key usage.
+
+  Check from a session:
+    select rdb$get_context('SYSTEM', 'WIRE_TLS'),
+           rdb$get_context('SYSTEM', 'WIRE_TLS_SUBJECT')
+      from rdb$database;
+
+
+Limitations:
+
+- XNET (Windows local protocol) cannot carry TLS and is not affected by Tls; use -i to
+  accept TCP (and so TLS) connections only.
+- The TLS layer needs OpenSSL 3.0 or later on both sides.
