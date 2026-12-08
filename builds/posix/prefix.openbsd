@@ -10,6 +10,9 @@ endif
 
 %/CRC32C.o: CXXFLAGS += -msse4.2
 
+# Use the test executable's allocator for C++ library code called by Boost.Test.
+TEST_CXX_LIBS = -nostdlib++ -Wl,-Bstatic -lc++ -lc++abi -Wl,-Bdynamic
+
 # Use the configured GNU libtool, not OpenBSD's unrelated /usr/bin/libtool.
 export LIBTOOL=$(ROOT)/libtool
 
