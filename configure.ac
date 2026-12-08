@@ -938,10 +938,21 @@ dnl is LINKED: libssl / libcrypto 3 are loaded at run time on the first TLS conn
 dnl without TLS (a TLS connection is refused with the reason; plain connections are unchanged).
 dnl The Tls tests make their own certificates with OpenSSL, so the test program links libssl / libcrypto. Not in a
 dnl cross build: the headers found are the build host's, and the target (Android) has no OpenSSL to link against.
+dnl --with-openssl=DIR: OpenSSL 3 outside the compiler's default paths (e.g. Homebrew on Apple silicon:
+dnl --with-openssl=$(brew --prefix openssl@3)). The include directory goes to CXXFLAGS too, because the build compiles
+dnl with CXXFLAGS and not CPPFLAGS: a header found only through CPPFLAGS would pass this check and then not compile.
 TLS_TEST_LIBS=
-AC_CHECK_HEADERS(openssl/ssl.h,,AC_MSG_WARN(OpenSSL 3 headers not found - building without Tls (install the development OpenSSL 3 package for TLS)))
+TLS_TEST_LIBDIR=
+AC_ARG_WITH(openssl,
+  [  --with-openssl=DIR      OpenSSL 3 in DIR (DIR/include, DIR/lib) for Tls, when not in the default paths],
+  [if test "x$withval" != "xyes" && test "x$withval" != "xno"; then
+	CPPFLAGS="$CPPFLAGS -I$withval/include"
+	CXXFLAGS="$CXXFLAGS -I$withval/include"
+	TLS_TEST_LIBDIR="-L$withval/lib"
+  fi])
+AC_CHECK_HEADERS(openssl/ssl.h,,AC_MSG_WARN(OpenSSL 3 headers not found - building without Tls (install the development OpenSSL 3 package, or --with-openssl=DIR)))
 if test "x$ac_cv_header_openssl_ssl_h" = "xyes" && test "$IS_CROSS" = "N"; then
-	TLS_TEST_LIBS="-lssl -lcrypto"
+	TLS_TEST_LIBS="$TLS_TEST_LIBDIR -lssl -lcrypto"
 	AC_DEFINE(HAVE_TLS_TESTS, 1, [Define this if the Tls tests are built (OpenSSL headers found, not a cross build)])
 fi
 AC_SUBST(TLS_TEST_LIBS)

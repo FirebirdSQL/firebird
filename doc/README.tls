@@ -192,3 +192,7 @@ Limitations:
   It is loaded at run time by its standard name (libcrypto.so.3 / libssl.so.3,
   libcrypto-3-x64.dll / libssl-3-x64.dll); on macOS, which ships no OpenSSL 3, also from
   /opt/homebrew/lib, /usr/local/lib and /opt/local/lib (Homebrew, MacPorts).
+- Building with TLS needs only the OpenSSL 3 headers (nothing links OpenSSL). configure and
+  CMake look in the default paths; for another place use ./configure --with-openssl=DIR
+  (e.g. --with-openssl=$(brew --prefix openssl@3)). Without the headers Firebird builds
+  without TLS.
