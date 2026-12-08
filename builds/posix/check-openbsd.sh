@@ -60,7 +60,7 @@ export CMAKE_POLICY_VERSION_MINIMUM=3.5
 	aclocal --version
 	pkg_info
 	df -h .
-	swapctl -sk
+	swapctl -sk || :
 	ulimit -a
 	if [ -f OPENBSD-SNAPSHOT.txt ]; then
 		cat OPENBSD-SNAPSHOT.txt
@@ -81,7 +81,9 @@ run()
 		printf '%s: OK\n' "$fb_step"
 	else
 		fb_rc=$?
-		tail -n 60 "$fb_check/$fb_step.log"
+		fb_log="$fb_check/$fb_step.log"
+		grep -m 5 -B 2 -A 4 -E 'error:|CMake Error|undefined (symbol|reference)' "$fb_log" || :
+		tail -n 30 "$fb_log"
 		fail "$fb_step failed (status $fb_rc). Logs: $fb_check"
 	fi
 }
