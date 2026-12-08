@@ -3999,7 +3999,10 @@ dsc* evlRsaSign(thread_db* tdbb, const SysFunction* function, const NestValueArr
 	{
 		saltLength = MOV_get_long(tdbb, dscs[RSA_SIGN_ARG_SALTLEN], 0);
 		if (saltLength < 0 || saltLength > getMaxSaltlen(hash, &rsaKey))
+		{
+			rsa_free(&rsaKey);
 			status_exception::raise(Arg::Gds(isc_arith_except) << Arg::Gds(isc_numeric_out_of_range));
+		}
 	}
 
 	unsigned long signLen = 1024;
@@ -4071,7 +4074,10 @@ dsc* evlRsaVerify(thread_db* tdbb, const SysFunction* function, const NestValueA
 	{
 		saltLength = MOV_get_long(tdbb, dscs[RSA_VERIFY_ARG_SALTLEN], 0);
 		if (saltLength < 0 || saltLength > getMaxSaltlen(hash, &rsaKey))
+		{
+			rsa_free(&rsaKey);
 			status_exception::raise(Arg::Gds(isc_arith_except) << Arg::Gds(isc_numeric_out_of_range));
+		}
 	}
 
 	int state = 0;
