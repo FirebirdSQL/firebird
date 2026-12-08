@@ -1062,8 +1062,9 @@ rem_port* INET_connect(const TEXT* name,
 		inet_error(true, port, "listen", isc_net_connect_listen_err, 0);
 	}
 
+	const char* const bindAddress = !packet ? portConfig->getRemoteBindAddress() : nullptr;
 	if ((!name || !name[0]) && !packet)
-		name = portConfig->getRemoteBindAddress();
+		name = bindAddress;
 
 #ifdef HAVE_AF_UNIX_SUPPORT
 	if (af == AF_UNIX)
@@ -1074,7 +1075,7 @@ rem_port* INET_connect(const TEXT* name,
 	if (explicitTcpPort && name[0] == '/')
 	{
 		protocol = name + 1;
-		name = portConfig->getRemoteBindAddress();
+		name = bindAddress;
 	}
 
 	if (name)
