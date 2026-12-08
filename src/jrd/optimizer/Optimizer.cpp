@@ -1331,9 +1331,10 @@ void Optimizer::compileRelation(StreamType stream)
 
 		// if index stats is empty, update it for non-empty and not too big system relations
 
+		const ULONG dataPages = relPages->getDataPages();
 		const bool updateStats = (relation()->isSystem() && idxList.hasData() &&
 			!tdbb->getDatabase()->readOnly() &&
-			(relPages->rel_data_pages > 0) && (relPages->rel_data_pages < 100));
+			(dataPages > 0) && (dataPages < 100));
 
 		if (updateStats)
 		{

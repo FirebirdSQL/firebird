@@ -277,6 +277,9 @@
     <ClCompile Include="..\..\..\src\jrd\tests\RecordNumberTest.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\..\src\jrd\tests\RelationPagesTest.cpp" />
+  </ItemGroup>
+  <ItemGroup>
     <ClCompile Include="..\..\..\src\jrd\tests\TimeZoneUtilTest.cpp" />
   </ItemGroup>
   <ItemGroup>
