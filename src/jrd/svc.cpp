@@ -2076,8 +2076,7 @@ void Service::start(USHORT spb_length, const UCHAR* spb_data)
 		if (svc_sql_role.hasData())
 		{
 			string auth = "-role ";
-			auth += svc_sql_role;
-			auth += ' ';
+			addStringWithSvcTrmntr(svc_sql_role, auth);
 			svc_switches = auth + svc_switches;
 		}
 	}
