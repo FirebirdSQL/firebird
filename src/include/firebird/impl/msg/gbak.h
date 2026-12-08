@@ -406,3 +406,5 @@ FB_IMPL_MSG_SYMBOL(GBAK, 407, gbak_missing_prl_wrks, "parallel workers parameter
 FB_IMPL_MSG_SYMBOL(GBAK, 408, gbak_inv_prl_wrks, "expected parallel workers, encountered \"@1\"")
 FB_IMPL_MSG_NO_SYMBOL(GBAK, 409, "    @1D(IRECT_IO)          direct IO for backup file(s)")
 FB_IMPL_MSG_NO_SYMBOL(GBAK, 410, "use up to @1 parallel workers")
+// codes 411 to 442 used in v6
+FB_IMPL_MSG_NO_SYMBOL(GBAK, 443, "Relation @1 was unexpectedly dropped and will be skipped")
