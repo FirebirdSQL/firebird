@@ -44,7 +44,8 @@ Expression indices
          LAG(X, D); CAST(D AS VARCHAR(n)) or D || '' keeps it exact);
        - CURRENT_DATE, CURRENT_TIME[STAMP], LOCALTIME[STAMP], CURRENT_USER, CURRENT_ROLE,
          CURRENT_SCHEMA, CURRENT_CONNECTION, RDB$GET_CONTEXT, GEN_UUID, RAND, RSA_ENCRYPT,
-         RSA_SIGN_HASH or a sequence, a DECFLOAT window frame offset, and a TIME turned into
+         RSA_SIGN_HASH or a sequence, a DECFLOAT window frame offset or FIRST/SKIP count, text UNLIST converts into such a
+         type, and a TIME turned into
          or compared with a TIMESTAMP
          (it takes today's date).
        The same holds for an argument converted to a stored function's or procedure's parameter

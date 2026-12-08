@@ -3378,6 +3378,19 @@ void WindowSourceNode::findDependentFromStreams(const CompilerScratch* csb,
 
 const char* RseNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 {
+	// A DECFLOAT row count is rounded in the session's mode.
+	for (const auto count : {rse_first.getObject(), rse_skip.getObject()})
+	{
+		if (count)
+		{
+			dsc desc;
+			count->getDesc(tdbb, csb, &desc);
+
+			if (desc.isDecFloat())
+				return "SET DECFLOAT ROUND";
+		}
+	}
+
 	ExprNode* const parts[] = {rse_first, rse_skip, rse_boolean};
 
 	for (const auto part : parts)
@@ -4706,7 +4719,28 @@ TableValueFunctionSourceNode* TableValueFunctionSourceNode::parseFunction(thread
 
 const char* TableValueFunctionSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 {
-	return inputList ? inputList->sessionDependency(tdbb, csb) : nullptr;
+	if (!inputList)
+		return nullptr;
+
+	if (const auto dependency = inputList->childrenSessionDependency(tdbb, csb, false))
+		return dependency;
+
+	// UNLIST moves each piece of its input into the RETURNING type in the session's settings.
+	const Format* const format = m_csbTableValueFun ? m_csbTableValueFun->recordFormat : nullptr;
+
+	if (format && inputList->items.hasData() && inputList->items[0])
+	{
+		dsc from;
+		inputList->items[0]->getDesc(tdbb, csb, &from);
+
+		for (const auto& to : format->fmt_desc)
+		{
+			if (const auto dependency = ExprNode::conversionSessionDependency(from, to))
+				return dependency;
+		}
+	}
+
+	return nullptr;
 }
 
 Firebird::string TableValueFunctionSourceNode::internalPrint(NodePrinter& printer) const
