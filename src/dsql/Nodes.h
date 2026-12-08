@@ -821,6 +821,9 @@ public:
 	const char* childrenSessionDependency(thread_db* tdbb, CompilerScratch* csb, bool checkConversions,
 		bool compares = false);
 
+	// What converting a value of one type to another takes from the session, if anything.
+	static const char* conversionSessionDependency(const dsc& from, const dsc& to);
+
 	ULONG impureOffset;
 	USHORT nodFlags;
 };

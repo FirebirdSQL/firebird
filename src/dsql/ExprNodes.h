@@ -867,6 +867,7 @@ public:
 		return isChildrenConstant();
 	}
 
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc) override;
 	ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override;
 	bool dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const override;
@@ -2378,6 +2379,7 @@ public:
 		return false;
 	}
 
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc) override;
 	ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override;
 	bool dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const override;

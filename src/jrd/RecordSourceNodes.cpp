@@ -1692,8 +1692,31 @@ ProcedureSourceNode* ProcedureSourceNode::parse(thread_db* tdbb, CompilerScratch
 
 const char* ProcedureSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 {
-	// The procedure body isn't checked, like a stored function's; its inputs are.
-	return inputSources ? inputSources->sessionDependency(tdbb, csb) : nullptr;
+	// The procedure body isn't checked, like a stored function's; its inputs are, and so is their
+	// conversion to the parameters' types.
+	if (!inputSources)
+		return nullptr;
+
+	if (const auto dependency = inputSources->childrenSessionDependency(tdbb, csb, false))
+		return dependency;
+
+	if (inputTargets && inputTargets->items.getCount() == inputSources->items.getCount())
+	{
+		for (FB_SIZE_T i = 0; i < inputSources->items.getCount(); ++i)
+		{
+			if (!inputSources->items[i] || !inputTargets->items[i])
+				continue;
+
+			dsc from, to;
+			inputSources->items[i]->getDesc(tdbb, csb, &from);
+			inputTargets->items[i]->getDesc(tdbb, csb, &to);
+
+			if (const auto dependency = ExprNode::conversionSessionDependency(from, to))
+				return dependency;
+		}
+	}
+
+	return nullptr;
 }
 
 string ProcedureSourceNode::internalPrint(NodePrinter& printer) const
@@ -2899,6 +2922,13 @@ const char* WindowSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch
 		if (window.map)
 		{
 			if (const auto dependency = sessionDependencyOf(tdbb, csb, window.map->sourceList))
+				return dependency;
+		}
+
+		// The frame bounds (ROWS BETWEEN <value> PRECEDING ...).
+		if (window.frameExtent)
+		{
+			if (const auto dependency = window.frameExtent->sessionDependency(tdbb, csb))
 				return dependency;
 		}
 	}

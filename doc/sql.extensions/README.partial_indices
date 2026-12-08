@@ -42,6 +42,7 @@ Partial indices
     3. Since Firebird 6, the search condition must give the same result in every session
        (see #9420): CREATE INDEX refuses a condition that uses CURRENT_DATE, CURRENT_TIMESTAMP
        and the like, or depends on the session time zone or DECFLOAT rounding, as described in
-       README.expression_indices. A subquery in the condition is checked the same way.
-       Existing indices, and indices restored by gbak, are not checked.
+       README.expression_indices. A subquery in the condition is checked the same way, and so
+       are the indices ALTER COLUMN ... TYPE, ALTER COLUMN ... COMPUTED BY and ALTER DOMAIN ...
+       TYPE rebuild. Existing indices, and indices restored by gbak, are not checked.
 

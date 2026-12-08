@@ -128,14 +128,28 @@ AggNode* AggNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 const char* AggNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 {
-	// AVG and SUM of DECFLOAT values round with the session's DECFLOAT settings.
+	// An aggregate computing a DECFLOAT (AVG, SUM, the statistical ones, PERCENTILE_CONT) rounds with
+	// the session's DECFLOAT settings. Only those returning one of their input values don't.
 	dsc desc;
 	getDesc(tdbb, csb, &desc);
 
-	if (desc.isDecFloat() && (strcmp(aggInfo.name, "AVG") == 0 || strcmp(aggInfo.name, "SUM") == 0))
-		return "SET DECFLOAT ROUND";
+	if (desc.isDecFloat())
+	{
+		bool picks = false;
 
-	return ExprNode::sessionDependency(tdbb, csb);
+		for (const auto name : {"MIN", "MAX", "ANY_VALUE", "PERCENTILE_DISC", "FIRST_VALUE", "LAST_VALUE",
+				"NTH_VALUE", "LAG", "LEAD"})
+		{
+			if (strcmp(aggInfo.name, name) == 0)
+				picks = true;
+		}
+
+		if (!picks)
+			return "SET DECFLOAT ROUND";
+	}
+
+	// An aggregate doesn't mix its arguments with each other; each is walked on its own.
+	return childrenSessionDependency(tdbb, csb, false);
 }
 
 string AggNode::internalPrint(NodePrinter& printer) const

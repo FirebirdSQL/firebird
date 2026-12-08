@@ -506,14 +506,45 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 	if ((withDecFloat && roundsToDecFloat) || (withDec64 && roundsToDec64))
 		return "SET DECFLOAT ROUND";
 
-	// A DECFLOAT turned into an integer or a date/time value is rounded on the way.
+	// A DECFLOAT used by a node that doesn't return one is rounded on the way: into an integer, a date,
+	// or a length, position or scale. The nodes that only turn it into text opt out.
 	if (withDecFloat && getKind() == KIND_VALUE)
 	{
 		dsc desc;
 		static_cast<ValueExprNode*>(this)->getDesc(tdbb, csb, &desc);
 
-		if (desc.isExact() || desc.isDateTime())
+		if (!desc.isDecFloat())
 			return "SET DECFLOAT ROUND";
+	}
+
+	return nullptr;
+}
+
+const char* ExprNode::conversionSessionDependency(const dsc& from, const dsc& to)
+{
+	const bool fromText = from.isText() || (from.isBlob() && from.getBlobSubType() == isc_blob_text);
+
+	// Between a type with a time zone and a date/time type without one, or from text to a type with
+	// a time zone, the conversion uses the session time zone.
+	if ((from.isDateTimeTz() && to.isDateTime() && !to.isDateTimeTz()) ||
+		(to.isDateTimeTz() && ((from.isDateTime() && !from.isDateTimeTz()) || fromText)))
+	{
+		return "SET TIME ZONE";
+	}
+
+	// A time turned into a timestamp takes today's date.
+	if (from.isTime() && to.isTimeStamp())
+		return "CURRENT_DATE";
+
+	// Rounding out of a DECFLOAT, or into one, follows the session's DECFLOAT settings.
+	if (from.isDecFloat() && !to.isText() && !(to.isDecFloat() && to.dsc_dtype >= from.dsc_dtype))
+		return "SET DECFLOAT ROUND";
+
+	if (to.isDecFloat() && !from.isDecFloat() &&
+		(fromText || from.dsc_dtype == dtype_int128 ||
+		 ((from.isApprox() || from.dsc_dtype == dtype_int64) && to.dsc_dtype == dtype_dec64)))
+	{
+		return "SET DECFLOAT ROUND";
 	}
 
 	return nullptr;
@@ -3682,29 +3713,12 @@ const char* CastNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 {
 	dsc from;
 	source->getDesc(tdbb, csb, &from);
-	const dsc& to = castDesc;
-	const bool fromText = from.isText() || (from.isBlob() && from.getBlobSubType() == isc_blob_text);
 
-	// Between a type with a time zone and a date/time type without one, or from text to a type with
-	// a time zone, the conversion uses the session time zone.
-	if ((from.isDateTimeTz() && to.isDateTime() && !to.isDateTimeTz()) ||
-		(to.isDateTimeTz() && ((from.isDateTime() && !from.isDateTimeTz()) || fromText)))
-	{
-		return "SET TIME ZONE";
-	}
+	if (const auto dependency = conversionSessionDependency(from, castDesc))
+		return dependency;
 
-	// Rounding out of a DECFLOAT, or into one, follows the session's DECFLOAT settings.
-	if (from.isDecFloat() && !to.isText() && !(to.isDecFloat() && to.dsc_dtype >= from.dsc_dtype))
-		return "SET DECFLOAT ROUND";
-
-	if (to.isDecFloat() && !from.isDecFloat() &&
-		(fromText || from.dsc_dtype == dtype_int128 ||
-		 ((from.isApprox() || from.dsc_dtype == dtype_int64) && to.dsc_dtype == dtype_dec64)))
-	{
-		return "SET DECFLOAT ROUND";
-	}
-
-	return ExprNode::sessionDependency(tdbb, csb);
+	// The conversion is judged above; the source is still walked.
+	return childrenSessionDependency(tdbb, csb, false);
 }
 
 string CastNode::internalPrint(NodePrinter& printer) const
@@ -5048,7 +5062,8 @@ const char* DecodeNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 	if (const auto dependency = test->sessionDependency(tdbb, csb))
 		return dependency;
 
-	if (const auto dependency = conditions->childrenSessionDependency(tdbb, csb, true, true))
+	// Each condition is compared with the test only (the pairs below), not with the others.
+	if (const auto dependency = conditions->childrenSessionDependency(tdbb, csb, false))
 		return dependency;
 
 	dsc testDesc;
@@ -5876,6 +5891,22 @@ void ExtractNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	}
 
 	desc->setNullable(desc1.isNullable());
+}
+
+const char* ExtractNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// The time zone of a value without one is the session's.
+	if (blrSubOp == blr_extract_timezone_hour || blrSubOp == blr_extract_timezone_minute ||
+		blrSubOp == blr_extract_timezone_name)
+	{
+		dsc desc;
+		arg->getDesc(tdbb, csb, &desc);
+
+		if (!desc.isDateTimeTz())
+			return "SET TIME ZONE";
+	}
+
+	return ExprNode::sessionDependency(tdbb, csb);
 }
 
 void ExtractNode::getDesc(thread_db* /*tdbb*/, CompilerScratch* /*csb*/, dsc* desc)
@@ -12748,6 +12779,10 @@ const char* SysFuncCallNode::sessionDependency(thread_db* tdbb, CompilerScratch*
 	if (!function->isDeterministic() || !function->isConstant())
 		return function->name;
 
+	// RSA_ENCRYPT and RSA_SIGN_HASH pad with random bytes, though they're flagged deterministic.
+	if (strcmp(function->name, "RSA_ENCRYPT") == 0 || strcmp(function->name, "RSA_SIGN_HASH") == 0)
+		return function->name;
+
 	// ROUND and QUANTIZE round a DECFLOAT with the session's rounding mode, and so do the math
 	// functions returning one. ABS, SIGN, CEIL, FLOOR, TRUNC and the choosing functions don't round.
 	const auto named = [this](std::initializer_list<const char*> names)
@@ -13943,6 +13978,32 @@ ValueExprNode* UdfCallNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 	}
 
 	return this;
+}
+
+const char* UdfCallNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// The function body isn't checked (only its DETERMINISTIC flag is, as before), but each argument
+	// is converted to its parameter's type in the session.
+	const Function* const func = function(tdbb);
+
+	if (func && func->isDefined() && !func->fun_entrypoint && func->getInputFormat() && args)
+	{
+		const auto& fmtDesc = func->getInputFormat()->fmt_desc;
+
+		for (FB_SIZE_T i = 0; i < args->items.getCount() && i * 2 < fmtDesc.getCount(); ++i)
+		{
+			if (!args->items[i])
+				continue;
+
+			dsc desc;
+			args->items[i]->getDesc(tdbb, csb, &desc);
+
+			if (const auto dependency = conversionSessionDependency(desc, fmtDesc[i * 2]))
+				return dependency;
+		}
+	}
+
+	return childrenSessionDependency(tdbb, csb, false);
 }
 
 dsc* UdfCallNode::execute(thread_db* tdbb, Request* request) const
