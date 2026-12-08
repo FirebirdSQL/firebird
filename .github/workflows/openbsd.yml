@@ -29,7 +29,7 @@ jobs:
 
       - name: Install build dependencies
         shell: cpa.sh {0}
-        run: sudo pkg_add -I autoconf%2.72 automake%1.18 cmake gcc-libs gettext-tools gmake icu4c libiconv libtool unzip
+        run: sudo pkg_add -I autoconf%2.72 automake%1.18 cmake gcc-libs gettext-tools gmake icu4c libiconv libtool unzip--
 
       - name: Build, test and check staged installation
         shell: cpa.sh {0}
