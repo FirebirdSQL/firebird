@@ -184,6 +184,7 @@ USHORT	get_view_base_relation_count(BurpGlobals* tdgbl, const QualifiedMetaStrin
 void	store_blr_gen_id(BurpGlobals* tdgbl, const QualifiedMetaString& gen_name, SINT64 value, SINT64 initial_value,
 	const ISC_QUAD* gen_desc, const char* secclass, const char* ownername, fb_sysflag sysFlag,
 	SLONG increment);
+void	store_computed_placeholder(BurpGlobals* tdgbl, ISC_QUAD&);
 void	update_global_field(BurpGlobals* tdgbl);
 void	update_ownership(BurpGlobals* tdgbl);
 void	update_view_dbkey_lengths(BurpGlobals* tdgbl);
@@ -5806,6 +5807,11 @@ bool get_global_field(BurpGlobals* tdgbl)
 
 						get_blr_blob (tdgbl, gfield->gfld_computed_blr, true);
 						gfield->gfld_flags |= GFLD_computed_blr;
+
+						// The real BLR may reference metadata not restored yet, but the
+						// field must be computed now or it counts in the record length.
+						X.RDB$COMPUTED_BLR.NULL = FALSE;
+						store_computed_placeholder(tdgbl, X.RDB$COMPUTED_BLR);
 					}
 					else
 					{
@@ -6171,6 +6177,11 @@ bool get_global_field(BurpGlobals* tdgbl)
 
 						get_blr_blob (tdgbl, gfield->gfld_computed_blr, true);
 						gfield->gfld_flags |= GFLD_computed_blr;
+
+						// The real BLR may reference metadata not restored yet, but the
+						// field must be computed now or it counts in the record length.
+						X.RDB$COMPUTED_BLR.NULL = FALSE;
+						store_computed_placeholder(tdgbl, X.RDB$COMPUTED_BLR);
 					}
 					else
 					{
@@ -6520,6 +6531,11 @@ bool get_global_field(BurpGlobals* tdgbl)
 
 						get_blr_blob (tdgbl, gfield->gfld_computed_blr, true);
 						gfield->gfld_flags |= GFLD_computed_blr;
+
+						// The real BLR may reference metadata not restored yet, but the
+						// field must be computed now or it counts in the record length.
+						X.RDB$COMPUTED_BLR.NULL = FALSE;
+						store_computed_placeholder(tdgbl, X.RDB$COMPUTED_BLR);
 					}
 					else
 					{
@@ -12314,6 +12330,43 @@ void store_blr_gen_id(BurpGlobals* tdgbl, const QualifiedMetaString& gen_name, S
 	// msg 185 restoring generator %s value: %ld
 }
 
+void store_computed_placeholder(BurpGlobals* tdgbl, ISC_QUAD& blob_id)
+{
+/**************************************
+ *
+ *	s t o r e _ c o m p u t e d _ p l a c e h o l d e r
+ *
+ **************************************
+ *
+ * Functional description
+ *	Store a computed BLR that returns NULL. It marks the field as
+ *	computed from the start, so it's left out of the record format
+ *	until update_global_field puts the real BLR in place (see #3540).
+ *
+ **************************************/
+	const UCHAR version = (tdgbl->runtimeODS >= DB_VERSION_DDL10) ? blr_version5 : blr_version4;
+	const UCHAR blr[] = {version, blr_null, blr_eoc};
+
+	FbLocalStatus status_vector;
+	BlobWrapper blob(&status_vector);
+	if (!blob.create(DB, gds_trans, blob_id))
+	{
+		BURP_error_redirect(&status_vector, 37);
+		// msg 37 isc_create_blob failed
+	}
+
+	if (!blob.putData(sizeof(blr), blr))
+	{
+		BURP_error_redirect(&status_vector, 38);
+		// msg 38 isc_put_segment failed
+	}
+
+	if (!blob.close())
+	{
+		BURP_error_redirect(&status_vector, 23);
+		// msg 23 isc_close_blob failed
+	}
+}
 
 void update_global_field(BurpGlobals* tdgbl)
 {
