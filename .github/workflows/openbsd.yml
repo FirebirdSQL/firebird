@@ -1,0 +1,36 @@
+name: OpenBSD CI
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build-openbsd-amd64:
+    name: OpenBSD 8.0 amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Start OpenBSD VM
+        uses: cross-platform-actions/action@30cde56b87a128507bebea9531205087890ee360 # v1.8.0
+        with:
+          operating_system: openbsd
+          version: '8.0'
+          architecture: x86-64
+          shell: sh
+          memory: 5G
+          cpu_count: 2
+          sync_files: runner-to-vm
+
+      - name: Install build dependencies
+        shell: cpa.sh {0}
+        run: sudo pkg_add -I autoconf%2.72 automake%1.18 cmake gcc-libs gettext-tools gmake icu4c libiconv libtool unzip
+
+      - name: Build, test and check staged installation
+        shell: cpa.sh {0}
+        run: JOBS=2 sh builds/posix/check-openbsd.sh

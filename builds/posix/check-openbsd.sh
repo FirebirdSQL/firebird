@@ -46,7 +46,10 @@ do
 done
 
 mkdir "$fb_check"
-mkdir "$fb_check/locks" "$fb_check/tmp"
+mkdir "$fb_check/locks" "$fb_check/tmp" "$fb_check/smoke"
+export FIREBIRD_TMP="$fb_check/tmp" TMPDIR="$fb_check/tmp"
+# CMake 4 needs a compatibility floor for the bundled libcds build.
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
 {
 	uname -a
 	cc --version
@@ -86,10 +89,10 @@ run()
 run configure sh ./autogen.sh --prefix=/opt/firebird-openbsd-test --disable-binreloc --disable-raw-devices --with-builtin-tommath --with-builtin-tomcrypt
 export ISC_USER=SYSDBA
 run build gmake -j"$JOBS" TARGET=Release
-run test-build gmake -C gen TARGET=Release tests
+run test-build gmake -C gen -j"$JOBS" TARGET=Release tests
 
 export FIREBIRD="$fb_source/gen/Release/firebird"
-export FIREBIRD_LOCK="$fb_check/locks" FIREBIRD_TMP="$fb_check/tmp"
+export FIREBIRD_LOCK="$fb_check/locks"
 export LD_LIBRARY_PATH="$FIREBIRD/lib:/usr/local/lib"
 run common-tests "$FIREBIRD/tests/common_test" --log_level=all
 run engine-tests "$FIREBIRD/tests/engine_test" --log_level=all
@@ -115,4 +118,15 @@ int main(void)
 EOF
 run sdk-run "$fb_check/sdk-test"
 run sdk-libraries ldd "$fb_check/sdk-test"
+
+run staged-version "$FIREBIRD/bin/firebird" -z
+printf '\nProviders = Engine13\n' >>"$FIREBIRD/firebird.conf"
+run staged-sql "$FIREBIRD/bin/isql" -bail -q <<EOF
+CREATE DATABASE '$fb_check/smoke/test.fdb' DEFAULT CHARACTER SET UTF8;
+SELECT _utf8 'OPENBSD_SQL_OK' COLLATE UNICODE FROM RDB\$DATABASE;
+DROP DATABASE;
+EOF
+grep -Eq '^[[:space:]]*OPENBSD_SQL_OK[[:space:]]*$' "$fb_check/staged-sql.log" ||
+	fail 'The staged SQL check did not return the expected row.'
+
 printf 'Checks completed. Review the logs in %s. No service was started or installed.\n' "$fb_check"

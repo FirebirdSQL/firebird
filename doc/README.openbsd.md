@@ -31,12 +31,19 @@ there is sufficient space for sources, objects, test binaries and the staging
 copy; a source archive's size is not a build-space estimate.
 
 The script performs configuration, Release build, common/engine unit tests,
-staging and a C client SDK compile/link/run check. It writes logs beneath
+staging, a C client SDK compile/link/run check, and an embedded SQL check with
+the staged binaries. The SQL check creates and drops a disposable UTF8 database.
+The script writes logs beneath
 `.openbsd-check` and stops at the first failing step. It does not delete earlier
 results, create accounts, start a listener, change SYSDBA credentials, modify PF
 or install into `/opt`. Its configured prefix is `/opt/firebird-openbsd-test`,
 but files are copied only beneath `.openbsd-check/stage` using `DESTDIR`.
 The staging directory is not an activated installation.
+
+GitHub Actions runs the script in an OpenBSD 8.0 amd64 VM on pushes and pull
+requests. Use the same command in a disposable checkout on OpenBSD i386. After
+collecting `.openbsd-check/*.log`, remove the disposable checkout to remove its
+staged files, binaries and test data.
 
 After a source fix, keep the logs and resume individual build/test commands in
 the existing tree, or repeat the script in another clean checkout. Do not rerun
