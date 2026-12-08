@@ -12362,8 +12362,10 @@ void store_computed_placeholder(BurpGlobals* tdgbl, ISC_QUAD& blob_id)
 	}
 
 	if (!blob.close())
+	{
 		BURP_error_redirect(&status_vector, 23);
 		// msg 23 isc_close_blob failed
+	}
 }
 
 void update_global_field(BurpGlobals* tdgbl)
