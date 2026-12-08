@@ -429,7 +429,7 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 	NodeRefsHolder holder;
 	getChildren(holder, false);
 
-	bool withTz = false, withoutTz = false, withText = false;
+	bool withTz = false, withoutTz = false, withText = false, withTime = false, withTimeStamp = false;
 	// A double or an INT64 (17 and 19 digits) fits DECFLOAT(34) exactly but is rounded into
 	// DECFLOAT(16); text and INT128 can be rounded into either.
 	bool withDecFloat = false, withDec64 = false, roundsToDec64 = false, roundsToDecFloat = false;
@@ -447,6 +447,9 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 			withoutTz = true;
 		else if (text)
 			withText = true;
+
+		withTime = withTime || desc.isTime();
+		withTimeStamp = withTimeStamp || desc.isTimeStamp();
 
 		if (desc.isDecFloat())
 		{
@@ -503,6 +506,10 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 	if ((withTz && withoutTz) || textToTz)
 		return "SET TIME ZONE";
 
+	// A time brought together with a timestamp becomes today's timestamp.
+	if (withTime && withTimeStamp)
+		return "CURRENT_DATE";
+
 	if ((withDecFloat && roundsToDecFloat) || (withDec64 && roundsToDec64))
 		return "SET DECFLOAT ROUND";
 
@@ -537,7 +544,9 @@ const char* ExprNode::conversionSessionDependency(const dsc& from, const dsc& to
 		return "CURRENT_DATE";
 
 	// Rounding out of a DECFLOAT, or into one, follows the session's DECFLOAT settings.
-	if (from.isDecFloat() && !to.isText() && !(to.isDecFloat() && to.dsc_dtype >= from.dsc_dtype))
+	const bool toText = to.isText() || (to.isBlob() && to.getBlobSubType() == isc_blob_text);
+
+	if (from.isDecFloat() && !toText && !(to.isDecFloat() && to.dsc_dtype >= from.dsc_dtype))
 		return "SET DECFLOAT ROUND";
 
 	if (to.isDecFloat() && !from.isDecFloat() &&
@@ -5081,6 +5090,9 @@ const char* DecodeNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 		{
 			return "SET TIME ZONE";
 		}
+
+		if ((testDesc.isTime() && desc.isTimeStamp()) || (desc.isTime() && testDesc.isTimeStamp()))
+			return "CURRENT_DATE";
 
 		const auto roundsInto = [](const dsc& from, bool fromText, const dsc& to)
 		{
@@ -13982,8 +13994,8 @@ ValueExprNode* UdfCallNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 
 const char* UdfCallNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 {
-	// The function body isn't checked (only its DETERMINISTIC flag is, as before), but each argument
-	// is converted to its parameter's type in the session.
+	// The function body isn't checked, but each argument is converted to its parameter's type in the
+	// session.
 	const Function* const func = function(tdbb);
 
 	if (func && func->isDefined() && !func->fun_entrypoint && func->getInputFormat() && args)
@@ -14003,7 +14015,8 @@ const char* UdfCallNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb
 		}
 	}
 
-	return childrenSessionDependency(tdbb, csb, false);
+	// The arguments aren't brought together with each other; each is walked on its own.
+	return args ? args->childrenSessionDependency(tdbb, csb, false) : nullptr;
 }
 
 dsc* UdfCallNode::execute(thread_db* tdbb, Request* request) const

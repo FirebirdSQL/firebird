@@ -2930,6 +2930,21 @@ const char* WindowSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch
 		{
 			if (const auto dependency = window.frameExtent->sessionDependency(tdbb, csb))
 				return dependency;
+
+			// A RANGE bound is added to or taken from a DECFLOAT order key in the session's mode.
+			const auto frameExtent = window.frameExtent.getObject();
+
+			if (frameExtent->unit == WindowClause::FrameExtent::Unit::RANGE && window.order &&
+				window.order->expressions.hasData() &&
+				((frameExtent->frame1 && frameExtent->frame1->value) ||
+				 (frameExtent->frame2 && frameExtent->frame2->value)))
+			{
+				dsc desc;
+				window.order->expressions[0]->getDesc(tdbb, csb, &desc);
+
+				if (desc.isDecFloat())
+					return "SET DECFLOAT ROUND";
+			}
 		}
 	}
 

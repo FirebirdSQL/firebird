@@ -266,6 +266,7 @@ public:
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	void make(DsqlCompilerScratch* dsqlScratch, dsc* desc) override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc) override;
 	ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override;
 
@@ -304,6 +305,7 @@ public:
 
 	Firebird::string internalPrint(NodePrinter& printer) const override = 0;
 	void make(DsqlCompilerScratch* dsqlScratch, dsc* desc) override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc) override;
 
 	void aggInit(thread_db* tdbb, Request* request) const override;
