@@ -43,7 +43,7 @@ namespace
 }
 
 // Uninitialized (0) counter must stay 0 on incDataPages / decDataPages so that
-// DPM_data_pages() computes the exact count from pointer pages on demand.
+// DPM_data_pages() computes the full count from pointer pages on demand.
 BOOST_AUTO_TEST_CASE(UninitializedIgnoresIncDec)
 {
 	MemoryPool& pool = testPool();
@@ -133,23 +133,42 @@ BOOST_AUTO_TEST_CASE(ConcurrentIncrementsConserved)
 	BOOST_TEST(pages.getDataPages() == 1U + static_cast<ULONG>(numThreads * iters));
 }
 
-// Concurrent decrements, increments, initializations and resets must never cause
+// Concurrent decrements, increments and initializations must never cause
 // ULONG underflow or wraparound.
 BOOST_AUTO_TEST_CASE(ConcurrentDecIncNeverUnderflow)
 {
 	MemoryPool& pool = testPool();
 	RelationPages pages(pool, DB_PAGE_SPACE);
 
-	constexpr ULONG maxValid = 50000;
+	constexpr unsigned numDec = 4;
+	constexpr unsigned numInc = 2;
+	constexpr unsigned numInit = 1;
+	constexpr unsigned totalThreads = numDec + numInc + numInit;
+	constexpr ULONG iters = 40000;
+	constexpr ULONG maxInit = 100;
+	// Each non-zero interval starts at <= maxInit via initDataPages() and can grow
+	// by at most numInc * iters increments across the entire run.
+	constexpr ULONG maxValid = maxInit + static_cast<ULONG>(numInc) * iters;
+
+	std::atomic<unsigned> ready{0};
+	std::atomic<bool> start{false};
 	std::atomic<bool> underflow{false};
-	std::atomic<bool> stop{false};
+
+	auto waitStart = [&]() {
+		ready.fetch_add(1, std::memory_order_release);
+		while (!start.load(std::memory_order_acquire))
+			std::this_thread::yield();
+	};
 
 	std::vector<std::thread> threads;
+	threads.reserve(totalThreads);
+
 	// 4 decrementers hammering decDataPages(8) and decDataPages(1)
-	for (int t = 0; t < 4; ++t)
+	for (unsigned t = 0; t < numDec; ++t)
 	{
 		threads.emplace_back([&]() {
-			for (int i = 0; i < 40000; ++i)
+			waitStart();
+			for (ULONG i = 0; i < iters; ++i)
 			{
 				pages.decDataPages((i & 1) ? 8 : 1);
 				if (pages.getDataPages() > maxValid)
@@ -157,11 +176,12 @@ BOOST_AUTO_TEST_CASE(ConcurrentDecIncNeverUnderflow)
 			}
 		});
 	}
-	// 2 incrementers + 1 initializer/resetter
-	for (int t = 0; t < 2; ++t)
+	// 2 incrementers
+	for (unsigned t = 0; t < numInc; ++t)
 	{
 		threads.emplace_back([&]() {
-			while (!stop.load(std::memory_order_relaxed))
+			waitStart();
+			for (ULONG i = 0; i < iters; ++i)
 			{
 				pages.incDataPages(1);
 				if (pages.getDataPages() > maxValid)
@@ -169,22 +189,25 @@ BOOST_AUTO_TEST_CASE(ConcurrentDecIncNeverUnderflow)
 			}
 		});
 	}
+	// 1 initializer
 	threads.emplace_back([&]() {
+		waitStart();
 		ULONG round = 10;
-		while (!stop.load(std::memory_order_relaxed))
+		for (ULONG i = 0; i < iters; ++i)
 		{
 			pages.initDataPages(round);
-			round = (round % 100) + 1;
+			round = (round % maxInit) + 1;
 			if (pages.getDataPages() > maxValid)
 				underflow.store(true, std::memory_order_relaxed);
 		}
 	});
 
-	for (int t = 0; t < 4; ++t)
-		threads[t].join();
-	stop.store(true, std::memory_order_relaxed);
-	for (size_t t = 4; t < threads.size(); ++t)
-		threads[t].join();
+	while (ready.load(std::memory_order_acquire) < totalThreads)
+		std::this_thread::yield();
+	start.store(true, std::memory_order_release);
+
+	for (auto& th : threads)
+		th.join();
 
 	BOOST_TEST(!underflow.load());
 	BOOST_TEST(pages.getDataPages() <= maxValid);

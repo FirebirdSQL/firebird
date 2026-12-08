@@ -1068,14 +1068,11 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 		CCH_precedence(tdbb, &pwindow, window->win_page);
 		CCH_MARK(tdbb, &pwindow);
 
-		const bool wasPrimary =
-			!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary | ppg_dp_empty | ppg_dp_reserved);
+		if (!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary | ppg_dp_empty | ppg_dp_reserved))
+			relPages->decDataPages();
 
 		PPG_DP_BIT_SET(bits, slot, ppg_dp_empty);
 		PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_full);
-
-		if (wasPrimary)
-			relPages->decDataPages();
 
 		CCH_RELEASE(tdbb, &pwindow);
 		return;

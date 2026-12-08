@@ -368,7 +368,7 @@ public:
 		clearPointerPages();
 		m_indexRootPage = 0;
 
-		resetDataPages();
+		m_dataPageCount.store(0, std::memory_order_relaxed);
 		rel_slot_space = 0;
 		rel_pri_data_space = 0;
 		rel_sec_data_space = 0;
@@ -392,7 +392,7 @@ public:
 
 		fb_assert(m_pageSpaceId != INVALID_PAGE_SPACE);
 
-		if (!m_pageCount.load(std::memory_order_relaxed))
+		if (!m_pointerPageCount.load(std::memory_order_relaxed))
 			growPointerPages(1);
 
 		auto accessor = m_pointerPages.writeAccessor();
@@ -448,7 +448,7 @@ public:
 
 	bool hasData() const noexcept
 	{
-		return m_pageCount.load(std::memory_order_acquire) != 0;
+		return m_pointerPageCount.load(std::memory_order_acquire) != 0;
 	}
 
 	// For callers that need only the count. Callers that also read the page
@@ -457,12 +457,12 @@ public:
 
 	ULONG getPointerPageCount() const noexcept
 	{
-		return m_pageCount.load(std::memory_order_acquire);
+		return m_pointerPageCount.load(std::memory_order_acquire);
 	}
 
 	bool isKnownPage(ULONG sequence) const
 	{
-		return sequence < m_pageCount.load(std::memory_order_acquire);
+		return sequence < m_pointerPageCount.load(std::memory_order_acquire);
 	}
 
 	PageList::ReadAccessor getPointerPages() const
@@ -522,7 +522,7 @@ public:
 	{
 		Firebird::MutexLockGuard guard(m_mutex, FB_FUNCTION);
 
-		if (sequence + count > m_pageCount.load(std::memory_order_relaxed))
+		if (sequence + count > m_pointerPageCount.load(std::memory_order_relaxed))
 			growPointerPages(sequence + count);
 
 		auto accessor = m_pointerPages.writeAccessor();
@@ -546,7 +546,7 @@ public:
 
 		Firebird::MutexLockGuard guard(m_mutex, FB_FUNCTION);
 
-		if (sequence >= m_pageCount.load(std::memory_order_relaxed))
+		if (sequence >= m_pointerPageCount.load(std::memory_order_relaxed))
 			growPointerPages(sequence + 1);
 
 		auto accessor = m_pointerPages.writeAccessor();
@@ -563,7 +563,7 @@ public:
 	RelationPages* reuse(thread_db* tdbb, ULONG pageSpaceId, InstanceId instanceId)
 	{
 		fb_assert(m_useCount == 0);
-		fb_assert(!m_pageCount.load(std::memory_order_relaxed));  // recycled objects start empty
+		fb_assert(!m_pointerPageCount.load(std::memory_order_relaxed));  // recycled objects start empty
 
 		resetIdentity(tdbb, pageSpaceId, instanceId);
 
@@ -614,9 +614,33 @@ public:
 		}
 	}
 
+	// Cached count of relation data pages, used by DPM_cardinality() for the
+	// optimizer's row estimate. It is a heuristic, not an exact invariant.
+	//
+	// Invariant: equals the number of slots that are allocated (ppg_page[slot] != 0)
+	// and are not flagged ppg_dp_secondary, ppg_dp_empty or ppg_dp_reserved,
+	// i.e. exactly what DPM_data_pages() counts when it scans the pointer pages.
+	//
+	// 0 means "not computed yet": incDataPages()/decDataPages() do nothing while
+	// the counter is 0, because the next scan computes the full count from the
+	// pointer pages and a partial delta on an unknown base would be wrong.
+	//
+	// Concurrency: writers adjust the counter while holding the pointer page for
+	// write, so a concurrent scan (pointer page held for read) never observes a
+	// slot whose bits changed before its delta was applied. The scan publishes
+	// with compare_exchange_strong(0 -> pages) and never overwrites a value
+	// already published and maintained by writers.
+	//
+	// The published value is accurate only as of the moment each pointer page
+	// was read: updates made while the scan is in flight (counter still 0) are
+	// dropped, so a slot flipped after the scan passed its pointer page stays
+	// missing until a reset or an underflow forces a rescan. This bounded
+	// staleness is deliberate: a generation counter that retries the scan was
+	// rejected to avoid livelock on continuously written relations.
+
 	ULONG getDataPages() const noexcept
 	{
-		return m_dataPages.load(std::memory_order_relaxed);
+		return m_dataPageCount.load(std::memory_order_relaxed);
 	}
 
 	ULONG initDataPages(ULONG pages) noexcept
@@ -625,7 +649,7 @@ public:
 			return 0;
 
 		ULONG expected = 0;
-		if (m_dataPages.compare_exchange_strong(expected, pages, std::memory_order_relaxed))
+		if (m_dataPageCount.compare_exchange_strong(expected, pages, std::memory_order_relaxed))
 			return pages;
 
 		return expected;
@@ -638,11 +662,11 @@ public:
 
 		// Zero means the counter is not calculated yet (see DPM_data_pages()),
 		// so leave it untouched rather than accumulating a partial delta.
-		ULONG current = m_dataPages.load(std::memory_order_relaxed);
+		ULONG current = m_dataPageCount.load(std::memory_order_relaxed);
 		while (current)
 		{
 			const ULONG next = (current <= MAX_ULONG - count) ? (current + count) : 0;
-			if (m_dataPages.compare_exchange_weak(current, next, std::memory_order_relaxed))
+			if (m_dataPageCount.compare_exchange_weak(current, next, std::memory_order_relaxed))
 				break;
 		}
 	}
@@ -654,18 +678,13 @@ public:
 
 		// The cached counter may be less than the number of released pages;
 		// reset it to 0 in that case so it is recalculated on demand.
-		ULONG current = m_dataPages.load(std::memory_order_relaxed);
+		ULONG current = m_dataPageCount.load(std::memory_order_relaxed);
 		while (current)
 		{
 			const ULONG next = (current > count) ? (current - count) : 0;
-			if (m_dataPages.compare_exchange_weak(current, next, std::memory_order_relaxed))
+			if (m_dataPageCount.compare_exchange_weak(current, next, std::memory_order_relaxed))
 				break;
 		}
-	}
-
-	void resetDataPages() noexcept
-	{
-		m_dataPages.store(0, std::memory_order_relaxed);
 	}
 
 private:
@@ -685,8 +704,8 @@ private:
 	}
 
 	PageList m_pointerPages;
-	std::atomic<ULONG> m_pageCount = 0;
-	std::atomic<ULONG> m_dataPages = 0;		// cached count of non-empty primary data pages
+	std::atomic<ULONG> m_pointerPageCount = 0;
+	std::atomic<ULONG> m_dataPageCount = 0;	// cached count of non-empty primary data pages (0 = not computed)
 	ULONG m_indexRootPage = 0;
 	RelationPages* m_freePages = nullptr;
 	std::atomic<int> m_useCount = 0;
@@ -729,23 +748,23 @@ private:
 
 	void clearPointerPages()
 	{
-		m_pageCount.store(0, std::memory_order_release);
+		m_pointerPageCount.store(0, std::memory_order_release);
 		m_pointerPages.clear();
 
-		fb_assert(!m_pageCount.load(std::memory_order_relaxed));
+		fb_assert(!m_pointerPageCount.load(std::memory_order_relaxed));
 		fb_assert(!m_pointerPages.readAccessor()->getCount());
 	}
 
 	void growPointerPages(FB_SIZE_T count)
 	{
 		// grow() never shrinks, so the new count must not be below the mirror
-		fb_assert(count >= m_pageCount.load(std::memory_order_relaxed));
+		fb_assert(count >= m_pointerPageCount.load(std::memory_order_relaxed));
 
 		m_pointerPages.grow(count, true);
-		m_pageCount.store(count, std::memory_order_release);
+		m_pointerPageCount.store(count, std::memory_order_release);
 
 		fb_assert(m_pointerPages.readAccessor()->getCount() == count);
-		fb_assert(m_pageCount.load(std::memory_order_relaxed) == count);
+		fb_assert(m_pointerPageCount.load(std::memory_order_relaxed) == count);
 	}
 };
 
