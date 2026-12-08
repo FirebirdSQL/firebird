@@ -462,9 +462,6 @@ void BulkInsert::Buffer::flush(thread_db* tdbb)
 
 	for (USHORT slot = firstSlot; slot < firstSlot + m_reserved; slot++)
 	{
-		const bool wasPrimary =
-			!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary | ppg_dp_empty | ppg_dp_reserved);
-
 		PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_reserved);
 
 		if (m_current->dpg_count > 0)
@@ -475,6 +472,7 @@ void BulkInsert::Buffer::flush(thread_db* tdbb)
 			{
 				PPG_DP_BIT_SET(bits, slot, ppg_dp_swept);
 				PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_secondary);
+				addedPages++;
 			}
 			else
 			{
@@ -487,12 +485,6 @@ void BulkInsert::Buffer::flush(thread_db* tdbb)
 
 			if (m_current->dpg_header.pag_flags & dpg_large)
 				PPG_DP_BIT_SET(bits, slot, ppg_dp_large);
-		}
-
-		if (!wasPrimary &&
-			!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary | ppg_dp_empty | ppg_dp_reserved))
-		{
-			addedPages++;
 		}
 
 		m_current = nextPage(m_current, m_pageSize);
