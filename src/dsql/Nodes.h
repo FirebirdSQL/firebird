@@ -710,11 +710,6 @@ public:
 	// nullptr. Runs on a compiled expression, where computed fields are already expanded.
 	virtual const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb);
 
-protected:
-	const char* childrenSessionDependency(thread_db* tdbb, CompilerScratch* csb, bool checkConversions);
-
-public:
-
 	// Check if expression could return NULL or expression can turn NULL into a true/false.
 	virtual bool possiblyUnknown() const;
 
@@ -821,6 +816,11 @@ public:
 	virtual ExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override = 0;
 
 public:
+	// The walk behind sessionDependency(): checkConversions also looks at the types the children bring
+	// together, compares treats the node as a comparison of its children.
+	const char* childrenSessionDependency(thread_db* tdbb, CompilerScratch* csb, bool checkConversions,
+		bool compares = false);
+
 	ULONG impureOffset;
 	USHORT nodFlags;
 };

@@ -2038,6 +2038,39 @@ AggregateSourceNode* AggregateSourceNode::parse(thread_db* tdbb, CompilerScratch
 	return node;
 }
 
+// The compiled subquery doesn't list its parts as children, so walk them here (see
+// ExprNode::sessionDependency).
+static const char* sessionDependencyOf(thread_db* tdbb, CompilerScratch* csb, NestValueArray& values)
+{
+	for (auto& value : values)
+	{
+		if (value)
+		{
+			if (const auto dependency = value->sessionDependency(tdbb, csb))
+				return dependency;
+		}
+	}
+
+	return nullptr;
+}
+
+const char* AggregateSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	if (group)
+	{
+		if (const auto dependency = sessionDependencyOf(tdbb, csb, group->expressions))
+			return dependency;
+	}
+
+	if (map)
+	{
+		if (const auto dependency = sessionDependencyOf(tdbb, csb, map->sourceList))
+			return dependency;
+	}
+
+	return rse ? rse->sessionDependency(tdbb, csb) : nullptr;
+}
+
 string AggregateSourceNode::internalPrint(NodePrinter& printer) const
 {
 	RecordSourceNode::internalPrint(printer);
@@ -2466,6 +2499,23 @@ UnionSourceNode* UnionSourceNode::parse(thread_db* tdbb, CompilerScratch* csb, c
 	}
 
 	return node;
+}
+
+const char* UnionSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	for (auto& map : maps)
+	{
+		if (const auto dependency = sessionDependencyOf(tdbb, csb, map->sourceList))
+			return dependency;
+	}
+
+	for (auto& clause : clauses)
+	{
+		if (const auto dependency = clause->sessionDependency(tdbb, csb))
+			return dependency;
+	}
+
+	return nullptr;
 }
 
 string UnionSourceNode::internalPrint(NodePrinter& printer) const
@@ -3227,6 +3277,40 @@ void WindowSourceNode::findDependentFromStreams(const CompilerScratch* csb,
 
 //--------------------
 
+
+const char* RseNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	ExprNode* const parts[] = {rse_first, rse_skip, rse_boolean};
+
+	for (const auto part : parts)
+	{
+		if (part)
+		{
+			if (const auto dependency = part->sessionDependency(tdbb, csb))
+				return dependency;
+		}
+	}
+
+	for (const auto sort : {rse_sorted.getObject(), rse_projection.getObject()})
+	{
+		if (sort)
+		{
+			if (const auto dependency = sessionDependencyOf(tdbb, csb, sort->expressions))
+				return dependency;
+		}
+	}
+
+	for (auto& relation : rse_relations)
+	{
+		if (relation)
+		{
+			if (const auto dependency = relation->sessionDependency(tdbb, csb))
+				return dependency;
+		}
+	}
+
+	return nullptr;
+}
 
 string RseNode::internalPrint(NodePrinter& printer) const
 {

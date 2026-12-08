@@ -423,7 +423,8 @@ const char* ExprNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 // Walk the children. With checkConversions, also look at the types they bring together: the engine
 // converts between a type with a time zone and one without in the session time zone, and rounds into
 // or out of DECFLOAT with the session's DECFLOAT settings.
-const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch* csb, bool checkConversions)
+const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch* csb, bool checkConversions,
+	bool compares)
 {
 	NodeRefsHolder holder;
 	getChildren(holder, false);
@@ -436,16 +437,18 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 		dsc desc;
 		value->getDesc(tdbb, csb, &desc);
 
+		const bool text = desc.isText() || (desc.isBlob() && desc.getBlobSubType() == isc_blob_text);
+
 		if (desc.isDateTimeTz())
 			withTz = true;
 		else if (desc.isDateTime())
 			withoutTz = true;
-		else if (desc.isText())
+		else if (text)
 			withText = true;
 
 		if (desc.isDecFloat())
 			withDecFloat = true;
-		else if (desc.isText() || desc.isApprox() || desc.dsc_dtype == dtype_int64 || desc.dsc_dtype == dtype_int128)
+		else if (text || desc.isApprox() || desc.dsc_dtype == dtype_int64 || desc.dsc_dtype == dtype_int128)
 			roundsToDecFloat = true;
 		else if (desc.isExact())
 			withExact = true;
@@ -482,7 +485,7 @@ const char* ExprNode::childrenSessionDependency(thread_db* tdbb, CompilerScratch
 
 	if (withTz && withText)
 	{
-		if (getKind() == KIND_BOOLEAN)
+		if (compares || getKind() == KIND_BOOLEAN)
 			textToTz = true;
 		else if (getKind() == KIND_VALUE)
 		{
@@ -747,6 +750,18 @@ DmlNode* ArithmeticNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratc
 	node->arg1 = PAR_parse_value(tdbb, csb);
 	node->arg2 = PAR_parse_value(tdbb, csb);
 	return node;
+}
+
+const char* ArithmeticNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// DECFLOAT arithmetic rounds with the session's DECFLOAT settings.
+	dsc desc;
+	getDesc(tdbb, csb, &desc);
+
+	if (desc.isDecFloat())
+		return "SET DECFLOAT ROUND";
+
+	return ExprNode::sessionDependency(tdbb, csb);
 }
 
 string ArithmeticNode::internalPrint(NodePrinter& printer) const
@@ -3662,11 +3677,12 @@ const char* CastNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 	dsc from;
 	source->getDesc(tdbb, csb, &from);
 	const dsc& to = castDesc;
+	const bool fromText = from.isText() || (from.isBlob() && from.getBlobSubType() == isc_blob_text);
 
 	// Between a type with a time zone and a date/time type without one, or from text to a type with
 	// a time zone, the conversion uses the session time zone.
 	if ((from.isDateTimeTz() && to.isDateTime() && !to.isDateTimeTz()) ||
-		(to.isDateTimeTz() && ((from.isDateTime() && !from.isDateTimeTz()) || from.isText())))
+		(to.isDateTimeTz() && ((from.isDateTime() && !from.isDateTimeTz()) || fromText)))
 	{
 		return "SET TIME ZONE";
 	}
@@ -3676,7 +3692,7 @@ const char* CastNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
 		return "SET DECFLOAT ROUND";
 
 	if (to.isDecFloat() && !from.isDecFloat() &&
-		(from.isText() || from.isApprox() || from.dsc_dtype == dtype_int128 ||
+		(fromText || from.isApprox() || from.dsc_dtype == dtype_int128 ||
 		 (from.dsc_dtype == dtype_int64 && to.dsc_dtype == dtype_dec64)))
 	{
 		return "SET DECFLOAT ROUND";
@@ -4213,6 +4229,12 @@ DmlNode* ConcatenateNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScrat
 	node->arg1 = PAR_parse_value(tdbb, csb);
 	node->arg2 = PAR_parse_value(tdbb, csb);
 	return node;
+}
+
+const char* ConcatenateNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// Each operand is converted to text on its own, and the text keeps the time zone.
+	return childrenSessionDependency(tdbb, csb, false);
 }
 
 string ConcatenateNode::internalPrint(NodePrinter& printer) const
@@ -5012,6 +5034,35 @@ DmlNode* DecodeNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* c
 	node->conditions = PAR_args(tdbb, csb);
 	node->values = PAR_args(tdbb, csb);
 	return node;
+}
+
+const char* DecodeNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// DECODE and the simple CASE compare the test value with each condition.
+	if (const auto dependency = test->sessionDependency(tdbb, csb))
+		return dependency;
+
+	if (const auto dependency = conditions->childrenSessionDependency(tdbb, csb, true, true))
+		return dependency;
+
+	dsc testDesc;
+	test->getDesc(tdbb, csb, &testDesc);
+	const bool testText = testDesc.isText() || (testDesc.isBlob() && testDesc.getBlobSubType() == isc_blob_text);
+
+	for (auto& condition : conditions->items)
+	{
+		dsc desc;
+		condition->getDesc(tdbb, csb, &desc);
+		const bool text = desc.isText() || (desc.isBlob() && desc.getBlobSubType() == isc_blob_text);
+
+		if ((testDesc.isDateTimeTz() && (text || (desc.isDateTime() && !desc.isDateTimeTz()))) ||
+			(desc.isDateTimeTz() && (testText || (testDesc.isDateTime() && !testDesc.isDateTimeTz()))))
+		{
+			return "SET TIME ZONE";
+		}
+	}
+
+	return values->sessionDependency(tdbb, csb);
 }
 
 string DecodeNode::internalPrint(NodePrinter& printer) const
@@ -12679,7 +12730,8 @@ const char* SysFuncCallNode::sessionDependency(thread_db* tdbb, CompilerScratch*
 	if (!function->isDeterministic() || !function->isConstant())
 		return function->name;
 
-	// ROUND and QUANTIZE round a DECFLOAT with the session's rounding mode.
+	// ROUND and QUANTIZE round a DECFLOAT with the session's rounding mode, and so do the math
+	// functions returning one. ABS, SIGN, CEIL, FLOOR, TRUNC and the choosing functions don't round.
 	if ((strcmp(function->name, "ROUND") == 0 || strcmp(function->name, "QUANTIZE") == 0) &&
 		args->items.hasData())
 	{
@@ -12690,7 +12742,30 @@ const char* SysFuncCallNode::sessionDependency(thread_db* tdbb, CompilerScratch*
 			return "SET DECFLOAT ROUND";
 	}
 
-	return ExprNode::sessionDependency(tdbb, csb);
+	static const char* const notRounding[] = {"ABS", "SIGN", "CEIL", "CEILING", "FLOOR", "TRUNC",
+		"MAXVALUE", "MINVALUE", "NORMALIZE_DECFLOAT", "TOTALORDER", "COMPARE_DECFLOAT"};
+
+	dsc result;
+	getDesc(tdbb, csb, &result);
+
+	if (result.isDecFloat())
+	{
+		bool rounds = true;
+
+		for (const auto name : notRounding)
+		{
+			if (strcmp(function->name, name) == 0)
+				rounds = false;
+		}
+
+		if (rounds)
+			return "SET DECFLOAT ROUND";
+	}
+
+	// MAXVALUE and MINVALUE compare their arguments.
+	const bool compares = strcmp(function->name, "MAXVALUE") == 0 || strcmp(function->name, "MINVALUE") == 0;
+
+	return childrenSessionDependency(tdbb, csb, true, compares);
 }
 
 string SysFuncCallNode::internalPrint(NodePrinter& printer) const

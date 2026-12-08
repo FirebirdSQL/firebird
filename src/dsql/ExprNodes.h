@@ -81,6 +81,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	bool setParameterType(DsqlCompilerScratch* dsqlScratch,
@@ -454,6 +455,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	bool setParameterType(DsqlCompilerScratch* dsqlScratch,
@@ -678,6 +680,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	bool setParameterType(DsqlCompilerScratch* dsqlScratch,

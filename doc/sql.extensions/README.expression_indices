@@ -33,11 +33,16 @@ Expression indices
        only exception that, by definition, they cannot be composite (multi-segment).
     3. Since Firebird 6, the expression must give the same result in every session (see #9420).
        An index key is computed in the session that stores the row and looked up in the session
-       that reads it, so CREATE INDEX refuses an expression that depends on the session time zone
-       (a cast between a type WITH TIME ZONE and one without, AT LOCAL), on the DECFLOAT rounding
-       (a cast or ROUND/QUANTIZE that rounds a DECFLOAT), on CURRENT_DATE, CURRENT_TIMESTAMP and
-       the like, or on CURRENT_USER, CURRENT_ROLE, RDB$GET_CONTEXT, GEN_UUID and sequences.
-       EXTRACT, DATEDIFF and TRUNC give the same result in every session and are allowed:
+       that reads it, so CREATE INDEX refuses an expression that depends on:
+       - the session time zone: a cast or comparison between a type WITH TIME ZONE and one
+         without (or text), AT LOCAL, AT TIME ZONE on a value without a zone;
+       - the DECFLOAT rounding: DECFLOAT arithmetic and math functions, ROUND and QUANTIZE, and
+         casts that round into or out of DECFLOAT;
+       - CURRENT_DATE, CURRENT_TIME[STAMP], LOCALTIME[STAMP], CURRENT_USER, CURRENT_ROLE,
+         CURRENT_SCHEMA, CURRENT_CONNECTION, RDB$GET_CONTEXT, GEN_UUID, RAND or a sequence.
+       A COMPUTED BY column is checked through to its expression, and a subquery through to
+       what it contains. EXTRACT, DATEDIFF and TRUNC on a value WITH TIME ZONE, and TRUNC, ABS,
+       CEIL and FLOOR on a DECFLOAT, give the same result in every session and are allowed:
          CREATE INDEX IDX3 ON T3 COMPUTED BY ( CAST(TS AS TIMESTAMP) );         -- refused
          CREATE INDEX IDX3 ON T3 COMPUTED BY ( EXTRACT(HOUR FROM TS) );         -- allowed
        Existing indices, and indices restored by gbak, are not checked.
