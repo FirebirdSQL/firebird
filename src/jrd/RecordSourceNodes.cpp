@@ -4725,13 +4725,14 @@ const char* TableValueFunctionSourceNode::sessionDependency(thread_db* tdbb, Com
 	if (const auto dependency = inputList->childrenSessionDependency(tdbb, csb, false))
 		return dependency;
 
-	// UNLIST moves each piece of its input into the RETURNING type in the session's settings.
+	// UNLIST reads its input as text, whatever its type, and moves each piece into the RETURNING type
+	// in the session's settings. GEN_SERIES returns exact numbers, which this never refuses.
 	const Format* const format = m_csbTableValueFun ? m_csbTableValueFun->recordFormat : nullptr;
 
-	if (format && inputList->items.hasData() && inputList->items[0])
+	if (format && m_csbTableValueFun->funcId == blr_table_value_fun_unlist)
 	{
 		dsc from;
-		inputList->items[0]->getDesc(tdbb, csb, &from);
+		from.makeText(1, CS_NONE);
 
 		for (const auto& to : format->fmt_desc)
 		{
