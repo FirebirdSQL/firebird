@@ -199,6 +199,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	bool setParameterType(DsqlCompilerScratch* dsqlScratch,
@@ -284,6 +285,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	bool setParameterType(DsqlCompilerScratch* dsqlScratch,
@@ -486,6 +488,11 @@ public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "CURRENT_DATE";
+	}
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
 	void make(DsqlCompilerScratch* dsqlScratch, dsc* desc) override;
@@ -509,6 +516,11 @@ public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "CURRENT_TIME";
+	}
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
@@ -536,6 +548,11 @@ public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "CURRENT_TIMESTAMP";
+	}
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
@@ -562,6 +579,11 @@ public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "CURRENT_ROLE";
+	}
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
@@ -585,6 +607,11 @@ public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "CURRENT_SCHEMA";
+	}
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
@@ -608,6 +635,11 @@ public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "CURRENT_USER";
+	}
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
@@ -950,6 +982,11 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "NEXT VALUE FOR";
+	}
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	bool setParameterType(DsqlCompilerScratch* dsqlScratch,
@@ -1005,6 +1042,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
@@ -1266,6 +1304,11 @@ public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "LOCALTIME";
+	}
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
@@ -1293,6 +1336,11 @@ public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "LOCALTIMESTAMP";
+	}
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
@@ -2218,6 +2266,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void setParameterName(dsql_par* parameter) const override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;

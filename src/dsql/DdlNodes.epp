@@ -82,7 +82,6 @@
 #include "../jrd/ini.h"
 #include "../jrd/GarbageCollector.h"
 #include "../jrd/ProtectRelations.h"
-#include "../jrd/SysFunction.h"
 #include "../dsql/PackageNodes.h"
 
 namespace Jrd {
@@ -112,11 +111,8 @@ static void checkSpTrigDependency(thread_db* tdbb, const QualifiedName& relation
 static void checkViewDependency(thread_db* tdbb, jrd_tra* transaction,
 	const QualifiedName& relationName, const MetaName& fieldName);
 static void clearPermanentField(dsql_rel* relation, bool permanent);
-static void checkIndexSessionIndependent(DsqlCompilerScratch* dsqlScratch, const QualifiedName& indexName,
-	ExprNode* node);
 static void defineComputed(DsqlCompilerScratch* dsqlScratch, RelationSourceNode* relation,
-	dsql_fld* field, ValueSourceClause* clause, string& source, BlrDebugWriter::BlrData& value,
-	const QualifiedName* indexName = nullptr);
+	dsql_fld* field, ValueSourceClause* clause, string& source, BlrDebugWriter::BlrData& value);
 static void deleteKeyConstraint(thread_db* tdbb, jrd_tra* transaction,
 	const QualifiedName& relationName, const MetaName& constraintName, const MetaName& indexName);
 static bool fieldExists(thread_db* tdbb, const QualifiedName& relationName, const MetaName& fieldName);
@@ -391,137 +387,8 @@ static void clearPermanentField(dsql_rel* relation, bool permanent)
 }
 
 // Define a COMPUTED BY clause, for a field or an index.
-// An index key is computed in the session that stores the row and looked up in the session that
-// reads it, so an index expression or condition must give the same result in every session (#9420).
-// Return what the node depends on, or nullptr.
-static const char* sessionDependency(DsqlCompilerScratch* dsqlScratch, ExprNode* node)
-{
-	switch (node->getType())
-	{
-		case ExprNode::TYPE_CURRENT_DATE:
-			return "CURRENT_DATE";
-		case ExprNode::TYPE_CURRENT_TIME:
-			return "CURRENT_TIME";
-		case ExprNode::TYPE_CURRENT_TIMESTAMP:
-			return "CURRENT_TIMESTAMP";
-		case ExprNode::TYPE_LOCAL_TIME:
-			return "LOCALTIME";
-		case ExprNode::TYPE_LOCAL_TIMESTAMP:
-			return "LOCALTIMESTAMP";
-		case ExprNode::TYPE_CURRENT_USER:
-			return "CURRENT_USER";
-		case ExprNode::TYPE_CURRENT_ROLE:
-			return "CURRENT_ROLE";
-		case ExprNode::TYPE_CURRENT_SCHEMA:
-			return "CURRENT_SCHEMA";
-		case ExprNode::TYPE_INTERNAL_INFO:
-			return "a session or transaction value";
-		case ExprNode::TYPE_GEN_ID:
-			return "a sequence";
-
-		case ExprNode::TYPE_SYSFUNC_CALL:
-		{
-			const auto sysFunc = static_cast<SysFuncCallNode*>(node);
-
-			// Deterministic but not constant (RDB$GET_CONTEXT, RDB$ROLE_IN_USE) means the result
-			// depends on the session.
-			if (!sysFunc->function->isDeterministic() || !sysFunc->function->isConstant())
-				return sysFunc->function->name;
-
-			if (sysFunc->name == "ROUND" && sysFunc->args->items.hasData())
-			{
-				dsc argDesc;
-				DsqlDescMaker::fromNode(dsqlScratch, &argDesc, sysFunc->args->items[0]);
-
-				if (argDesc.isDecFloat())
-					return "the DECFLOAT rounding mode";
-			}
-
-			break;
-		}
-
-		case ExprNode::TYPE_CAST:
-		{
-			const auto cast = static_cast<CastNode*>(node);
-			const dsc& to = cast->castDesc;
-			dsc from;
-			DsqlDescMaker::fromNode(dsqlScratch, &from, cast->source);
-
-			// Between a type with a time zone and one without, or from text to a type with a time
-			// zone, the conversion uses the session time zone.
-			if ((from.isDateTimeTz() && to.isDateTime() && !to.isDateTimeTz()) ||
-				(to.isDateTimeTz() && ((from.isDateTime() && !from.isDateTimeTz()) || from.isText())))
-			{
-				return "the session time zone";
-			}
-
-			// Rounding a DECFLOAT, or rounding into one, follows the session's DECFLOAT settings.
-			if (from.isDecFloat() && !(to.isDecFloat() && to.dsc_dtype >= from.dsc_dtype) && !to.isText())
-				return "the DECFLOAT rounding mode";
-
-			if (to.isDecFloat() && !from.isDecFloat() &&
-				(from.isText() || from.isApprox() || from.dsc_dtype == dtype_int128 ||
-				 (to.dsc_dtype == dtype_dec64 && from.dsc_dtype == dtype_int64)))
-			{
-				return "the DECFLOAT rounding mode";
-			}
-
-			break;
-		}
-
-		default:
-			break;
-	}
-
-	// Mixing a type with a time zone and a date/time type without one (or text, in a comparison)
-	// makes the engine convert between them in the session time zone.
-	NodeRefsHolder holder(dsqlScratch->getPool());
-	node->getChildren(holder, true);
-
-	bool withTz = false, withoutTz = false;
-
-	for (auto ref : holder.refs)
-	{
-		if (!*ref || (*ref)->getKind() != ExprNode::KIND_VALUE)
-			continue;
-
-		dsc desc;
-		DsqlDescMaker::fromNode(dsqlScratch, &desc, static_cast<ValueExprNode*>(*ref));
-
-		if (desc.isDateTimeTz())
-			withTz = true;
-		else if (desc.isDateTime() || (desc.isText() && node->getKind() == ExprNode::KIND_BOOLEAN))
-			withoutTz = true;
-	}
-
-	if (withTz && withoutTz)
-		return "the session time zone";
-
-	return nullptr;
-}
-
-static void checkIndexSessionIndependent(DsqlCompilerScratch* dsqlScratch, const QualifiedName& indexName,
-	ExprNode* node)
-{
-	if (!node)
-		return;
-
-	if (const auto dependency = sessionDependency(dsqlScratch, node))
-	{
-		// Expression or condition of index @1 depends on @2, which can differ between sessions
-		status_exception::raise(Arg::Gds(isc_dyn_index_session_dependent) <<
-			indexName.toQuotedString() << dependency);
-	}
-
-	NodeRefsHolder holder(dsqlScratch->getPool());
-	node->getChildren(holder, true);
-
-	for (auto ref : holder.refs)
-		checkIndexSessionIndependent(dsqlScratch, indexName, *ref);
-}
-
 void defineComputed(DsqlCompilerScratch* dsqlScratch, RelationSourceNode* relation, dsql_fld* field,
-	ValueSourceClause* clause, string& source, BlrDebugWriter::BlrData& value, const QualifiedName* indexName)
+	ValueSourceClause* clause, string& source, BlrDebugWriter::BlrData& value)
 {
 	// Get the table node and set up correct context.
 	dsqlScratch->resetContextStack();
@@ -555,9 +422,6 @@ void defineComputed(DsqlCompilerScratch* dsqlScratch, RelationSourceNode* relati
 	// may be ignored, but it will catch self references.
 	dsc desc;
 	DsqlDescMaker::fromNode(dsqlScratch, &desc, input);
-
-	if (indexName)
-		checkIndexSessionIndependent(dsqlScratch, *indexName, input);
 
 	// Generate the blr expression.
 
@@ -622,7 +486,7 @@ void defineComputed(DsqlCompilerScratch* dsqlScratch, RelationSourceNode* relati
 }
 
 void definePartial(DsqlCompilerScratch* dsqlScratch, RelationSourceNode* relation,
-	BoolSourceClause* clause, BlrDebugWriter::BlrData& value, const QualifiedName* indexName)
+	BoolSourceClause* clause, BlrDebugWriter::BlrData& value)
 {
 	// Get the table node and set up correct context.
 	dsqlScratch->resetContextStack();
@@ -630,9 +494,6 @@ void definePartial(DsqlCompilerScratch* dsqlScratch, RelationSourceNode* relatio
 	PASS1_make_context(dsqlScratch, relation);
 
 	const auto input = Node::doDsqlPass(dsqlScratch, clause->value);
-
-	if (indexName)
-		checkIndexSessionIndependent(dsqlScratch, *indexName, input);
 
 	// Generate the blr expression.
 
@@ -13488,6 +13349,16 @@ void ModifyIndexList::erase(thread_db* tdbb, MetaName name)
 //----------------------
 
 
+// An index key is computed in the session that stores the row and looked up in the session that reads
+// it, so an expression or condition that depends on the session gives two keys for one value (#9420).
+// The caller has released the statements compiled for the index.
+static void raiseIndexSessionDependent(const QualifiedName& indexName, const char* dependency)
+{
+	// Expression or condition of index @1 depends on the session (@2)
+	status_exception::raise(Arg::Gds(isc_dyn_index_session_dependent) <<
+		indexName.toQuotedString() << dependency);
+}
+
 void StoreIndexNode::step2(thread_db* tdbb, jrd_tra* transaction)
 {
 	fb_assert(indexRelation);
@@ -13610,6 +13481,7 @@ MetaId StoreIndexNode::create(thread_db* tdbb, jrd_tra* transaction)
 			// for index condition
 			const auto new_pool = dbb->createPool();
 			CompilerScratch* csb = nullptr;
+			const char* dependency = nullptr;
 
 			try
 			{
@@ -13622,6 +13494,9 @@ MetaId StoreIndexNode::create(thread_db* tdbb, jrd_tra* transaction)
 				idx.idx_condition_statement = Statement::makeBoolExpression(tdbb,
 					idx.idx_condition_node, csb, false);
 
+				if (checkSessionIndependent)
+					dependency = idx.idx_condition_node->sessionDependency(tdbb, csb);
+
 				idx.idx_flags |= idx_condition;
 			}
 			catch (const Exception&)
@@ -13631,6 +13506,13 @@ MetaId StoreIndexNode::create(thread_db* tdbb, jrd_tra* transaction)
 			}
 
 			delete csb;
+
+			if (dependency)
+			{
+				idx.idx_condition_statement->release(tdbb);
+				idx.idx_condition_statement = nullptr;
+				raiseIndexSessionDependent(indexName, dependency);
+			}
 		}
 
 		// Here we need dirty reads from database (first of all from
@@ -13837,6 +13719,7 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 	}
 
 	CompilerScratch* csb = nullptr;
+	const char* dependency = nullptr;
 
 	const auto dbb = tdbb->getDatabase();
 	const auto attachment = tdbb->getAttachment();
@@ -13904,6 +13787,9 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 			idx.idx_expression_statement = Statement::makeValueExpression(tdbb,
 				idx.idx_expression_node, idx.idx_expression_desc, csb, false);
 
+			if (checkSessionIndependent)
+				dependency = idx.idx_expression_node->sessionDependency(tdbb, csb);
+
 			// fake a description of the index
 
 			idx.idx_count = 1;
@@ -13938,6 +13824,9 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 				idx.idx_condition_statement = Statement::makeBoolExpression(tdbb,
 					idx.idx_condition_node, csb, false);
 
+				if (checkSessionIndependent && !dependency)
+					dependency = idx.idx_condition_node->sessionDependency(tdbb, csb);
+
 				idx.idx_flags |= idx_condition;
 			}
 			catch (const Exception&)
@@ -13957,6 +13846,16 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 	}
 
 	delete csb;
+
+	if (dependency)
+	{
+		if (idx.idx_expression_statement)
+			idx.idx_expression_statement->release(tdbb);
+		if (idx.idx_condition_statement)
+			idx.idx_condition_statement->release(tdbb);
+
+		raiseIndexSessionDependent(indexName, dependency);
+	}
 
 	if (active)
 	{
@@ -14484,7 +14383,10 @@ ModifyIndexNode* CreateIndexNode::store(thread_db* tdbb, MemoryPool& p, jrd_tra*
 	}
 
 	auto* rel = MetadataCache::getPerm<Cached::Relation>(tdbb, definition.relation, CacheFlag::AUTOCREATE);
-	return FB_NEW_POOL(p) StoreIndexNode(definition.index, rel, definition.expressionBlr.hasData(), definition.concurrently.asBool());
+	const auto node = FB_NEW_POOL(p) StoreIndexNode(definition.index, rel, definition.expressionBlr.hasData(),
+		definition.concurrently.asBool());
+	node->checkSessionIndependent = definition.checkSessionIndependent;
+	return node;
 }
 
 
@@ -14548,6 +14450,7 @@ void CreateIndexNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 	definition.descending = descending;
 	definition.inactive = !active;
 	definition.concurrently = concurrently;
+	definition.checkSessionIndependent = true;
 
 	if (segments && segments->hasData())
 	{
@@ -14559,7 +14462,7 @@ void CreateIndexNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 		BlrDebugWriter::BlrData computedValue;
 
 		defineComputed(dsqlScratch, relation, NULL,
-			computed, computedSource, computedValue, &name);
+			computed, computedSource, computedValue);
 
 		attachment->storeMetaDataBlob(tdbb, transaction, &definition.expressionSource, computedSource);
 		attachment->storeBinaryBlob(tdbb, transaction, &definition.expressionBlr, computedValue);
@@ -14574,7 +14477,7 @@ void CreateIndexNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 			ERR_post(Arg::Gds(isc_wish_list));
 
 		BlrDebugWriter::BlrData partialValue;
-		definePartial(dsqlScratch, relation, partial, partialValue, &name);
+		definePartial(dsqlScratch, relation, partial, partialValue);
 
 		attachment->storeMetaDataBlob(tdbb, transaction,
 			&definition.conditionSource, partial->source);

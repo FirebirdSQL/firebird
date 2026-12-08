@@ -2096,6 +2096,7 @@ public:
 		QualifiedName refRelation;
 		Firebird::ObjectsArray<MetaName> refColumns;
 		MetaName tableSpace;
+		bool checkSessionIndependent = false;
 	};
 
 public:
@@ -2153,6 +2154,9 @@ public:
 
 public:
 	void step2(thread_db* tdbb, jrd_tra* transaction) override;
+
+	// Set by CREATE INDEX only: gbak restore and ALTER INDEX ... ACTIVE keep what's in the database.
+	bool checkSessionIndependent = false;
 
 private:
 	MetaId create(thread_db* tdbb, jrd_tra* transaction);

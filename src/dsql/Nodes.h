@@ -705,6 +705,16 @@ public:
 	// but it's not constant (and thus cannot be used as an initializer expression).
 	virtual bool deterministic(thread_db* tdbb) const;
 
+	// Check if the expression gives the same result in every session: its time zone and DECFLOAT
+	// settings, the current date and time, the user and the context. Returns what it depends on, or
+	// nullptr. Runs on a compiled expression, where computed fields are already expanded.
+	virtual const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb);
+
+protected:
+	const char* childrenSessionDependency(thread_db* tdbb, CompilerScratch* csb, bool checkConversions);
+
+public:
+
 	// Check if expression could return NULL or expression can turn NULL into a true/false.
 	virtual bool possiblyUnknown() const;
 

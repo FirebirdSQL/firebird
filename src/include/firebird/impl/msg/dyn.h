@@ -326,4 +326,4 @@ FB_IMPL_MSG(DYN, 333, dyn_cant_set_ts_table, -901, "42", "000", "Cannot set tabl
 FB_IMPL_MSG(DYN, 334, dyn_cant_set_ts_index, -901, "42", "000", "Cannot set tablespace for temporary index @1")
 FB_IMPL_MSG(DYN, 335, dyn_dup_tablespace, -901, "42", "000", "Tablespace @1 already exists")
 FB_IMPL_MSG(DYN, 336, dyn_cannot_mod_sys_ts, -901, "42", "000", "Cannot ALTER or DROP system tablespace @1")
-FB_IMPL_MSG(DYN, 337, dyn_index_session_dependent, -901, "42", "000", "Expression or condition of index @1 depends on @2, which can differ between sessions")
+FB_IMPL_MSG(DYN, 337, dyn_index_session_dependent, -901, "42", "000", "Expression or condition of index @1 depends on the session (@2)")

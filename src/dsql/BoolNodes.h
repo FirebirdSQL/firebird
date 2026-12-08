@@ -103,6 +103,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	BoolExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
 
