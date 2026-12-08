@@ -4,6 +4,7 @@
 
 #include "boost/test/unit_test.hpp"
 #include "../common/isc_s_proto.h"
+#include "../common/StatusHolder.h"
 #include <array>
 #include <atomic>
 #include <cerrno>
