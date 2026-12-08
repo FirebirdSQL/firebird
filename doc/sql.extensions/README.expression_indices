@@ -31,3 +31,13 @@ Expression indices
        for a retrieval/sorting.
     2. Expression indices have exactly the same features and limitations as usual indices, with the
        only exception that, by definition, they cannot be composite (multi-segment).
+    3. Since Firebird 6, the expression must give the same result in every session (see #9420).
+       An index key is computed in the session that stores the row and looked up in the session
+       that reads it, so CREATE INDEX refuses an expression that depends on the session time zone
+       (a cast between a type WITH TIME ZONE and one without, AT LOCAL), on the DECFLOAT rounding
+       (a cast or ROUND/QUANTIZE that rounds a DECFLOAT), on CURRENT_DATE, CURRENT_TIMESTAMP and
+       the like, or on CURRENT_USER, CURRENT_ROLE, RDB$GET_CONTEXT, GEN_UUID and sequences.
+       EXTRACT, DATEDIFF and TRUNC give the same result in every session and are allowed:
+         CREATE INDEX IDX3 ON T3 COMPUTED BY ( CAST(TS AS TIMESTAMP) );         -- refused
+         CREATE INDEX IDX3 ON T3 COMPUTED BY ( EXTRACT(HOUR FROM TS) );         -- allowed
+       Existing indices, and indices restored by gbak, are not checked.

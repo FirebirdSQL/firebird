@@ -39,4 +39,8 @@ Partial indices
        c) Search condition defined for the index specifies IS NOT NULL and the
           WHERE condition includes an expression on the same field that is known to
           ignore NULLs.
+    3. Since Firebird 6, the search condition must give the same result in every session
+       (see #9420): CREATE INDEX refuses a condition that uses CURRENT_DATE, CURRENT_TIMESTAMP
+       and the like, or depends on the session time zone or DECFLOAT rounding, as described in
+       README.expression_indices. Existing indices, and indices restored by gbak, are not checked.
 
