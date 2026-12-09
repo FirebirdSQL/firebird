@@ -154,6 +154,8 @@ Retrieval::Retrieval(thread_db* aTdbb, Optimizer* opt, StreamType streamNumber,
 	  indexScratches(getPool()),
 	  inversionCandidates(getPool())
 {
+	fb_assert(csb);
+
 	const auto dbb = tdbb->getDatabase();
 
 	const auto tail = &csb->csb_rpt[stream];
@@ -1273,8 +1275,6 @@ InversionNode* Retrieval::makeIndexScanNode(IndexScratch* indexScratch) const
 
 	const auto idx = indexScratch->index;
 	auto& segments = indexScratch->segments;
-
-	fb_assert(csb);
 
 	// For external requests, determine index name (to be reported in plans)
 	QualifiedName indexName;
