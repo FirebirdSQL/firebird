@@ -8175,7 +8175,18 @@ bool LiteralNode::sameAs(const ExprNode* other, bool ignoreStreams) const
 	const LiteralNode* const otherNode = nodeAs<LiteralNode>(other);
 	fb_assert(otherNode);
 
-	if (!DSC_EQUIV(&litDesc, &otherNode->litDesc, true))
+	// Fast path: identical descriptors are compared as plain bytes
+	if (DSC_EQUIV(&litDesc, &otherNode->litDesc, true))
+	{
+		return !memcmp(litDesc.dsc_address, otherNode->litDesc.dsc_address,
+					   litDesc.dsc_length);
+	}
+
+	// Literals of incompatible data types (a string and a number, for example)
+	// are never the same, as comparing a third value with either of them may
+	// deliver different results, i.e. the corresponding predicates are not
+	// equivalent (see #9352).
+	if (!litDesc.isText() || !otherNode->litDesc.isText())
 		return false;
 
 	try
@@ -8183,7 +8194,12 @@ bool LiteralNode::sameAs(const ExprNode* other, bool ignoreStreams) const
 		const auto tdbb = JRD_get_thread_data();
 		ThreadStatusGuard guard(tdbb);
 
-		return MOV_compare(tdbb, &litDesc, &otherNode->litDesc) == 0;
+		// Strings are matched after converting them to the common determinator
+		// (this keeps index expressions and partial index conditions usable in
+		// connections with another character set, see #5406), but the trailing
+		// spaces are significant here (see #9353).
+		return CVT2_same_strings(&litDesc, &otherNode->litDesc,
+								 tdbb->getAttachment()->att_dec_status);
 	}
 	catch (const status_exception&)
 	{} // no-op
@@ -9678,7 +9694,8 @@ ValueExprNode* OverNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 static RegisterNode<ParameterNode> regParameterNode({blr_parameter, blr_parameter2});
 
 ParameterNode::ParameterNode(MemoryPool& pool)
-	: TypedNode<ValueExprNode, ExprNode::TYPE_PARAMETER>(pool)
+	: TypedNode<ValueExprNode, ExprNode::TYPE_PARAMETER>(pool),
+	  dsqlName(pool)
 {
 }
 
@@ -9704,6 +9721,7 @@ string ParameterNode::internalPrint(NodePrinter& printer) const
 {
 	ValueExprNode::internalPrint(printer);
 
+	NODE_PRINT(printer, dsqlName);
 	NODE_PRINT(printer, dsqlParameterIndex);
 	NODE_PRINT(printer, dsqlParameter);
 	NODE_PRINT(printer, message);
@@ -9723,13 +9741,35 @@ ValueExprNode* ParameterNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 					Arg::Gds(isc_dsql_command_err));
 	}
 
-	auto msg = dsqlParameter ? dsqlParameter->par_message :
-		dsqlScratch->getDsqlStatement()->getSendMsg();
+	const auto sendMsg = dsqlScratch->getDsqlStatement()->getSendMsg();
+	const auto msg = dsqlParameter ? dsqlParameter->par_message : sendMsg;
+
+	// Checked here and not in the parser, as positional output arguments of CALL are not input parameters.
+	if (msg == sendMsg)
+	{
+		const auto paramFlag = dsqlName.hasData() ?
+			DsqlCompilerScratch::FLAG_NAMED_PARAMS : DsqlCompilerScratch::FLAG_POSITIONAL_PARAMS;
+		const auto otherParamFlag = dsqlName.hasData() ?
+			DsqlCompilerScratch::FLAG_POSITIONAL_PARAMS : DsqlCompilerScratch::FLAG_NAMED_PARAMS;
+
+		if (dsqlScratch->flags & otherParamFlag)
+		{
+			ERRD_post(
+				Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				Arg::Gds(isc_dsql_mixed_named_positional_params));
+		}
+
+		dsqlScratch->flags |= paramFlag;
+	}
 
 	auto node = FB_NEW_POOL(dsqlScratch->getPool()) ParameterNode(dsqlScratch->getPool());
+	node->dsqlName = dsqlName;
 	node->dsqlParameter = MAKE_parameter(msg, true, true, dsqlParameterIndex, nullptr);
 	node->dsqlParameterIndex = dsqlParameterIndex;
 	node->outerDecl = outerDecl;
+
+	if (dsqlName.hasData())
+		node->dsqlParameter->par_name = node->dsqlParameter->par_alias = dsqlName;
 
 	return node;
 }
@@ -14263,6 +14303,23 @@ ValueExprNode* VariableNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 				return FB_NEW_POOL(dsqlScratch->getPool()) PackageReferenceNode(dsqlScratch->getPool(),
 					constantFullName, blr_pkg_reference_to_constant, constantDsc);
 			}
+		}
+
+		// In DSQL (not PSQL) statements, an unresolved :name is a named parameter.
+		// That includes the DO part of USING, where :name may also be a declared parameter.
+		if (!node->dsqlVar &&
+			dsqlNamedParamIndex &&
+			!dsqlScratch->isPsql() &&
+			!dsqlScratch->mainScratch &&
+			!(dsqlScratch->flags & (DsqlCompilerScratch::FLAG_DDL | DsqlCompilerScratch::FLAG_EXEC_BLOCK)))
+		{
+			delete node;
+
+			const auto paramNode = FB_NEW_POOL(dsqlScratch->getPool()) ParameterNode(dsqlScratch->getPool());
+			paramNode->dsqlName = dsqlName;
+			paramNode->dsqlParameterIndex = dsqlNamedParamIndex;
+
+			return paramNode->dsqlPass(dsqlScratch);
 		}
 
 		PASS1_field_unknown(NULL, dsqlName.toQuotedString().c_str(), this);

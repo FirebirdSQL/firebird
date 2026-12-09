@@ -5017,6 +5017,7 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 
 	const USHORT origLen = DTYPE_IS_TEXT(origFld.dyn_dsc.dsc_dtype) ?
 		origFld.dyn_charlen : DSC_string_length(&origFld.dyn_dsc);
+	USHORT minLen = origLen;
 
 	// Check to make sure that the old and new types are compatible
 	switch (origFld.dyn_dtype)
@@ -5062,6 +5063,20 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 			{
 				// msg 208: New size specified for column %s must be at least %d characters.
 				errorCode = isc_dyn_char_fld_too_small;
+			}
+			else
+			{
+				// NONE and OCTETS take the old bytes as they are, one character per byte, so
+				// they need room for the old length in bytes - #5036 (CORE-4730).
+				const auto newCharSet = newFld.dyn_dsc.getCharSet();
+
+				if ((newCharSet == CS_NONE || newCharSet == CS_BINARY) &&
+					newCharSet != origFld.dyn_dsc.getCharSet() &&
+					newFld.dyn_charbytelen < origFld.dyn_charbytelen)
+				{
+					minLen = origFld.dyn_charbytelen;
+					errorCode = isc_dyn_char_fld_too_small;
+				}
 			}
 			break;
 
@@ -5392,7 +5407,7 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 	case isc_dyn_char_fld_too_small:
 		// msg 208: New size specified for column %s must be at least %d characters.
 		status_exception::raise(
-			Arg::Gds(errorCode) << origFld.dyn_fld_name.toQuotedString() << Arg::Num(origLen));
+			Arg::Gds(errorCode) << origFld.dyn_fld_name.toQuotedString() << Arg::Num(minLen));
 		break;
 
 	case isc_dyn_scale_too_big:
@@ -11719,7 +11734,8 @@ void AlterRelationNode::alterLocalTempTable(thread_db* tdbb, DsqlCompilerScratch
 							lttField.charSetId.value_or(CS_NONE), lttField.collationId.value_or(COLLATE_NONE));
 
 						origDom.dyn_fld_name.object = lttField.name;
-						origDom.dyn_charbytelen = lttField.desc.dsc_length;
+						origDom.dyn_charbytelen = DTYPE_IS_TEXT(lttField.desc.dsc_dtype) ?
+							DSC_string_length(&lttField.desc) : lttField.desc.dsc_length;
 						origDom.dyn_dtype = blr_dtypes[lttField.desc.dsc_dtype];
 						origDom.dyn_precision = lttField.precision;
 						origDom.dyn_sub_type = lttField.desc.dsc_sub_type;
@@ -11733,6 +11749,8 @@ void AlterRelationNode::alterLocalTempTable(thread_db* tdbb, DsqlCompilerScratch
 
 						newDom.dyn_fld_name.object = field->fld_name;
 						newDom.dyn_charbytelen = field->length;
+						if (field->dtype == dtype_varying)
+							newDom.dyn_charbytelen -= sizeof(USHORT);
 						newDom.dyn_dtype = blr_dtypes[field->dtype];
 						newDom.dyn_precision = field->precision;
 						newDom.dyn_sub_type = field->subType;

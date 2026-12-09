@@ -141,12 +141,14 @@ public:
 		{
 			header->ownerPid = (int) getpid();
 			header->ownerId = ++IPC_MESSAGE_COUNTER;
-			header->alive = 1;
 
 #ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
 			new (&header->receiverSignal) IpcSharedSignal();
 			new (&header->senderSignal) IpcSharedSignal();
 #endif
+
+			// Senders use the signals only after they see alive, so build them first
+			header->alive.store(1, std::memory_order_release);
 		}
 
 		string signalPrefix;
@@ -176,6 +178,10 @@ public:
 		if (init)
 		{
 			const auto header = reinterpret_cast<Header*>(sm->sh_mem_header);
+
+			// A file left by a receiver that died can keep its contents (its space is
+			// fallocate()d on Linux): nobody is alive in it now.
+			memset(static_cast<MemoryHeader*>(header) + 1, 0, sizeof(Header) - sizeof(MemoryHeader));
 
 			// Initialize the shared data header.
 			initHeader(header);
@@ -299,14 +305,16 @@ inline IpcMessageReceiver<Message>::IpcMessageReceiver(const IpcMessageParameter
 template <MessageConcept Message>
 inline IpcMessageReceiver<Message>::~IpcMessageReceiver()
 {
-	const auto header = ipc.sharedMemory.getHeader();
-
 	disconnect();
 
 #ifdef IPC_MESSAGE_USE_SHARED_SIGNAL
-	header->receiverSignal.~IpcSharedSignal();
-	header->senderSignal.~IpcSharedSignal();
+	// The signals are not destroyed: a sender may still be inside send() on them after we have
+	// received its message, and on macOS a destroyed pthread mutex fails with EINVAL. On Linux
+	// pthread_cond_destroy() waits forever for a waiter whose process died inside the wait.
+	// The memory is unmapped and the file removed anyway, and senders check alive first.
 #elif !defined(WIN_NT)
+	const auto header = ipc.sharedMemory.getHeader();
+
 	string signalPrefix;
 	signalPrefix.printf(IPC_MESSAGE_SIGNAL_FORMAT, (int) header->ownerPid, (int) header->ownerId);
 
@@ -441,6 +449,14 @@ inline bool IpcMessageSender<Message>::send(const Message& message, std::functio
 
 		if (idleFunc)
 			idleFunc();
+	}
+
+	// The receiver may have gone while we waited for the mutex, or before we opened its file:
+	// then nobody will acknowledge, and the signals of a file we initialized were never built.
+	if (!header->alive.load(std::memory_order_acquire))
+	{
+		disconnected = true;
+		return false;
 	}
 
 	if constexpr (IpcMessageObjectImpl<Message>::isMessagePair)

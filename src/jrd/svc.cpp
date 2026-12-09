@@ -1800,6 +1800,9 @@ void Service::query(USHORT			send_item_length,
 			length = MIN(end - (info + 4), l);
 			get(info + 3, length, GET_BINARY, 0, &length);
 			info = INF_put_item(item, length, info + 3, info, end);
+			if (info == nullptr)
+				return;
+
 			if (length != l)
 			{
 				*info++ = isc_info_truncated;
@@ -1861,6 +1864,8 @@ void Service::query(USHORT			send_item_length,
 			// with an indication that more is available.
 
 			info = INF_put_item(item, length, info + 3, info, end);
+			if (info == nullptr)
+				return;
 
 			if (svc_timeout)
 				*info++ = isc_info_svc_timeout;
@@ -2876,6 +2881,7 @@ bool Service::process_switches(ClumpletReader& spb, string& switches)
 			{
 			case isc_spb_sts_table:
 			case isc_spb_sts_schema:
+			case isc_spb_sts_tablespace:
 				if (!get_action_svc_parameter(spb.getClumpTag(), dba_in_sw_table, switches))
 				{
 					return false;

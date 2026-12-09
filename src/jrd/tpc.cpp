@@ -110,6 +110,8 @@ bool TipCache::SnapshotsInitializer::initialize(SharedMemoryBase* sm, bool initF
 	const ULONG dataSize = sm->sh_mem_length_mapped - offsetof(SnapshotList, slots[0]);
 	header->slots_allocated.store(dataSize / sizeof(SnapshotData), std::memory_order_relaxed);
 
+	memset(header->slots, 0, dataSize);
+
 	return true;
 }
 
@@ -956,9 +958,16 @@ SnapshotHandle TipCache::allocateSnapshotSlot(SnapshotHandle minSlot)
 	}
 
 	snapshots = m_snapshots->getHeader();
+
+	const auto oldAllocated = snapshots->slots_allocated.load(std::memory_order_relaxed);
+
 	snapshots->slots_allocated.store(
 		static_cast<ULONG>((m_snapshots->sh_mem_length_mapped - offsetof(SnapshotList, slots[0])) / sizeof(SnapshotData)),
 		std::memory_order_release);
+
+	const auto nowAllocated = snapshots->slots_allocated.load(std::memory_order_relaxed);
+	memset(snapshots->slots + oldAllocated, 0, (nowAllocated - oldAllocated) * sizeof(SnapshotData));
+
 #else
 	// NS: I do not intend to assign a code to this condition, because I think that we do not
 	// support platforms without HAVE_OBJECT_MAP capability, and the code below needs to be cleaned out

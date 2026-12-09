@@ -1162,7 +1162,7 @@ namespace Jrd
 				SINT64 rangeScan[2];
 				bool rangeScanCurrent[2];	// the last search found the bound at the current record
 
-				// Peer group of the current record, for RANGE frames with exclusion and GROUPS frames.
+				// Peer group of the current record, for RANGE frames located per record and GROUPS frames.
 				SINT64 peerGroupStart, peerGroupEnd;
 				SINT64 groupIndex;		// index of the peer group of the current record in the partition
 
@@ -1212,7 +1212,7 @@ namespace Jrd
 
 		private:
 			void getFrameValue(thread_db* tdbb, Request* request,
-				const Frame* frame, impure_value_ex* impureValue) const;
+				const Frame* frame, impure_value_ex* impureValue, bool* changed = nullptr) const;
 
 			Block getPeerBlock(thread_db* tdbb, Request* request, Impure* impure,
 				SINT64 position) const;
@@ -1222,6 +1222,7 @@ namespace Jrd
 			unsigned getIncludedBlocks(const Block& window, const Block& exclusion1, const Block& exclusion2,
 				Block* included) const;
 
+			bool reusesPeerFrame() const;
 			SINT64 locateFrameRange(thread_db* tdbb, Request* request, Impure* impure,
 				const Frame* frame, const dsc* offsetDesc, SINT64 position) const;
 			SINT64 locateFrameGroups(thread_db* tdbb, Request* request, Impure* impure,

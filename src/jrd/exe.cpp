@@ -787,7 +787,7 @@ void EXE_receive(thread_db* tdbb,
 					{
 						const DSC* desc = &format->fmt_desc[i];
 
-						if (desc->isBlob())
+						if (DTYPE_IS_BLOB(desc->dsc_dtype))
 						{
 							const bid* id = (bid*) (static_cast<UCHAR*>(buffer) + (ULONG)(IPTR) desc->dsc_address);
 

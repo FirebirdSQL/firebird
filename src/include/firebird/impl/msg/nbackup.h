@@ -86,3 +86,5 @@ FB_IMPL_MSG(NBACKUP, 85, nbackup_clean_hist_misuse, -901, "00", "000", "Switch -
 FB_IMPL_MSG(NBACKUP, 86, nbackup_clean_hist_missed, -901, "00", "000", "-KEEP can be used only with -CLEAN_HISTORY")
 FB_IMPL_MSG(NBACKUP, 87, nbackup_keep_hist_missed, -901, "00", "000", "-KEEP is required with -CLEAN_HISTORY")
 FB_IMPL_MSG(NBACKUP, 88, nbackup_second_keep_switch, -901, "00", "000", "-KEEP can be used one time only")
+FB_IMPL_MSG_NO_SYMBOL(NBACKUP, 89, "Enter name of the incremental backup file (\".\" - do not restore further):")
+FB_IMPL_MSG(NBACKUP, 90, nbackup_miss_backup_file, -901, "00", "000", "No backup file provided for incremental restore")

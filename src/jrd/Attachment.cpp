@@ -878,6 +878,8 @@ void Attachment::createMetaTransaction(thread_db* tdbb)
 {
 	if (!att_meta_transaction)
 	{
+		AutoSetRestoreFlag preventAutoSweep(&att_flags, ATT_no_cleanup, true);
+
 		att_meta_transaction = TRA_start(tdbb,
 			TRA_readonly | TRA_ignore_limbo | TRA_read_committed | TRA_rec_version | TRA_meta,
 			DEFAULT_LOCK_TIMEOUT);
