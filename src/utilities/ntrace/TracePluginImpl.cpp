@@ -644,15 +644,20 @@ void TracePluginImpl::appendGlobalCounts(IPerformanceStats* stats)
 		// Holds counters: IPerformanceCounters::PAGE_{FETCHES|READS|MARKS|WRITES}
 		static constexpr unsigned GLOBAL_COUNTERS = 4;
 		SINT64 globalCounters[GLOBAL_COUNTERS] = {0};
+		bool hasNonPrimaryTablespaces = false;
 
 		// First pass: summarize counters and report them as a one-liner
 
 		for (unsigned i = 0; i < count; i++)
 		{
 			const auto counters = pageCounters->getObjectCounters(i);
+			const auto id = pageCounters->getObjectId(i);
+
+			if (id != DB_PAGE_SPACE)
+				hasNonPrimaryTablespaces = true;
+
 			for (unsigned j = 0; j < GLOBAL_COUNTERS; j++)
 				globalCounters[j] += counters[j];
-
 		}
 
 		auto addSummaryStat = [&](unsigned index, const char* suffix)
@@ -671,7 +676,7 @@ void TracePluginImpl::appendGlobalCounts(IPerformanceStats* stats)
 
 		record.append(NEWLINE);
 
-		if (config.print_perf)
+		if (config.print_perf && hasNonPrimaryTablespaces)
 		{
 			// Second pass: report one line per tablespace
 
