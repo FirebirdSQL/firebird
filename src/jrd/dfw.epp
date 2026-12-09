@@ -427,8 +427,7 @@ static bool deps_to_disk(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 
 // ----------------------------------------------------------------
 
-static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction,
-	const QualifiedName& fieldName);
+static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction, const QualifiedName& fieldName);
 static void check_filename(thread_db*, const Firebird::string&, bool);
 static bool	find_depend_in_dfw(thread_db*, const QualifiedName&, USHORT, USHORT, jrd_tra*);
 static void get_trigger_dependencies(DeferredWork*, bool, jrd_tra*);
@@ -512,13 +511,12 @@ void DFW_raiseRelationInUseError(const RelationPermanent* relation)
 	raiseObjectInUseError(obj_type, relation->getName());
 }
 
-void ProtectRelations::RelationLock::takeLock(thread_db* tdbb, jrd_tra* transaction)
+void ProtectRelations::RelationLock::takeLock(thread_db* tdbb, jrd_tra* transaction, SSHORT wait)
 {
 	m_lock = RLCK_transaction_relation_lock(tdbb, transaction, m_relation);
 	m_level = m_lock->lck_logical;
 	const auto physical = m_lock->lck_physical;		// lck_physical could be greater than lck_logical
 
-	const auto wait = transaction->getLockWait();
 	bool locked = false;
 
 	// Internal "compatible" locks requires special handling, details in lck.cpp
@@ -2882,8 +2880,7 @@ static string get_string(const dsc* desc)
 }
 
 
-static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction,
-	const QualifiedName& fieldName)
+static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction, const QualifiedName& fieldName)
 {
 /**************************************
  *
@@ -2906,6 +2903,43 @@ static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction,
 
 	for (FB_SIZE_T pos = 0; !err && pos < names.getCount(); ++pos)
 	{
+		for (auto& dep : transaction->tra_dependencies)
+		{
+			if (dep.dependency_type == obj_computed &&
+				dep.dependency.objType == obj_relation &&
+				dep.object_name == names[pos])
+			{
+				AUTO_HANDLE(request);
+				auto& dpdo_name = dep.dependency.relation->getName();
+				MetaName field_name = MET_dep_field_name(tdbb, dep.dependency, dep.dependency.relation, nullptr);
+
+				FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
+					RFL IN RDB$RELATION_FIELDS
+					WITH RFL.RDB$SCHEMA_NAME = dpdo_name.schema.c_str() AND
+						 RFL.RDB$RELATION_NAME = dpdo_name.object.c_str() AND
+						 RFL.RDB$FIELD_NAME = field_name.c_str()
+				{
+					const QualifiedName fieldSource(RFL.RDB$FIELD_SOURCE, RFL.RDB$FIELD_SOURCE_SCHEMA_NAME);
+
+					if (fieldName == fieldSource)
+					{
+						err = true;
+						break;
+					}
+
+					if (!sortedNames.exist(fieldSource))
+					{
+						sortedNames.add(fieldSource);
+						names.add(fieldSource);
+					}
+				}
+				END_FOR
+			}
+		}
+
+		if (err)
+			break;
+
 		AutoCacheRequest request(tdbb, irq_comp_circ_dpd, IRQ_REQUESTS);
 
 		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
@@ -3331,9 +3365,10 @@ static bool modify_field(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 
 	case 2:
 	case 3:
+	case 4:
 		return true;
 
-	case 4:	// after scan_relation (phase 3)
+	case 5:	// after store dependencies (phase 3 & 4)
 		check_computed_dependencies(tdbb, transaction, work->getQualifiedName());
 		break;
 	}
@@ -4942,7 +4977,7 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	memset(&idx, 0, sizeof(idx));
 
 	idx.idx_id = lttIndex->id;
-	idx.idx_count = lttIndex->columns.getCount();
+	idx.idx_count = lttIndex->segments.getCount();
 	idx.idx_flags = 0;
 
 	if (lttIndex->unique)
@@ -4953,14 +4988,14 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	// Build the index key descriptors from LTT field info
 	int keyPos = 0;
 
-	for (const auto& colName : lttIndex->columns)
+	for (const auto& segment : lttIndex->segments)
 	{
 		// Find the field in the LTT
 		bool found = false;
 
 		for (const auto& field : ltt->fields)
 		{
-			if (field.name == colName)
+			if (field.name == segment.name)
 			{
 				idx.idx_rpt[keyPos].idx_field = field.id;
 
@@ -4970,7 +5005,9 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 					DTYPE_IS_TEXT(field.desc.dsc_dtype) ?
 						TTypeId(field.charSetId.value_or(CS_NONE), field.collationId.value_or(COLLATE_NONE)) :
 						ttype_none);
+
 				idx.idx_rpt[keyPos].idx_itype = idxType;
+				idx.idx_rpt[keyPos].idx_length = segment.length;
 
 				found = true;
 				break;
@@ -4989,9 +5026,10 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	{	// scope
 		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, true);
 
+		IndexCreation creation(IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(), transaction);
 		SelectivityList selectivity(*tdbb->getDefaultPool());
-		IDX_create_index(tdbb, IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(),
-			&lttIndex->id, transaction, selectivity);
+
+		IDX_create_index(tdbb, creation, &lttIndex->id, selectivity);
 	}
 
 	// Update index on the current instance if it exists
@@ -5001,10 +5039,11 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 
 		if (relation->getPages(tdbb, 0, false))
 		{
+			IndexCreation creation(IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(), transaction);
 			SelectivityList selectivity(*tdbb->getDefaultPool());
+
 			idx.idx_root = 0;
-			IDX_create_index(tdbb, IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(),
-				&lttIndex->id, transaction, selectivity);
+			IDX_create_index(tdbb, creation, &lttIndex->id, selectivity);
 		}
 	}
 
@@ -5015,7 +5054,7 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	auto& attPool = *attachment->att_pool;
 	AutoPtr<IndexVersion> idv = FB_NEW_POOL(attPool) IndexVersion(attPool, idp);
 	idv->setLtt(tdbb, lttIndex->name, lttIndex->unique, lttIndex->descending,
-		lttIndex->columns.getCount(), lttIndex->inactive);
+		lttIndex->segments.getCount(), lttIndex->inactive);
 
 	idp->storeObject(tdbb, idv, 0);
 	idv.release();

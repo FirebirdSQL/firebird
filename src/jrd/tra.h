@@ -293,6 +293,7 @@ public:
 	TransactionBitmap*	tra_commit_sub_trans;	// committed sub-transactions
 	Savepoint*	tra_save_point;			// list of savepoints
 	Savepoint*	tra_save_free;			// free savepoints
+	VerbAction* tra_action_free;		// free verb actions
 	SavNumber tra_save_point_number;	// next save point number to use
 	ULONG tra_flags;
 	DeferredJob*	tra_deferred_job;	// work deferred to commit time
@@ -402,6 +403,23 @@ public:
 		return record;
 	}
 
+	VerbAction* getVerbAction()
+	{
+		auto action = tra_action_free;
+		if (action)
+			tra_action_free = action->vct_next;
+		else
+			action = FB_NEW_POOL(*tra_pool) VerbAction();
+
+		return action;
+	}
+
+	void freeVerbAction(VerbAction* action)
+	{
+		action->vct_next = tra_action_free;
+		tra_action_free = action;
+	}
+
 	void unlinkFromAttachment();
 	void linkToAttachment(Attachment* attachment) noexcept;
 	static void tra_abort(const char* reason);
@@ -430,6 +448,11 @@ public:
 			tra_gen_ids = FB_NEW_POOL(*tra_pool) GenIdCache(*tra_pool);
 
 		return tra_gen_ids;
+	}
+
+	bool isTablespaceLocked(ULONG pageSpaceId) const
+	{
+		return tra_tablespaces.exist(pageSpaceId);
 	}
 
 	void lockTablespace(thread_db* tdbb, ULONG pageSpaceId)
@@ -485,7 +508,8 @@ inline constexpr ULONG TRA_meta					= 0x1000000L;	// transaction is used to load
 
 // flags derived from TPB, see also transaction_options() at tra.cpp
 inline constexpr ULONG TRA_OPTIONS_MASK = (TRA_degree3 | TRA_readonly | TRA_ignore_limbo | TRA_read_committed |
-	TRA_autocommit | TRA_rec_version | TRA_read_consistency | TRA_no_auto_undo | TRA_restart_requests | TRA_auto_release_temp_blobid);
+	TRA_autocommit | TRA_rec_version | TRA_read_consistency | TRA_no_auto_undo | TRA_restart_requests |
+	TRA_auto_release_temp_blobid | TRA_meta);
 
 inline constexpr int TRA_MASK				= 3;
 //inline constexpr int TRA_BITS_PER_TRANS	= 2;

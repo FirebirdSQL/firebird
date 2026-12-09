@@ -1083,7 +1083,7 @@ void BulkInsertNode::assignValues(thread_db* tdbb, Request* request, jrd_rel* re
 		auto assign = nodeAs<AssignmentNode>(stmt);
 		//EXE_assignment(tdbb, assign);
 
-		if (assign->hasLineColumn)
+		if (assign->flags & FLAG_LINE_COLUMN)
 		{
 			request->req_src_line = assign->line;
 			request->req_src_column = assign->column;
@@ -1277,7 +1277,7 @@ const StmtNode* CompoundStmtNode::execute(thread_db* tdbb, Request* request, Exe
 			{
 				const StmtNode* stmt = i->getObject();
 
-				if (stmt->hasLineColumn)
+				if (stmt->flags & FLAG_LINE_COLUMN)
 				{
 					request->req_src_line = stmt->line;
 					request->req_src_column = stmt->column;
@@ -1827,7 +1827,23 @@ DmlNode* DeclareLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compile
 					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index segment count");
 
 				for (USHORT i = 0; i < segmentCount; ++i)
-					index.fieldIds.add(blrReader.getWord());
+				{
+					if (blrReader.getByte() != blr_dcl_local_table_index_segment)
+						PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index segment subcode");
+
+					auto& segment = index.segments.add();
+					segment.fieldId = blrReader.getWord();
+					segment.length = 0;
+
+					if (blrReader.peekByte() == blr_dcl_local_table_index_seg_length)
+					{
+						blrReader.getByte();
+						segment.length = blrReader.getWord();
+					}
+				}
+
+				if (blrReader.getByte() != blr_end)
+					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index terminator");
 
 				break;
 			}
@@ -1902,13 +1918,23 @@ DmlNode* DeclareLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compile
 
 			indexNames.add(index.name);
 
-			for (const auto fieldId : index.fieldIds)
+			for (const auto& segment: index.segments)
 			{
-				if (fieldId >= fieldCount)
+				if (segment.fieldId >= fieldCount)
 					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index field id");
 
-				if (node->format->fmt_desc[fieldId].dsc_dtype == dtype_blob)
+				const auto fieldType = node->format->fmt_desc[segment.fieldId].dsc_dtype;
+				if (fieldType == dtype_blob)
 					PAR_error(csb, Arg::Gds(isc_random) << "BLOB fields cannot be indexed in local tables");
+
+				if (segment.length && fieldType > dtype_any_text)
+				{
+					string msg;
+					msg.printf("Attempt to specify a length for non-text field %s in index %s",
+						node->fieldNames[segment.fieldId].c_str(), index.name.toQuotedString().c_str());
+
+					PAR_error(csb, Arg::Gds(isc_random) << msg);
+				}
 			}
 		}
 	}
@@ -2058,10 +2084,10 @@ DeclareLocalTableNode* DeclareLocalTableNode::dsqlPass(DsqlCompilerScratch* dsql
 						ERRD_post(Arg::Gds(isc_no_dup) << indexNode->name.toQuotedString());
 				}
 
-				fb_assert(indexNode->columns);
+				fb_assert(indexNode->segments && indexNode->segments->hasData());
 
-				if (indexNode->columns->items.getCount() == 0 ||
-					indexNode->columns->items.getCount() > MAX_INDEX_SEGMENTS)
+				if (indexNode->segments->getCount() == 0 ||
+					indexNode->segments->getCount() > MAX_INDEX_SEGMENTS)
 				{
 					status_exception::raise(Arg::Gds(isc_idx_key_err) << indexNode->name.toQuotedString());
 				}
@@ -2071,14 +2097,13 @@ DeclareLocalTableNode* DeclareLocalTableNode::dsqlPass(DsqlCompilerScratch* dsql
 				index.unique = indexNode->unique;
 				index.descending = indexNode->descending;
 
-				for (const auto indexColumn : indexNode->columns->items)
+				for (const auto& segment : *indexNode->segments)
 				{
-					const auto fieldName = nodeAs<FieldNode>(indexColumn)->dsqlName;
 					const dsql_fld* field = nullptr;
 
 					for (auto existing = dsqlRelation->rel_fields; existing; existing = existing->fld_next)
 					{
-						if (existing->fld_name == fieldName)
+						if (existing->fld_name == segment.name)
 						{
 							field = existing;
 							break;
@@ -2088,16 +2113,23 @@ DeclareLocalTableNode* DeclareLocalTableNode::dsqlPass(DsqlCompilerScratch* dsql
 					if (!field)
 					{
 						status_exception::raise(
-							Arg::Gds(isc_dyn_column_does_not_exist) << fieldName.c_str() << dsqlName.toQuotedString());
+							Arg::Gds(isc_dyn_column_does_not_exist) << segment.name.c_str() << dsqlName.toQuotedString());
 					}
 
 					if (field->dtype == dtype_blob)
-						status_exception::raise(Arg::Gds(isc_blob_idx_err) << fieldName.c_str());
+						status_exception::raise(Arg::Gds(isc_blob_idx_err) << index.name.c_str());
 
-					if (std::find(index.fieldIds.begin(), index.fieldIds.end(), field->fld_id) != index.fieldIds.end())
-						status_exception::raise(Arg::Gds(isc_key_field_err) << indexNode->name.toQuotedString());
+					const auto foundSeg = std::find_if(index.segments.begin(), index.segments.end(),
+						[field](const auto& seg) { return seg.fieldId == field->fld_id; });
 
-					index.fieldIds.add(field->fld_id);
+					if (foundSeg != index.segments.end())
+					{
+						// msg 240 "Field %s cannot be used twice in index %s"
+						status_exception::raise(
+							Arg::PrivateDyn(240) << field->fld_name.c_str() << index.name.toQuotedString());
+					}
+
+					index.segments.add({field->fld_id, segment.length});
 				}
 
 				break;
@@ -2167,10 +2199,21 @@ void DeclareLocalTableNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 				flags |= blr_dcl_local_table_index_descending;
 
 			dsqlScratch->appendUChar(flags);
-			dsqlScratch->appendUChar(index.fieldIds.getCount());
+			dsqlScratch->appendUChar(index.segments.getCount());
 
-			for (const auto fieldId : index.fieldIds)
-				dsqlScratch->appendUShort(fieldId);
+			for (const auto& segment : index.segments)
+			{
+				dsqlScratch->appendUChar(blr_dcl_local_table_index_segment);
+				dsqlScratch->appendUShort(segment.fieldId);
+
+				if (segment.length)
+				{
+					dsqlScratch->appendUChar(blr_dcl_local_table_index_seg_length);
+					dsqlScratch->appendUShort(segment.length);
+				}
+			}
+
+			dsqlScratch->appendUChar(blr_end);
 		}
 
 		dsqlScratch->appendUChar(blr_end);
@@ -2316,7 +2359,7 @@ jrd_rel* DeclareLocalTableNode::getRelation(thread_db* tdbb, Request* request) c
 		const auto& index = indexes[i];
 		auto* idp = permanent->rel_indices.ensurePermanent(tdbb, i);
 		AutoPtr<IndexVersion> idv(FB_NEW_POOL(pool) IndexVersion(pool, idp));
-		idv->setLtt(tdbb, QualifiedName(index.name), index.unique, index.descending, index.fieldIds.getCount());
+		idv->setLtt(tdbb, QualifiedName(index.name), index.unique, index.descending, index.segments.getCount());
 		idp->storeObject(tdbb, idv, 0);
 		idv.release();
 	}
@@ -2335,7 +2378,7 @@ void DeclareLocalTableNode::getIndexDescription(thread_db* tdbb, FB_SIZE_T index
 
 	const auto& index = indexes[indexId];
 	idx->idx_id = indexId;
-	idx->idx_count = index.fieldIds.getCount();
+	idx->idx_count = index.segments.getCount();
 
 	if (index.unique)
 		idx->idx_flags |= idx_unique;
@@ -2343,14 +2386,15 @@ void DeclareLocalTableNode::getIndexDescription(thread_db* tdbb, FB_SIZE_T index
 	if (index.descending)
 		idx->idx_flags |= idx_descending;
 
-	for (FB_SIZE_T i = 0; i < index.fieldIds.getCount(); ++i)
+	for (FB_SIZE_T i = 0; i < index.segments.getCount(); ++i)
 	{
-		const auto fieldId = index.fieldIds[i];
-		const auto& desc = format->fmt_desc[fieldId];
+		const auto& segment = index.segments[i];
+		const auto& desc = format->fmt_desc[segment.fieldId];
 
-		idx->idx_rpt[i].idx_field = fieldId;
+		idx->idx_rpt[i].idx_field = segment.fieldId;
 		idx->idx_rpt[i].idx_itype = DFW_assign_index_type(tdbb, QualifiedName(index.name), desc.dsc_dtype,
 			desc.isText() ? desc.getTextType() : ttype_none);
+		idx->idx_rpt[i].idx_length = segment.length;
 	}
 }
 
@@ -2402,18 +2446,13 @@ void DeclareLocalTableNode::createFrameIndex(thread_db* tdbb, FB_SIZE_T indexId,
 
 	PartitionedSort sort(dbb, &transaction->tra_sorts);
 
-	IndexCreation creation;
-	creation.index = &idx;
-	creation.index_name = QualifiedName(indexName);
-	creation.relation = relation;
-	creation.transaction = transaction;
+	IndexCreation creation(IdxCreate::AtOnce, relation, &idx, QualifiedName(indexName), transaction);
 	creation.sort = &sort;
 	creation.key_desc = keyDesc;
 	creation.key_length = keyLength;
 	creation.nullIndLen = nullIndLen;
 	creation.dup_recno = -1;
 	creation.duplicates.setValue(0);
-	creation.createMethod = IdxCreate::AtOnce;
 
 	BTR_reserve_slot(tdbb, creation);
 
@@ -2434,7 +2473,11 @@ void DeclareLocalTableNode::reset(thread_db* tdbb, Request* request) const
 
 		try
 		{
-			permanent->deletePages(tdbb, tempInstanceId);
+			{	// scope
+				// getTempPages() resolves frame relation pages using tdbb_temp_frame_id
+				AutoSetRestore<FB_UINT64> autoFrameId(&tdbb->tdbb_temp_frame_id, tempInstanceId);
+				permanent->deletePages(tdbb, tempInstanceId);
+			}
 
 			if (transaction)
 				transaction->discardTempFrameActions(relation, tempInstanceId);
@@ -2900,7 +2943,7 @@ DmlNode* DeclareSubProcNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 			PAR_error(csb, Arg::Gds(isc_prc_out_param_mismatch) << name);
 
 		Format* format = Format::newFormat(pool, paramArray.getCount());
-		subProc->prc_record_format = format;
+		subProc->setRecordFormat(format);
 		format->fmt_length = FLAG_BYTES(format->fmt_count);
 
 		for (USHORT i = 0; i < count - 1u; i += 2u)
@@ -4534,6 +4577,8 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	auto& pool = dsqlScratch->getPool();
 
+	SortedObjectsArray<MetaName> namedOutputs;
+
 	if (dsqlCallSyntax && !dsqlScratch->isPsql() && inputSources && inputSources->items.hasData())
 	{
 		const auto positionalArgCount = inputSources->items.getCount() -
@@ -4593,6 +4638,28 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (outputTargets && outputTargets->items.hasData())
 			{
+				// In DSQL, an unresolved :name used as output argument is the same as a question mark.
+				for (auto& target : outputTargets->items)
+				{
+					if (const auto varNode = nodeAs<VariableNode>(target);
+						varNode &&
+						varNode->dsqlNamedParamIndex &&
+						!dsqlScratch->mainScratch &&
+						!dsqlScratch->resolveVariable(varNode->dsqlName))
+					{
+						if (namedOutputs.exist(varNode->dsqlName))
+						{
+							ERRD_post(
+								Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+								Arg::Gds(isc_dsql_named_param_output_conflict) <<
+									Arg::Str(varNode->dsqlName.toQuotedString()));
+						}
+
+						namedOutputs.add(varNode->dsqlName);
+						target = FB_NEW_POOL(pool) ParameterNode(pool);
+					}
+				}
+
 				auto targetArgIt = outputTargets->items.begin();
 				const auto targetArgEnd = outputTargets->items.end();
 				const auto positionalArgCount = outputTargets->items.getCount() -
@@ -4733,6 +4800,22 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (mismatchStatus.hasData())
 				status_exception::raise(Arg::Gds(isc_prcmismat) << dsqlName.toQuotedString() << mismatchStatus);
+		}
+	}
+
+	// A named output argument cannot also be an input parameter.
+
+	if (namedOutputs.hasData())
+	{
+		for (const auto parameter : dsqlScratch->getDsqlStatement()->getSendMsg()->msg_parameters)
+		{
+			if (parameter->par_name.hasData() && namedOutputs.exist(parameter->par_name))
+			{
+				ERRD_post(
+					Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+					Arg::Gds(isc_dsql_named_param_output_conflict) <<
+						Arg::Str(parameter->par_name.toQuotedString()));
+			}
 		}
 	}
 
@@ -6118,15 +6201,25 @@ ExecBlockNode* ExecBlockNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 		newParam->type->fld_id = paramIt - node->parameters.begin();
 
+		dsql_var* variable = nullptr;
+
 		if (!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_SUB_ROUTINE))
 		{
 			newParam->type->resolve(dsqlScratch);
 
-			dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
+			variable = dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
 				dsql_var::TYPE_INPUT, 0, (USHORT) (2 * index), index);
 		}
 
 		newParam->parameterExpr = doDsqlPass(dsqlScratch, newParam->parameterExpr);
+
+		// A named parameter may be shared by more than one input, so the input must be read
+		// from the message item of its parameter.
+		if (const auto paramNode = nodeAs<ParameterNode>(newParam->parameterExpr);
+			variable && paramNode && paramNode->dsqlParameter)
+		{
+			variable->msgItem = paramNode->dsqlParameter->par_parameter;
+		}
 
 		if (newParam->defaultClause)
 			newParam->defaultClause->value = doDsqlPass(dsqlScratch, newParam->defaultClause->value);
@@ -6718,7 +6811,7 @@ void ExitNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	{
 		dsqlScratch->appendUChar(blr_begin);
 
-		if (hasLineColumn)
+		if (flags & FLAG_LINE_COLUMN)
 			dsqlScratch->putDebugSrcInfo(line, column);
 
 		dsqlScratch->appendUChar(blr_leave);
@@ -6856,7 +6949,7 @@ void ForNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 		dsqlScratch->appendUChar(dsqlLabelNumber);
 
 		// Put src info for blr_for.
-		if (hasLineColumn)
+		if (flags & FLAG_LINE_COLUMN)
 			dsqlScratch->putDebugSrcInfo(line, column);
 	}
 
@@ -6992,7 +7085,7 @@ const StmtNode* ForNode::execute(thread_db* tdbb, Request* request, ExeState* /*
 
 		case Request::req_sync:
 			{
-				if (hasLineColumn)
+				if (flags & FLAG_LINE_COLUMN)
 				{
 					request->req_src_line = line;
 					request->req_src_column = column;
@@ -7224,7 +7317,7 @@ void ForRangeNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	fb_assert(dsqlLabelNumber < MAX_UCHAR);
 	dsqlScratch->appendUChar((UCHAR) dsqlLabelNumber);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_for_range);
@@ -7565,7 +7658,7 @@ LineColumnNode* LineColumnNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	statement->line = line;
 	statement->column = column;
-	statement->hasLineColumn = true;
+	statement->flags |= FLAG_LINE_COLUMN;
 
 	return this;
 }
@@ -7799,7 +7892,7 @@ void LoopNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	dsqlScratch->appendUChar(blr_loop);
 	dsqlScratch->appendUChar(blr_begin);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_if);
@@ -8366,7 +8459,7 @@ void MergeNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	}
 
 	// Put src info for blr_for.
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	// Generate FOR loop
@@ -10679,7 +10772,7 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 					DeclareLocalTableNode::validateRecord(localTable, rpb->rpb_record);
 
 				if (localTable && !localTable->useLtt)
-					localTableImpure->recordBuffer->store(rpb->rpb_record);
+					localTableImpure->recordBuffer->store(tdbb, rpb->rpb_record);
 				else if (auto* extFile = relation->getExtFile())
 					extFile->store(tdbb, rpb);
 				else if (relation->isVirtual())
@@ -11016,15 +11109,16 @@ const StmtNode* SetGeneratorNode::execute(thread_db* tdbb, Request* request, Exe
 	if (request->req_operation == Request::req_evaluate)
 	{
 		jrd_tra* const transaction = request->req_transaction;
+		const auto& sqlText = request->getStatement()->sqlText;
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_BEFORE,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		dsc* const desc = EVL_expr(tdbb, request, value);
 		DPM_gen_id(tdbb, generator.id, true, MOV_get_int64(tdbb, desc, 0));
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_AFTER,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		request->req_operation = Request::req_return;
 	}
@@ -11274,7 +11368,7 @@ void ReturnNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
 	dsqlScratch->appendUChar(blr_begin);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_assignment);
@@ -12337,7 +12431,7 @@ StmtNode* UsingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (const auto paramNode = nodeAs<ParameterNode>(temp))
 			{
-				if (paramNode->dsqlParameter)
+				if (paramNode->dsqlParameter && paramNode->dsqlName.isEmpty())
 				{
 					paramNode->dsqlParameter->par_name = newParam->name;
 					paramNode->dsqlParameter->par_alias = newParam->name;
@@ -12345,8 +12439,18 @@ StmtNode* UsingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 			}
 		}
 
+		USHORT msgItem = (USHORT) (2 * index);
+
+		// A named parameter may be shared by more than one input, so the input must be read
+		// from the message item of its parameter.
+		if (const auto paramNode = nodeAs<ParameterNode>(newParam->parameterExpr);
+			paramNode && paramNode->dsqlParameter)
+		{
+			msgItem = paramNode->dsqlParameter->par_parameter;
+		}
+
 		dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
-			dsql_var::TYPE_INPUT, 0, (USHORT) (2 * index), index);
+			dsql_var::TYPE_INPUT, 0, msgItem, index);
 
 		++index;
 	}

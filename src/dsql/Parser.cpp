@@ -51,6 +51,7 @@ Parser::Parser(thread_db* tdbb, MemoryPool& pool, MemoryPool* aStatementPool, Ds
 	  requireSemicolon(aRequireSemicolon),
 	  transformedString(pool),
 	  strMarks(pool),
+	  namedParams(pool),
 	  stmt_ambiguous(false)
 {
 	charSet = INTL_charset_lookup(tdbb, charSetId);
@@ -222,6 +223,42 @@ ParameterNode* Parser::make_parameter()
 	node->dsqlParameterIndex = lex.param_number++;
 
 	return node;
+}
+
+
+// Make named parameter node.
+ParameterNode* Parser::makeNamedParameter(const MetaName& name)
+{
+	thread_db* tdbb = JRD_get_thread_data();
+
+	ParameterNode* node = FB_NEW_POOL(*tdbb->getDefaultPool()) ParameterNode(*tdbb->getDefaultPool());
+	node->dsqlParameterIndex = getNamedParamIndex(name);
+	node->dsqlName = name;
+
+	return node;
+}
+
+
+// Get the index of a named parameter, assigning a new one in the order of first appearance.
+// Names that turn out to be variables leave gaps, removed later by GEN_port.
+USHORT Parser::getNamedParamIndex(const MetaName& name)
+{
+	if (const auto index = namedParams.get(name))
+		return *index;
+
+	// Same limit of MAKE_parameter.
+	if (namedParams.count() >= MAX_USHORT / 2)
+	{
+		string msg;
+		msg.printf("Maximum number of parameters: %d", MAX_USHORT / 2);
+
+		ERRD_post(Arg::Gds(isc_imp_exc) << Arg::Gds(isc_random) << msg);
+	}
+
+	const USHORT index = static_cast<USHORT>(namedParams.count() + 1);
+	namedParams.put(name, index);
+
+	return index;
 }
 
 
@@ -748,10 +785,20 @@ int Parser::yylexAux()
 
 		const auto start = lex.ptr + endCharSize;
 		ULONG charSize = endCharSize;
+		const auto savedLines = lex.lines;
+		const auto savedLineStart = lex.line_start;
 
 		while (IntlUtil::readOneChar(currentCharSet, reinterpret_cast<const UCHAR**>(&lex.ptr),
 					reinterpret_cast<const UCHAR*>(lex.end), &charSize))
 		{
+			// Care about multi-line constants
+			if (charSize == 1 && (*lex.ptr == '\n' ||
+				(*lex.ptr == '\r' && (lex.ptr + 1 >= lex.end || lex.ptr[1] != '\n'))))
+			{
+				lex.lines++;
+				lex.line_start = lex.ptr + 1;
+			}
+
 			if (charSize == endCharSize &&
 				memcmp(lex.ptr, endChar, endCharSize) == 0 &&
 				lex.ptr[endCharSize] == '\'')
@@ -784,6 +831,8 @@ int Parser::yylexAux()
 
 		c = *lex.last_token;
 		lex.ptr = lex.last_token + 1;
+		lex.lines = savedLines;
+		lex.line_start = savedLineStart;
 	}
 
 	// Non-decimal integer literals (SQL:2023 T661)

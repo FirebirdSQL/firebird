@@ -215,6 +215,7 @@ class Database : public pool_alloc<type_dbb>
 		}
 
 		bool incTempCacheUsage(FB_SIZE_T size);
+		void reserveTempCache(FB_SIZE_T size);
 		void decTempCacheUsage(FB_SIZE_T size);
 
 	private:
@@ -401,6 +402,7 @@ public:
 	USHORT dbb_dp_per_pp;				// data pages per pointer page
 	USHORT dbb_max_records;				// max record per data page
 	USHORT dbb_max_idx;					// max number of indexes on a root page
+	ULONG dbb_rdb_pages;				// cached number of first PP of RDB$PAGES relation, see hdr_PAGES
 
 #ifdef SUPERSERVER_V2
 	USHORT dbb_prefetch_sequence;		// sequence to pace frequency of prefetch requests
@@ -615,6 +617,12 @@ public:
 	bool incTempCacheUsage(FB_SIZE_T size)
 	{
 		return dbb_gblobj_holder->incTempCacheUsage(size);
+	}
+
+	// Counts the usage even when it exceeds the limit.
+	void reserveTempCache(FB_SIZE_T size)
+	{
+		dbb_gblobj_holder->reserveTempCache(size);
 	}
 
 	void decTempCacheUsage(FB_SIZE_T size)

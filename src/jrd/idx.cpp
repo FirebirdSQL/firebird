@@ -296,6 +296,16 @@ public:
 
 	~IdxCreationHelper()
 	{
+		if (m_creation.isConcurrently())
+		{
+			unlockWrites();
+
+			if (m_snapNumber)
+				releaseSnapshot();
+
+			if (m_tempRoot.getPageNum() && !(m_creation.index->idx_flags & irt_complementary))
+				BTR_delete_tree(m_tdbb, m_creation.relation->getId(), m_creation.index->idx_id, m_tempRoot);
+		}
 		m_creation.helper = nullptr;
 	}
 
@@ -307,6 +317,7 @@ private:
 	SnapshotHandle m_snapHandle = 0;
 	CommitNumber m_snapNumber = 0;
 	PageNumber m_tempRoot;
+	bool m_locked = false;
 
 public:
 	void beginPrepare()
@@ -315,8 +326,7 @@ public:
 
 		m_protectRelations.addRelation(m_creation.relation->getPermanent());
 
-		if (!lockWrites(transaction->getLockWait()))
-			status_exception::raise(Arg::Gds(isc_lock_timeout) << Arg::Str(m_creation.index_name.toQuotedString()));	// error message
+		lockWrites(transaction->getLockWait());
 
 		const auto dbb = m_tdbb->getDatabase();
 		const auto attachment = transaction->tra_attachment;
@@ -346,6 +356,8 @@ public:
 
 	void releaseSnapshot()
 	{
+		fb_assert(m_snapNumber);
+
 		Database* dbb = m_tdbb->getDatabase();
 
 		dbb->dbb_tip_cache->endSnapshot(m_tdbb, m_snapHandle,
@@ -355,13 +367,13 @@ public:
 
 	void mergeAndCleanup()
 	{
-		// A this point slot on IRT is marked with idx_temporary and irt_root points to the new index.
-		// Temp index root page was saved at m_tempRoot by BTR_create() earlier.
+		// A this point slot on IRT is marked with irt_complementary and irt_root points to the new index.
+		// Temp index root page was saved at m_tempRoot by endPrepare() earlier.
 		// Now merge temp index into new index.
 
 		BTR_merge_index(m_tdbb, m_creation, m_tempRoot);
 
-		unlockWrites();		// see lockWrites in BTR_create
+		unlockWrites();		// see lockWrites in fast_load()
 
 		// mark new index as ready for use
 		const auto relPages = m_creation.relation->getPages(m_tdbb);
@@ -380,26 +392,33 @@ public:
 
 		// release temp index
 		BTR_delete_tree(m_tdbb, m_creation.relation->getId(), m_creation.index->idx_id, m_tempRoot);
+		m_tempRoot.clear();
 	}
 
-	bool lockWrites(SSHORT wait)
+	void lockWrites(SSHORT wait)
 	{
-		bool ok = true;
+		fb_assert(!m_locked);
 
 		ThreadStatusGuard guard(m_tdbb);
 
-		/*ok = */m_protectRelations.lock();
+		m_protectRelations.lock(wait);	// throws on failure
 
-		if (ok)
-			ok = m_gcLock.acquire(wait);
-
-		return ok;
+		m_locked = m_gcLock.acquire(wait);
+		if (!m_locked)
+		{
+			m_protectRelations.unlock();
+			status_exception::raise(Arg::Gds(isc_lock_timeout) << Arg::Str(m_creation.index_name.toQuotedString()));	// error message
+		}
 	}
 
 	void unlockWrites()
 	{
+		if (!m_locked)
+			return;
+
 		m_gcLock.release();
 		m_protectRelations.unlock();
+		m_locked = false;
 	}
 
 	CommitNumber getSnapNumber() const
@@ -409,9 +428,9 @@ public:
 };
 
 
-bool IndexCreation::lockWrites(SSHORT wait)
+void IndexCreation::lockWrites(SSHORT wait)
 {
-	return helper->lockWrites(wait);
+	helper->lockWrites(wait);
 }
 
 
@@ -441,7 +460,7 @@ public:
 		m_condBlob.clear();
 
 		int workers = 1;
-		if (att->att_parallel_workers > 0)
+		if ((att->att_parallel_workers > 0) && !creation->relation->isTemporary())
 			workers = att->att_parallel_workers;
 
 		// Classic in single-user shutdown mode can't create additional worker attachments
@@ -599,7 +618,7 @@ public:
 				FPTR_REJECT_DUP_CALLBACK callback = NULL;
 				void* callback_arg = NULL;
 
-				if ((m_idx.idx_flags & idx_unique) && !creation->isConcurrently())
+				if ((m_idx.idx_flags & idx_unique) && (creation->checkDuplicates == IdxCheckDups::WhenBuild))
 				{
 					callback = duplicate_key;
 					callback_arg = creation;
@@ -1055,12 +1074,8 @@ int IndexCreateTask::getMaxWorkers()
 
 
 void IDX_create_index(thread_db* tdbb,
-					  IdxCreate createMethod,
-					  jrd_rel* relation,
-					  index_desc* idx,
-					  const QualifiedName& index_name,
+					  IndexCreation& creation,
 					  USHORT* index_id,
-					  jrd_tra* transaction,
 					  SelectivityList& selectivity)
 {
 /**************************************
@@ -1076,6 +1091,8 @@ void IDX_create_index(thread_db* tdbb,
 	SET_TDBB(tdbb);
 	Database* dbb = tdbb->getDatabase();
 
+	auto relation = creation.relation;
+
 	if (relation->getExtFile())
 	{
 		ERR_post(Arg::Gds(isc_no_meta_update) <<
@@ -1087,8 +1104,10 @@ void IDX_create_index(thread_db* tdbb,
 				 Arg::Gds(isc_wish_list));
 	}
 
+	auto transaction = creation.transaction;
 	fb_assert(transaction);
 
+	auto idx = creation.index;
 	const bool isDescending = (idx->idx_flags & idx_descending);
 	const bool isForeign = (idx->idx_flags & idx_foreign);
 
@@ -1107,27 +1126,21 @@ void IDX_create_index(thread_db* tdbb,
 	if (key_length >= dbb->getMaxIndexKeyLength())
 	{
 		ERR_post(Arg::Gds(isc_no_meta_update) <<
-				 Arg::Gds(isc_keytoobig) << index_name.toQuotedString());
+				 Arg::Gds(isc_keytoobig) << creation.index_name.toQuotedString());
 	}
 
 	if (isForeign)
 	{
-		if (!MET_lookup_partner(tdbb, getPermanent(relation), idx, index_name)) {
+		if (!MET_lookup_partner(tdbb, getPermanent(relation), idx, creation.index_name)) {
 			BUGCHECK(173);		// msg 173 referenced index description not found
 		}
 	}
 
-	IndexCreation creation;
-	creation.index = idx;
-	creation.index_name = index_name;
-	creation.relation = relation;
-	creation.transaction = transaction;
-	creation.sort = NULL;
+	creation.sort = nullptr;
 	creation.key_length = key_length;
 	creation.nullIndLen = nullIndLen;
 	creation.dup_recno = -1;
 	creation.duplicates.setValue(0);
-	creation.createMethod = createMethod;
 
 	IdxCreationHelper helper(tdbb, creation);
 
@@ -1135,6 +1148,18 @@ void IDX_create_index(thread_db* tdbb,
 		helper.beginPrepare();
 
 	BTR_reserve_slot(tdbb, creation);
+
+	bool success = false;
+	Cleanup cleanupIndex([&]
+	{
+		if (success)
+			return;
+
+		const auto rootPage = relation->getIndexRootPage(tdbb);
+		WIN window(rootPage.value());
+		index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+		BTR_delete_index(tdbb, &window, idx->idx_id, false);
+	});
 
 	if (index_id)
 		*index_id = idx->idx_id;
@@ -1202,12 +1227,14 @@ void IDX_create_index(thread_db* tdbb,
 			}
 		}
 
-		IndexErrorContext context(relation, idx, index_name);
+		IndexErrorContext context(relation, idx, creation.index_name);
 		context.raise(tdbb, idx_e_duplicate, error_record);
 	}
 
 	if (creation.isConcurrently())
 		helper.mergeAndCleanup();
+
+	success = true;
 }
 
 
@@ -1230,7 +1257,7 @@ bool IDX_mark_index(thread_db* tdbb, jrd_rel* relation, MetaId id)
 		return false;
 
 	WIN window(rootPage.value());
-	index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+		index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
 
 	BTR_mark_index_for_delete(tdbb, relation->getPermanent(), id, &window, root, 0);
 	return true;
@@ -1848,12 +1875,8 @@ void IDX_store(thread_db* tdbb, record_param* rpb, jrd_tra* transaction)
 }
 
 
-bool IDX_validate_unique(thread_db* tdbb, jrd_rel* relation, MetaId id)
+bool IDX_validate_unique(thread_db* tdbb, jrd_tra* transaction, jrd_rel* relation, MetaId id)
 {
-	Database* dbb = tdbb->getDatabase();
-	Attachment* attachment = tdbb->getAttachment();
-	jrd_tra* const transaction = tdbb->getTransaction();
-
 	// We don't need to check active versions because they are already checked by
 	// corresponding INSERT or UPDATE.
 	// Thus RC RV transaction is ideal here - it skips active records and returns
@@ -2176,8 +2199,7 @@ static idx_e check_foreign_key(thread_db* tdbb,
 			}
 			else
 			{
-				result = check_partner_index(tdbb, relation, record, transaction, idx,
-					partnerRelation, index_id);
+				result = check_partner_index(tdbb, relation, record, transaction, idx, partnerRelation, index_id);
 			}
 
 			if (result)

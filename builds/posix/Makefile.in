@@ -476,6 +476,10 @@ $(COMMON_LIB):	$(Common_Objects)
 $(COMMON_TEST): $(Common_Test_Objects) $(COMMON_LIB)
 	$(EXE_LINK) $(EXE_LINK_OPTIONS) $^ -o $@ -L$(LIB) -L$(STATIC_LIB) $(LINK_LIBS)
 
+$(ALLOC_BENCH): $(Alloc_Bench_Objects) $(COMMON_LIB) $(LIBFIREBIRD_BASENAME)
+	mkdir -p $(@D)
+	$(EXE_LINK) $(EXE_LINK_OPTIONS) $(Alloc_Bench_Objects) $(COMMON_LIB) -o $@ -L$(LIB) -L$(STATIC_LIB) $(LINK_LIBS) -lfbclient
+
 #___________________________________________________________________________
 # gpre_boot
 #
@@ -861,13 +865,16 @@ $(INCLUDE_DEST)/ib_util.h : $(SRC_OtherDistribHeaders)
 	$(CP) $^ $(INCLUDE_DEST)/
 
 NEW_INCLUDES_SRC = $(shell find $(SRC_ROOT)/include/firebird -type f)
+ifeq ($(SYSTEM_BOOST_FLG),Y)
+NEW_INCLUDES_SRC := $(filter-out $(SRC_ROOT)/include/firebird/impl/boost/%,$(NEW_INCLUDES_SRC))
+endif
 NEW_INCLUDES_DEST = $(patsubst $(SRC_ROOT)/include/firebird/%, $(INCLUDE_DEST)/firebird/%, $(NEW_INCLUDES_SRC))
 
 include_generic: $(NEW_INCLUDES_DEST) $(INCLUDE_DEST)/ib_util.h
 
 ifeq ($(SYSTEM_BOOST_FLG),Y)
 $(INCLUDE_DEST)/firebird/Message.h : $(SRC_ROOT)/include/firebird/Message.h
-	sed 's,^#include "\./impl/boost/\(.\+\)",#include <boost/\1>,; s/\bFB_BOOST_PP_/BOOST_PP_/g' $< > $@
+	sed 's,^#include "\./impl/boost/\(.*\)",#include <boost/\1>,; s/FB_BOOST_PP_/BOOST_PP_/g' $< > $@
 endif
 
 $(INCLUDE_DEST)/firebird/%: $(SRC_ROOT)/include/firebird/%
@@ -915,6 +922,23 @@ run_tests_process: tests_process
 	$(COMMON_TEST) --log_level=$(LOG_LEVEL)
 	$(ENGINE_TEST) --log_level=$(LOG_LEVEL)
 	$(ISQL_TEST) --log_level=$(LOG_LEVEL)
+
+#___________________________________________________________________________
+# benchmarks
+#
+# Build separately, or run with e.g. BENCH_ARGS="--strategy mixed --allocs 100000".
+.PHONY: alloc_bench alloc_bench_process run_alloc_bench run_alloc_bench_process
+
+alloc_bench:
+	$(MAKE) TARGET?=$(DefaultTarget) alloc_bench_process
+
+alloc_bench_process: $(ALLOC_BENCH)
+
+run_alloc_bench:
+	$(MAKE) TARGET?=$(DefaultTarget) run_alloc_bench_process
+
+run_alloc_bench_process: alloc_bench_process
+	$(ALLOC_BENCH) $(BENCH_ARGS)
 
 
 #___________________________________________________________________________

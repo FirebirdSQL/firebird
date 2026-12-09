@@ -110,6 +110,21 @@ bool putStringArgument(char**& av, ClumpletWriter& spb, unsigned int tag)
 	return true;
 }
 
+bool putTablespacePath(char**& av, ClumpletWriter& spb, unsigned int tag)
+{
+	// Use a copy of argv so that in case of an error, the message gathers information from the real argv
+	char** avCopy = av;
+	for (unsigned i = 0; i < 2; i++)
+	{
+		if (*avCopy == nullptr)
+			return false;
+		spb.insertString(tag, *avCopy++);
+	}
+
+	av = avCopy;
+	return true;
+}
+
 // add callback to named KeyHolderPlugin
 IKeyHolderPlugin* keyHolder = NULL;
 
@@ -469,6 +484,9 @@ constexpr SvcSwitches restoreOptions[] =
 	{"res_parallel_workers", putIntArgument, 0, isc_spb_res_parallel_workers, 0},
 	{"res_fast_path", putOption, 0, isc_spb_res_fast_path, 0},
 	{"res_direct_io", putOption, 0, isc_spb_res_direct_io, 0},
+	{"res_ts_map", putStringArgument, 0, isc_spb_res_ts_mapping_file, 0},
+	{"res_ts_path", putTablespacePath, 0, isc_spb_res_ts_path, 0},
+	{"res_ts_orig", putOption, 0, isc_spb_res_ts_org_paths, 0},
 	{0, 0, 0, 0, 0}
 };
 
@@ -526,11 +544,13 @@ constexpr SvcSwitches statisticsOptions[] =
 	{"sts_nocreation", putOption, 0, isc_spb_sts_nocreation, 0},
 	{"sts_schema", putStringArgument, 0, isc_spb_sts_schema, 0},
 	{"sts_table", putStringArgument, 0, isc_spb_sts_table, 0},
+	{"sts_tablespace", putStringArgument, 0, isc_spb_sts_tablespace, 0},
 	{"sts_data_pages", putOption, 0, isc_spb_sts_data_pages, 0},
 	{"sts_hdr_pages", putOption, 0, isc_spb_sts_hdr_pages, 0},
 	{"sts_idx_pages", putOption, 0, isc_spb_sts_idx_pages, 0},
 	{"sts_sys_relations", putOption, 0, isc_spb_sts_sys_relations, 0},
 	{"sts_encryption", putOption, 0, isc_spb_sts_encryption, 0},
+	{"sts_user_tablespaces", putOption, 0, isc_spb_sts_user_tablespaces, 0},
 	{0, 0, 0, 0, 0}
 };
 

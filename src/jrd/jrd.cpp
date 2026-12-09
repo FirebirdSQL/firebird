@@ -114,6 +114,7 @@
 #include "../jrd/ThreadCollect.h"
 
 #include "../jrd/Database.h"
+#include "../jrd/ProfilerSampler.h"
 #include "../jrd/WorkerAttachment.h"
 
 #include "../common/config/config.h"
@@ -1071,6 +1072,7 @@ namespace Jrd
 		QualifiedMetaString	dpb_lc_ctype;
 		PathName	dpb_working_directory;
 		string	dpb_set_db_charset;
+		Firebird::UCharBuffer	dpb_address_path;
 		string	dpb_network_protocol;
 		PathName	dpb_remote_crypt;
 		string	dpb_remote_address;
@@ -1819,9 +1821,9 @@ JAttachment* JProvider::internalAttach(CheckStatusWrapper* user_status, const ch
 
 				jAtt->getStable()->manualAsyncUnlock(attachment->att_flags);
 
+				PAG_header_init(tdbb);
 				INI_init(tdbb);
 				SHUT_init(tdbb);
-				PAG_header_init(tdbb);
 				PAG_init(tdbb);
 
 				if (options.dpb_set_page_buffers)
@@ -1893,6 +1895,12 @@ JAttachment* JProvider::internalAttach(CheckStatusWrapper* user_status, const ch
 					ERR_post(Arg::Gds(isc_no_user_att_while_restore));
 			}
 
+			if (newDb)
+				INI_init_sys_relations(tdbb);
+
+			// Basic DBB initialization complete
+			initGuard.leave();
+
 			// Attachments to a ReadOnly database need NOT do garbage collection
 			if (dbb->readOnly())
 				attachment->att_flags |= ATT_no_cleanup;
@@ -1913,12 +1921,6 @@ JAttachment* JProvider::internalAttach(CheckStatusWrapper* user_status, const ch
 			}
 
 			PAG_attachment_id(tdbb);
-
-			if (newDb)
-				INI_init_sys_relations(tdbb);
-
-			// Basic DBB initialization complete
-			initGuard.leave();
 
 			bool cleanupTransactions = false;
 
@@ -3696,7 +3698,11 @@ int JAttachment::getSlice(CheckStatusWrapper* user_status, ITransaction* tra, IS
 				MOVE_CLEAR(slice, slice_length);
 			else
 			{
-				return_length = blb::get_slice(tdbb, transaction, reinterpret_cast<bid*>(array_id),
+				const bid* id = reinterpret_cast<bid*>(array_id);
+				if (array_id->gds_quad_high)
+					transaction->checkBlob(tdbb, id, NULL, true);
+
+				return_length = blb::get_slice(tdbb, transaction, id,
 											  sdl, param_length, param, slice_length, slice);
 			}
 		}
@@ -3882,7 +3888,11 @@ void JAttachment::putSlice(CheckStatusWrapper* user_status, ITransaction* tra, I
 
 		try
 		{
-			blb::put_slice(tdbb, transaction, reinterpret_cast<bid*>(array_id),
+			bid* const id = reinterpret_cast<bid*>(array_id);
+			if (array_id->gds_quad_high)
+				transaction->checkBlob(tdbb, id, NULL, true);
+
+			blb::put_slice(tdbb, transaction, id,
 				sdl, paramLength, param, sliceLength, slice);
 		}
 		catch (const Exception& ex)
@@ -4740,6 +4750,8 @@ void JProvider::shutdown(CheckStatusWrapper* status, unsigned int timeout, const
 			{
 				shutdown_thread(NULL);
 			}
+
+			ProfilerSampler::shutdown();
 
 			// Do not put it into separate shutdown thread - during shutdown of TraceManager
 			// PluginManager wants to lock a mutex, which is sometimes already locked in current thread
@@ -7277,6 +7289,8 @@ void DatabaseOptions::get(const UCHAR* dpb, FB_SIZE_T dpb_length, bool& invalid_
 			{
 				ClumpletReader address_stack(ClumpletReader::UnTagged,
 											 rdr.getBytes(), rdr.getClumpLength());
+				rdr.getData(dpb_address_path);
+
 				while (!address_stack.isEof())
 				{
 					if (address_stack.getClumpTag() != isc_dpb_address)
@@ -7670,6 +7684,7 @@ static JAttachment* create_attachment(const PathName& alias_name,
 	}
 
 	attachment->att_filename = alias_name;
+	attachment->att_address_path = options.dpb_address_path;
 	attachment->att_network_protocol = options.dpb_network_protocol;
 	attachment->att_remote_crypt = options.dpb_remote_crypt;
 	attachment->att_remote_address = options.dpb_remote_address;
@@ -8161,9 +8176,14 @@ bool JRD_shutdown_database(Database* dbb, const unsigned flags)
 	// Release the system requests
 	dbb->releaseSystemRequests(tdbb);
 
-	CCH_shutdown(tdbb);
+	// Release cached metadata objects (procedures, functions, etc.) while
+	// the buffer manager and lock manager are still alive.
+	// This is needed because Statement::release may require page access
+	// (e.g. for LTT cleanup via IDX_delete_indices).
+	dbb->dbb_mdc->cleanup(tdbb);
+	dbb->dbb_tablespaces.release(tdbb);
 
-	dbb->dbb_mdc->releaseLocks(tdbb);
+	CCH_shutdown(tdbb);
 
 	if (dbb->dbb_tip_cache)
 		dbb->dbb_tip_cache->finalizeTpc(tdbb);
@@ -8193,16 +8213,7 @@ bool JRD_shutdown_database(Database* dbb, const unsigned flags)
 		LCK_release(tdbb, dbb->dbb_lock);
 
 	delete dbb->dbb_crypto_manager;
-	dbb->dbb_crypto_manager = NULL;
-
-	dbb->dbb_mdc->cleanup(tdbb);
-	dbb->dbb_tablespaces.release(tdbb);
-
-	// Release cached metadata objects (procedures, functions, etc.) while
-	// the buffer manager and lock manager are still alive.
-	// This is needed because Statement::release may require page access
-	// (e.g. for LTT cleanup via IDX_delete_indices).
-	dbb->dbb_mdc->cleanup(tdbb);
+	dbb->dbb_crypto_manager = nullptr;
 
 	LCK_fini(tdbb, LCK_OWNER_database);
 

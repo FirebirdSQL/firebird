@@ -26,6 +26,7 @@
 #include "../jrd/tra.h"
 #include "../jrd/cch_proto.h"
 #include "../jrd/met_proto.h"
+#include "../common/os/path_utils.h"
 
 #include "../jrd/Tablespace.h"
 
@@ -40,6 +41,12 @@ using namespace Jrd;
 Tablespace::~Tablespace()
 {
 	fb_assert(m_useCount == 0);
+}
+
+bool Tablespace::isUsedExclusively(const jrd_tra* transaction) const
+{
+	fb_assert(transaction);
+	return (m_useCount == 1 && transaction->isTablespaceLocked(m_id));
 }
 
 void Tablespace::lock(thread_db* tdbb, ULONG pageSpaceId)
@@ -63,6 +70,26 @@ Tablespace* Tablespace::create(thread_db* tdbb, ULONG id)
 	fb_assert(PageSpace::isTablespace(id));
 
 	return Tablespace::init(tdbb, id, "", true);
+}
+
+void Tablespace::checkFileNameLength(FB_SIZE_T fileNameLength)
+{
+	if (fileNameLength > FILE_NAME_MAX_LENGTH)
+		status_exception::raise(Arg::Gds(isc_dyn_name_longer));
+}
+
+void Tablespace::resolveFileName(thread_db* tdbb, PathName& fileName)
+{
+	PathUtils::fixupSeparators(fileName);
+
+	if (PathUtils::isRelative(fileName))
+	{
+		const auto dbb = tdbb->getDatabase();
+		const PathName orgFileName = fileName;
+		PathName db_path, db_file;
+		PathUtils::splitLastComponent(db_path, db_file, dbb->dbb_filename);
+		PathUtils::concatPath(fileName, db_path, orgFileName);
+	}
 }
 
 Tablespace* Tablespace::lookup(thread_db* tdbb, ULONG id, bool open)
@@ -122,7 +149,8 @@ void Tablespace::mark(thread_db* tdbb, Operation operation, jrd_tra* transaction
 	fb_assert(m_lock && m_lock->lck_logical >= LCK_SR);
 
 	// Get the EX lock to prevent other attachments from using this tablespace
-	if (isUsed() || !LCK_convert(tdbb, m_lock, LCK_EX, transaction->getLockWait()))
+	if ((isUsed() && !isUsedExclusively(transaction)) ||
+		!LCK_convert(tdbb, m_lock, LCK_EX, transaction->getLockWait()))
 	{
 		string name;
 		name.printf("TABLESPACE \"%s\"", m_name.c_str());
@@ -131,8 +159,6 @@ void Tablespace::mark(thread_db* tdbb, Operation operation, jrd_tra* transaction
 	}
 
 	fb_assert(!m_transaction || m_transaction == transaction);
-	fb_assert(m_useCount == 0);
-
 	m_transaction = transaction;
 
 	if (operation == Operation::CREATE)
@@ -143,11 +169,16 @@ void Tablespace::mark(thread_db* tdbb, Operation operation, jrd_tra* transaction
 	{
 		m_flags |= MODIFIED;
 
-		CCH_flush(tdbb, FLUSH_ALL, 0, m_id);
+		// The page space has to be rebuilt only when the backing file changes
 
-		const auto dbb = tdbb->getDatabase();
-		dbb->dbb_page_manager.deletePageSpace(m_id);
-		dbb->dbb_page_manager.allocatePageSpace(tdbb, m_id, false, fileName);
+		if (fileName.hasData())
+		{
+			CCH_flush(tdbb, FLUSH_ALL, 0, m_id);
+
+			const auto dbb = tdbb->getDatabase();
+			dbb->dbb_page_manager.deletePageSpace(m_id);
+			dbb->dbb_page_manager.allocatePageSpace(tdbb, m_id, false, fileName);
+		}
 	}
 	else if (operation == Operation::DROP)
 	{
@@ -164,6 +195,7 @@ void Tablespace::commit(thread_db* tdbb, jrd_tra* transaction)
 
 	fb_assert(m_flags & (CREATED | MODIFIED | DELETED));
 	fb_assert(m_lock && m_lock->lck_logical == LCK_EX);
+	fb_assert(!isUsed() || isUsedExclusively(transaction));
 
 	if (m_flags & DELETED)
 	{
@@ -196,7 +228,7 @@ void Tablespace::rollback(thread_db* tdbb, jrd_tra* transaction)
 
 	fb_assert(m_flags & (CREATED | MODIFIED | DELETED));
 	fb_assert(m_lock && m_lock->lck_logical == LCK_EX);
-	fb_assert(m_useCount == 0);
+	fb_assert(!isUsed() || isUsedExclusively(transaction));
 
 	if (m_flags & CREATED)
 	{
@@ -354,6 +386,8 @@ Tablespace* Tablespace::init(thread_db* tdbb, ULONG id, const MetaName& name,
 
 	if (name.isEmpty() && !MET_tablespace(tdbb, id, tsName, fileName))
 	{
+		LCK_release(tdbb, lock);
+
 		string errName;
 		errName.printf("TABLESPACE (id=%)" ULONGFORMAT, id);
 

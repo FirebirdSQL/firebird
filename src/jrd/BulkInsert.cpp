@@ -219,7 +219,7 @@ void BulkInsert::Buffer::fragmentRecord(thread_db* tdbb, record_param* rpb, Comp
 	// Fill up data pages tail first until what's left fits on a single page.
 
 	auto size = dcc->getPackedLength();
-	fb_assert(size > max_data);
+	fb_assert(size > max_data - (RHDE_SIZE - RHD_SIZE));
 
 	do
 	{
@@ -458,6 +458,7 @@ void BulkInsert::Buffer::flush(thread_db* tdbb)
 
 	UCHAR* bits = (UCHAR*) (ppage->ppg_page + dbb->dbb_dp_per_pp);
 	const USHORT firstSlot = m_current->dpg_sequence % dbb->dbb_dp_per_pp;
+	ULONG addedPages = 0;
 
 	for (USHORT slot = firstSlot; slot < firstSlot + m_reserved; slot++)
 	{
@@ -471,6 +472,7 @@ void BulkInsert::Buffer::flush(thread_db* tdbb)
 			{
 				PPG_DP_BIT_SET(bits, slot, ppg_dp_swept);
 				PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_secondary);
+				addedPages++;
 			}
 			else
 			{
@@ -487,6 +489,8 @@ void BulkInsert::Buffer::flush(thread_db* tdbb)
 
 		m_current = nextPage(m_current, m_pageSize);
 	}
+
+	relPages->incDataPages(addedPages);
 
 	CCH_RELEASE(tdbb, &ppWindow);
 }

@@ -40,6 +40,7 @@
 #include "../jrd/met.h"
 #include "../jrd/recsrc/Cursor.h"
 #include "../common/classes/auto.h"
+#include "../jrd/optimizer/Optimizer.h"
 
 using namespace Firebird;
 using namespace Jrd;
@@ -274,7 +275,6 @@ void Request::setResources(VersionedObjects* r, RecordParameters& rpbsSetup)
 	{
 		req_rpb[n] = rpbsSetup[n];
 		req_rpb[n].rpb_relation = rpbsSetup[n].rpb_relation(r);
-		//fb_assert(req_rpb[n].rpb_relation);
 	}
 }
 
@@ -413,7 +413,7 @@ Statement* Statement::makeBoolExpression(thread_db* tdbb, BoolExprNode*& node,
 	return makeStatement(tdbb, csb, internalFlag,
 		[&]
 		{
-			node = static_cast<BoolExprNode*>(csb->csb_node);
+			node = Optimizer::transformBoolean(tdbb, csb);
 		});
 }
 
@@ -480,10 +480,12 @@ Request* Statement::findRequest(thread_db* tdbb, bool unique)
 
 	// Search clones for one request used whenever by this attachment.
 	// If not found, return first inactive request.
-	Request* clone = NULL;
+	Request* clone;
 
 	do
 	{
+		clone = nullptr;
+
 		USHORT count = 0;
 		auto g = requests.readAccessor();
 		const USHORT clones = g->getCount();
@@ -502,7 +504,7 @@ Request* Statement::findRequest(thread_db* tdbb, bool unique)
 				}
 
 				if (unique)
-					return NULL;
+					return nullptr;
 
 				++count;
 			}
