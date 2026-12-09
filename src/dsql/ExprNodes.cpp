@@ -3611,10 +3611,10 @@ bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 	else if (source && format.isEmpty() &&
 		!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_NAMED_PARAMS))
 	{
-		// Hand the target type to the parameters of a source with no type of its own
-		// (CASE, IIF, DECODE), as a comparison does. Not with FORMAT, where the source is a
-		// string, nor with named parameters, where a later use of the name would be merged
-		// with this type instead of deciding it.
+		// Hand the target type to the parameters of a source whose type is still unknown,
+		// eg CASE/IIF/DECODE with only parameter results. Not with FORMAT, where the source
+		// is a string, nor with named parameters, where a later use of the name would be
+		// merged with this type instead of deciding it.
 		dsc sourceDesc;
 		DsqlDescMaker::fromNode(dsqlScratch, &sourceDesc, source);
 
