@@ -42,6 +42,7 @@
 namespace Firebird {
 
 
+// Instances placed in shared memory are deliberately never destroyed - see ~IpcMessageReceiver.
 class IpcSharedSignal final
 {
 public:
@@ -128,21 +129,17 @@ inline bool IpcSharedSignal::wait(std::chrono::microseconds timeout)
 	if (flag.load(std::memory_order_acquire) == 1)
 		return true;
 
-	timespec timer;
+	// pthread_cond_timedwait takes an absolute time
+	const auto now = std::chrono::system_clock::now();
+	const auto deadline = now + timeout;
+	const auto deadlineDuration = deadline.time_since_epoch();
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(deadlineDuration);
+	const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(deadlineDuration - seconds);
 
-#if defined(HAVE_CLOCK_GETTIME)
-	clock_gettime(CLOCK_REALTIME, &timer);
-#elif defined(HAVE_GETTIMEOFDAY)
-	struct timeval tp;
-	GETTIMEOFDAY(&tp);
-	timer.tv_sec = tp.tv_sec;
-	timer.tv_nsec = tp.tv_usec * 1'000;
-#else
-	struct timeb time_buffer;
-	ftime(&time_buffer);
-	timer.tv_sec = time_buffer.time;
-	timer.tv_nsec = time_buffer.millitm * 1'000'000;
-#endif
+	const timespec timer{
+		.tv_sec = static_cast<time_t>(seconds.count()),
+		.tv_nsec = static_cast<long>(nanoseconds.count())
+	};
 
 	bool ret = true;
 
@@ -167,6 +164,12 @@ inline bool IpcSharedSignal::wait(std::chrono::microseconds timeout)
 			// The timer expired - see if the event occurred and return
 			ret = flag.load(std::memory_order_acquire) == 1;
 			break;
+		}
+
+		if (wait != 0)
+		{
+			pthread_mutex_unlock(mutex);
+			system_error::raise("pthread_cond_timedwait", wait);
 		}
 	} while (true);
 
