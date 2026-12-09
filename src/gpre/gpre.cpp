@@ -2202,10 +2202,10 @@ static tok* get_token()
 		else
 			symbol = NULL;
 
-		// Don't hand back a keyword for a quoted token, or a C string like "DATABASE"
-		// starts a gpre statement and a column named "COUNT" becomes the function (#791).
-		// Keywords come first in a name's homonym chain, so skip past them to the
-		// relation, field or alias the quoted name really refers to.
+		// A quoted token is never a keyword (#791). Without this a C string like "DATABASE"
+		// starts a gpre statement, a column named "COUNT" becomes the function and an
+		// inserted 'NULL' is stored as a null. The head of a name's homonym chain is the
+		// keyword, so skip past keywords to the relation, field or alias it names.
 		while (symbol && symbol->sym_type == SYM_keyword)
 			symbol = symbol->sym_homonym;
 

@@ -45,7 +45,6 @@
 #include <stdio.h>
 #include <string.h>
 #include "../gpre/gpre.h"
-#include "../gpre/parse.h"
 #include "../gpre/gpre_proto.h"
 #include "../gpre/msc_proto.h"
 #include "../yvalve/gds_proto.h"
@@ -283,10 +282,7 @@ void MSC_init()
 bool MSC_match(const kwwords_t keyword)
 {
 
-	// Don't promote a quoted token to a keyword through the collision chain either,
-	// or "COUNT" still matches KW_COUNT after the scanner cleared it (#791).
-	if (gpreGlob.token_global.tok_keyword == KW_none && gpreGlob.token_global.tok_symbol &&
-		!isQuoted(gpreGlob.token_global.tok_type))
+	if (gpreGlob.token_global.tok_keyword == KW_none && gpreGlob.token_global.tok_symbol)
 	{
 		gpre_sym* symbol;
 		for (symbol = gpreGlob.token_global.tok_symbol->sym_collision; symbol;
