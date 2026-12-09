@@ -1003,7 +1003,7 @@ bool BTR_description(thread_db* tdbb, jrd_rel* relation, index_root_page* root, 
 	{
 		MET_lookup_index_expression(tdbb, relation, idx);
 
-		if (!idx->idx_expression)
+		if (!idx->idx_expression && !(relation->rel_flags & (REL_being_scanned | REL_rescan)))
 		{
 			if (tdbb->tdbb_flags & TDBB_sweeper)
 				return false;
@@ -1017,7 +1017,7 @@ bool BTR_description(thread_db* tdbb, jrd_rel* relation, index_root_page* root, 
 	{
 		MET_lookup_index_condition(tdbb, relation, idx);
 
-		if (!idx->idx_condition)
+		if (!idx->idx_condition && !(relation->rel_flags & (REL_being_scanned | REL_rescan)))
 		{
 			if (tdbb->tdbb_flags & TDBB_sweeper)
 				return false;

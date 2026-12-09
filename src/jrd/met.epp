@@ -2636,7 +2636,13 @@ void MET_lookup_index_condition(thread_db* tdbb, jrd_rel* relation, index_desc* 
 	if (dbb->getEncodedOdsVersion() < ODS_13_1)
 		return;
 
-	if (!(relation->rel_flags & REL_scanned) || (relation->rel_flags & REL_being_scanned))
+	if (relation->rel_flags & REL_being_scanned)
+	{
+		relation->rel_flags |= REL_rescan;
+		return;
+	}
+
+	if (!(relation->rel_flags & REL_scanned))
 		MET_scan_relation(tdbb, relation);
 
 	CompilerScratch* csb = nullptr;
@@ -2725,7 +2731,13 @@ void MET_lookup_index_expression(thread_db* tdbb, jrd_rel* relation, index_desc*
 		return;
 	}
 
-	if (!(relation->rel_flags & REL_scanned) || (relation->rel_flags & REL_being_scanned))
+	if (relation->rel_flags & REL_being_scanned)
+	{
+		relation->rel_flags |= REL_rescan;
+		return;
+	}
+
+	if (!(relation->rel_flags & REL_scanned))
 	{
 		MET_scan_relation(tdbb, relation);
 	}

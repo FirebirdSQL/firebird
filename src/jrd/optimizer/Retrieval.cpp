@@ -164,6 +164,10 @@ Retrieval::Retrieval(thread_db* aTdbb, Optimizer* opt, StreamType streamNumber,
 
 	for (auto& index : *tail->csb_idx)
 	{
+		if (((index.idx_flags & idx_expression) && !index.idx_expression) ||
+			((index.idx_flags & idx_condition) && !index.idx_condition))
+			continue;
+
 		matches.clear();
 
 		index.idx_fraction = MAXIMUM_SELECTIVITY;
@@ -1737,7 +1741,7 @@ bool Retrieval::matchBoolean(IndexScratch* indexScratch,
 
 	const auto idx = indexScratch->index;
 
-	if (idx->idx_flags & idx_condition)
+	if ((idx->idx_flags & idx_condition) && idx->idx_condition)
 	{
 		// If index condition matches the boolean, this should not be
 		// considered a match. Full index scan will be used instead.
@@ -1745,7 +1749,7 @@ bool Retrieval::matchBoolean(IndexScratch* indexScratch,
 			return false;
 	}
 
-	if (idx->idx_flags & idx_expression)
+	if ((idx->idx_flags & idx_expression) && idx->idx_expression)
 	{
 		// see if one side or the other is matchable to the index expression
 
