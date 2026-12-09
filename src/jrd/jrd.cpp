@@ -2248,10 +2248,7 @@ JAttachment* JProvider::internalAttach(CheckStatusWrapper* user_status, const ch
 				{
 					// Start metadata read transaction before loading of any metadata,
 					// see Attachment::getMetaTransaction().
-					// Ensure this transaction can't trigger auto-sweep.
-					attachment->att_flags |= ATT_no_cleanup;
 					attachment->createMetaTransaction(tdbb);
-					attachment->att_flags = save_flags;
 
 					// load all database triggers
 					MET_load_db_triggers(tdbb, DB_TRIGGER_CONNECT);
