@@ -3589,11 +3589,11 @@ bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 	// ASF: Attention: CastNode::dsqlPass calls us with NULL node.
 
 	const auto makeTargetDesc = [this] (dsc* desc)
-	{
-		DsqlDescMaker::fromField(desc, dsqlField);
-		if (!dsqlField->fullDomain)
-			desc->setNullable(true);
-	};
+		{
+			DsqlDescMaker::fromField(desc, dsqlField);
+			if (!dsqlField->fullDomain)
+				desc->setNullable(true);
+		};
 
 	ParameterNode* paramNode = nodeAs<ParameterNode>(source);
 
@@ -3611,13 +3611,10 @@ bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 	else if (source && format.isEmpty() &&
 		!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_NAMED_PARAMS))
 	{
-		// Hand the target type down to the parameters inside a source that has no type
-		// of its own, as a comparison does: CAST(CASE WHEN ... THEN ? ELSE ? END AS ...).
-		// Not to a source with a type: in CAST(ID + ? AS VARCHAR(10)) the parameter belongs
-		// to the addition, not to the string. Not with FORMAT, where the source is a string.
-		// And not with named parameters: a later use of the same name would be merged with
-		// this type instead of deciding it.
-
+		// Hand the target type to the parameters of a source with no type of its own
+		// (CASE, IIF, DECODE), as a comparison does. Not with FORMAT, where the source is a
+		// string, nor with named parameters, where a later use of the name would be merged
+		// with this type instead of deciding it.
 		dsc sourceDesc;
 		DsqlDescMaker::fromNode(dsqlScratch, &sourceDesc, source);
 
