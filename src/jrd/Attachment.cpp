@@ -1010,7 +1010,7 @@ jrd_tra* Jrd::Attachment::getMetaTransaction(thread_db* tdbb)
 	}
 
 	att_meta_transaction->tra_number =
-		(tra && tra->tra_number && !(tra->tra_flags & TRA_dfw_failed)) ? tra->tra_number : 1;
+		(tra && tra->tra_number/* && !(tra->tra_flags & TRA_dfw_failed)*/) ? tra->tra_number : 1;
 
 	return att_meta_transaction;
 }
