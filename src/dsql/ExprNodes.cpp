@@ -3587,6 +3587,7 @@ bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 	std::function<void (dsc*)> /*makeDesc*/, bool /*forceVarChar*/)
 {
 	// ASF: Attention: CastNode::dsqlPass calls us with NULL node.
+	// The target type decides the parameters' type, so makeDesc and forceVarChar aren't used.
 
 	const auto makeTargetDesc = [this] (dsc* desc)
 		{
@@ -3612,7 +3613,7 @@ bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 		!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_NAMED_PARAMS))
 	{
 		// Hand the target type to the parameters of a source whose type is still unknown,
-		// eg CASE/IIF/DECODE with only parameter results. Not with FORMAT, where the source
+		// e.g. CASE/IIF/DECODE with only parameter results. Not with FORMAT, where the source
 		// is a string, nor with named parameters, where a later use of the name would be
 		// merged with this type instead of deciding it.
 		dsc sourceDesc;
