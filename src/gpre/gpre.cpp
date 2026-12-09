@@ -2202,9 +2202,9 @@ static tok* get_token()
 		else
 			gpreGlob.token_global.tok_symbol = NULL;
 
-		// A quoted token is never a keyword, even when its name is one (#791). The symbol
-		// stays as found - a keyword heads its homonym chain - so a relation, column or
-		// context with that name is still reached through the homonyms.
+		// A quoted token is never a keyword, even when its name is one (GitHub #791).
+		// The symbol stays as found - a keyword heads its homonym chain - so a relation,
+		// procedure, cursor or context with that name is still reached through the homonyms.
 		gpreGlob.token_global.tok_keyword = KW_none;
 	}
 	else if (gpreGlob.sw_case)
