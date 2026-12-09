@@ -3587,8 +3587,8 @@ bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 	std::function<void (dsc*)> /*makeDesc*/, bool /*forceVarChar*/)
 {
 	// ASF: Attention: CastNode::dsqlPass calls us with NULL node.
-	// The target type decides the parameters' type, so makeDesc and forceVarChar aren't used.
 
+	// The target type decides the parameters' type, so makeDesc and forceVarChar aren't used.
 	const auto makeTargetDesc = [this] (dsc* desc)
 		{
 			DsqlDescMaker::fromField(desc, dsqlField);
