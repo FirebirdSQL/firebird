@@ -2194,18 +2194,18 @@ static tok* get_token()
 	if (isQuoted(gpreGlob.token_global.tok_type))
 	{
 		strip_quotes(gpreGlob.token_global);
-		// If the dialect is 1 then anything that is quoted is
-		// a string. Don not lookup in the hash table to prevent
-		// parsing confusion.
-		if (gpreGlob.sw_sql_dialect != SQL_DIALECT_V5)
+		// Only a double-quoted token in dialect 2 or 3 can name something: anything else
+		// quoted is a string, so don't look it up in the hash table.
+		if (gpreGlob.sw_sql_dialect != SQL_DIALECT_V5 &&
+			gpreGlob.token_global.tok_type == tok_dblquoted)
+		{
 			symbol = HSH_lookup(gpreGlob.token_global.tok_string);
+		}
 		else
 			symbol = NULL;
 
-		// A quoted token is never a keyword (#791). Without this a C string like "DATABASE"
-		// starts a gpre statement, a column named "COUNT" becomes the function and an
-		// inserted 'NULL' is stored as a null. The head of a name's homonym chain is the
-		// keyword, so skip past keywords to the relation, field or alias it names.
+		// A quoted token is never a keyword (#791). The keyword heads a name's homonym
+		// chain, so step past it to the relation, field, alias or cursor of that name.
 		while (symbol && symbol->sym_type == SYM_keyword)
 			symbol = symbol->sym_homonym;
 
