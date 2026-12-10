@@ -5960,7 +5960,7 @@ static bool make_version(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 				// Can't modify same relation in 2 different transactions
 				fb_assert(relation->rel_bad_tran == MAX_TRA_NUMBER);
 				relation->rel_bad_tran = transaction->tra_number;
-				transaction->tra_flags = TRA_poisoned;
+				transaction->tra_flags |= TRA_poisoned;
 
 				// Terminate statements that deal with relation
 				for (auto* stmt : attachment->att_statements)
