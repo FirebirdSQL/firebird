@@ -1554,6 +1554,72 @@ void TRA_rollback(thread_db* tdbb, jrd_tra* transaction, const bool retaining_fl
 	REPL_trans_rollback(tdbb, transaction);
 	TRA_set_state(tdbb, transaction, transaction->tra_number, state);
 
+	auto poisonNumber = transaction->tra_flags & TRA_poisoned ? transaction->tra_number : 0;
+	if (poisonNumber)
+	{
+		// User requests should be released by user himself,
+		// but what about procedures & functions - cleanup them now.
+
+		// Collect poisoned relations
+		HalfStaticArray<jrd_rel*, 8> poisonedRelations;
+
+		auto* attachment = tdbb->getAttachment();
+		auto relations = attachment->att_relations;
+		auto* ptr = relations->begin();
+		for (const auto end = relations->end(); ptr < end; ++ptr)
+		{
+			auto* rel = *ptr;
+			if (!rel)
+				continue;
+
+			if (rel->rel_bad_tran == poisonNumber)
+			{
+				rel->rel_bad_tran = MAX_TRA_NUMBER;
+				poisonedRelations.push(rel);
+			}
+		}
+
+		// Cleanup statements using them
+		for (auto* rel : poisonedRelations)
+		{
+			for (auto* stmt : attachment->att_statements)
+			{
+				bool found = false;
+				for (auto& resource : stmt->resources)
+				{
+					if (resource.rsc_type == Resource::rsc_relation &&
+						resource.rsc_rel == rel)
+					{
+						found = true;
+						break;
+					}
+				}
+
+				if (found)
+				{
+					if (stmt->flags & Statement::FLAG_INTERNAL)
+						continue;
+
+					const Routine* routine = stmt->procedure;
+					if (!routine)
+						routine = stmt->function;
+
+					if (routine && !(routine->flags & Routine::FLAG_OBSOLETE))
+					{
+						// Make it be reloaded next time
+						Routine* r = const_cast<Routine*>(routine);
+						if (r->existenceLock)
+						{
+							LCK_release(tdbb, r->existenceLock);
+							r->existenceLock = nullptr;
+						}
+						r->flags |= Routine::FLAG_OBSOLETE;
+					}
+				}
+			}
+		}
+	}
+
 	TRA_release_transaction(tdbb, transaction, &trace);
 }
 

@@ -5940,6 +5940,7 @@ static bool make_version(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 			relation = MET_lookup_relation(tdbb, work->dfw_name);
 			if (relation)
 			{
+				// Cleanup format
 				vec<Format*>* vector = relation->rel_formats;
 				if (vector && (arg->dfw_id < vector->count()))
 				{
@@ -5954,7 +5955,12 @@ static bool make_version(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 
 				relation->rel_current_format = NULL;
 				relation->rel_flags &= ~REL_scanned;
+
+				// Mark relation as poisoned by current transaction
+				// Can't modify same relation in 2 different transactions
+				fb_assert(relation->rel_bad_tran == MAX_TRA_NUMBER);
 				relation->rel_bad_tran = transaction->tra_number;
+				transaction->tra_flags = TRA_poisoned;
 
 				// Terminate statements that deal with relation
 				for (auto* stmt : attachment->att_statements)
@@ -5972,6 +5978,12 @@ static bool make_version(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 
 					if (found)
 					{
+						if (stmt->flags & Statement::FLAG_INTERNAL)
+						{
+							// Internal statements are out of suspect
+							continue;
+						}
+
 						stmt->flags |= Statement::FLAG_STOP;
 						for (auto* req : stmt->requests)
 							req->req_flags |= req_stop;
