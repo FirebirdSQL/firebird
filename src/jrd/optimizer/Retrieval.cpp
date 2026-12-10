@@ -2110,14 +2110,22 @@ bool Retrieval::matchBoolean(IndexScratch* indexScratch,
 			return false;
 		}
 
-		// Scale for big exact numerics
+		// Scale of numeric columns: INT64/INT128 keys are made at it, and compress() checks
+		// rounded keys against it
 		if (!missingNode)
 		{
 			switch (matchDesc.dsc_dtype)
 			{
 			case dtype_int64:
 			case dtype_int128:
+			case dtype_short:
+			case dtype_long:
 				segment->scale = matchDesc.dsc_scale;
+				break;
+
+			case dtype_real:
+			case dtype_double:
+				segment->scale = irb_scale_approx;
 				break;
 			}
 		}
