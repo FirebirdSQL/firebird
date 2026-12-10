@@ -1078,6 +1078,13 @@ static SecurityClass::flags_t squeeze_acl(Acl& acl, const MetaName& user, SSHORT
 						hit = false;
 					break;
 
+				case id_package:
+					if (user_type != obj_package_header)
+						hit = false;
+					if (check_string(a, user))
+						hit = false;
+					break;
+
 				default:
 					BUGCHECK(293);	// bad ACL
 				}

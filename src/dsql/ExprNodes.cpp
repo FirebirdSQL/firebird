@@ -8036,12 +8036,31 @@ bool LiteralNode::sameAs(const ExprNode* other, bool ignoreStreams) const
 	const LiteralNode* const otherNode = nodeAs<LiteralNode>(other);
 	fb_assert(otherNode);
 
+	// Fast path: identical descriptors are compared as plain bytes
+	if (DSC_EQUIV(&litDesc, &otherNode->litDesc, true))
+	{
+		return !memcmp(litDesc.dsc_address, otherNode->litDesc.dsc_address,
+					   litDesc.dsc_length);
+	}
+
+	// Literals of incompatible data types (a string and a number, for example)
+	// are never the same, as comparing a third value with either of them may
+	// deliver different results, i.e. the corresponding predicates are not
+	// equivalent (see #9352).
+	if (!litDesc.isText() || !otherNode->litDesc.isText())
+		return false;
+
 	try
 	{
-		auto tdbb = JRD_get_thread_data();
+		const auto tdbb = JRD_get_thread_data();
 		ThreadStatusGuard guard(tdbb);
 
-		return MOV_compare(tdbb, &litDesc, &otherNode->litDesc) == 0;
+		// Strings are matched after converting them to the common determinator
+		// (this keeps index expressions and partial index conditions usable in
+		// connections with another character set, see #5406), but the trailing
+		// spaces are significant here (see #9353).
+		return CVT2_same_strings(&litDesc, &otherNode->litDesc,
+								 tdbb->getAttachment()->att_dec_status);
 	}
 	catch (const status_exception&)
 	{} // no-op

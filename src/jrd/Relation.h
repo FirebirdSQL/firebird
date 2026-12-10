@@ -170,6 +170,22 @@ public:
 		dpMapMark -= minMark;
 	}
 
+	void incDataPages(ULONG count = 1) noexcept
+	{
+		// Zero means the counter is not calculated yet (see DPM_data_pages()),
+		// so leave it untouched rather than accumulating a partial delta.
+		if (count && rel_data_pages)
+			rel_data_pages = (rel_data_pages <= MAX_ULONG - count) ? (rel_data_pages + count) : 0;
+	}
+
+	void decDataPages(ULONG count = 1) noexcept
+	{
+		// The cached counter may be less than the number of released pages;
+		// reset it to 0 in that case so it is recalculated on demand.
+		if (count && rel_data_pages)
+			rel_data_pages = (rel_data_pages > count) ? (rel_data_pages - count) : 0;
+	}
+
 private:
 	RelationPages*	rel_next_free;
 	SLONG	useCount;
