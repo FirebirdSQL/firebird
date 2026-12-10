@@ -105,22 +105,6 @@ namespace
 	{
 		return tdbb->getDatabase()->isRestoring() && !relation->isSystem();
 	}
-
-	inline void incDataPages(RelationPages* relPages, ULONG count = 1) noexcept
-	{
-		// Zero means the counter is not calculated yet (see DPM_data_pages()),
-		// so leave it untouched rather than accumulating a partial delta.
-		if (count && relPages->rel_data_pages)
-			relPages->rel_data_pages = (relPages->rel_data_pages <= MAX_ULONG - count) ? (relPages->rel_data_pages + count) : 0;
-	}
-
-	inline void decDataPages(RelationPages* relPages, ULONG count = 1) noexcept
-	{
-		// The cached counter may be less than the number of released pages;
-		// reset it to 0 in that case so it is recalculated on demand.
-		if (count && relPages->rel_data_pages)
-			relPages->rel_data_pages = (relPages->rel_data_pages > count) ? (relPages->rel_data_pages - count) : 0;
-	}
 }
 
 
@@ -964,7 +948,7 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 		CCH_MARK(tdbb, &pwindow);
 
 		if (!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary | ppg_dp_empty))
-			decDataPages(relPages);
+			relPages->decDataPages();
 
 		PPG_DP_BIT_SET(bits, slot, ppg_dp_empty);
 		PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_full);
@@ -1008,7 +992,7 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 		relPages->setDPNumber(dpSequence + s, 0);
 	}
 
-	decDataPages(relPages, removedPages);
+	relPages->decDataPages(removedPages);
 
 	const ULONG* ptr;
 	for (ptr = &ppage->ppg_page[ppage->ppg_count]; ptr > ppage->ppg_page; --ptr)
@@ -3140,7 +3124,7 @@ static void extend_relation(thread_db* tdbb, jrd_rel* relation, WIN* window, con
 	{
 		relPages->rel_pri_data_space = pp_sequence;
 		relPages->rel_sec_data_space = MIN(pp_sequence, relPages->rel_sec_data_space);
-		incDataPages(relPages);
+		relPages->incDataPages();
 	}
 	else
 	{
@@ -3578,12 +3562,11 @@ static rhd* locate_space(thread_db* tdbb,
 				if (type == DPM_primary)
 				{
 					PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_secondary);
+					relPages->incDataPages();
 
 					// When restoring, mark slot as swept, data page will be marked by our caller
 					if (swept_at_restore(tdbb, relation))
 						PPG_DP_BIT_SET(bits, slot, ppg_dp_swept);
-
-					incDataPages(relPages);
 				}
 				else
 					PPG_DP_BIT_SET(bits, slot, ppg_dp_secondary);
@@ -3827,9 +3810,9 @@ static void mark_full(thread_db* tdbb, record_param* rpb)
 	if (isPrimary != wasPrimary)
 	{
 		if (isPrimary)
-			incDataPages(relPages);
+			relPages->incDataPages();
 		else
-			decDataPages(relPages);
+			relPages->decDataPages();
 	}
 
 	CCH_RELEASE(tdbb, &pp_window);
