@@ -7357,8 +7357,8 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 		const auto innerNumber = pair.first;
 		const auto outerNumber = pair.second;
 
-		auto& outerVariables = *csb->mainCsb->csb_variables;
-		if (outerNumber >= outerVariables.count() || !outerVariables[outerNumber])
+		auto* outerVariables = csb->mainCsb->csb_variables;
+		if (!outerVariables || outerNumber >= outerVariables->count() || !(*outerVariables)[outerNumber])
 		{
 			fb_assert(false);
 			status_exception::raise(Arg::Gds(isc_random) <<
@@ -7375,7 +7375,7 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 				"Invalid blr_outer_map_variable: inner variable already exist");
 		}
 
-		innerVariables[innerNumber] = outerVariables[outerNumber];
+		innerVariables[innerNumber] = (*outerVariables)[outerNumber];
 	}
 
 	return this;
