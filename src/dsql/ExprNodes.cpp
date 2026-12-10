@@ -7776,13 +7776,12 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 }
 
 // Generate BLR for a negated zero (take care about possible DECFLOAT).
-void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
+void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, unsigned int prec)
 {
 	constexpr UCHAR MAX_PRECISION = 32; // 18 bytes for max number of digits + some reserve
-	constexpr UCHAR EXTRA_SIGNS = std::char_traits<char>::length("-0.0");
+	constexpr UCHAR EXTRA_SIGNS = fb_strlen("-0.0");
 
-	if (prec > MAX_PRECISION - EXTRA_SIGNS)
-		prec = MAX_PRECISION - EXTRA_SIGNS;
+	prec = MIN(prec, MAX_PRECISION - EXTRA_SIGNS);
 
 	char buf[MAX_PRECISION];
 	char* s = buf;
