@@ -7780,18 +7780,20 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 // Generate BLR for a negated zero (take care about possible DECFLOAT).
 void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
 {
-	char buf[32];		// 18 bytes for max number of digits + some reserve
+	// prec comes from a SCHAR scale, so at most -MIN_SCHAR (128) zeros: "-0." + 128 digits.
+	fb_assert(prec <= -MIN_SCHAR);
+
+	char buf[3 + -MIN_SCHAR];
 	char* s = buf;
 	*s++ = '-';
 	*s++ = '0';
 
-	if (prec)
+	if (prec > 0)
 	{
 		*s++ = '.';
 		while (prec--)
 			*s++ = '0';
 	}
-	*s = 0;
 
 	dsc desc;
 	desc.dsc_dtype = dtype_double;
@@ -7803,8 +7805,7 @@ void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
 
 	const USHORT len = static_cast<USHORT>(s - buf);
 	dsqlScratch->appendUShort(len);
-	if (len)
-		dsqlScratch->appendBytes(desc.dsc_address, len);
+	dsqlScratch->appendBytes(desc.dsc_address, len);
 }
 
 // Generate BLR for a constant.
