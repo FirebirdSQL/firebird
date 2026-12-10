@@ -333,7 +333,8 @@ BOOST_AUTO_TEST_CASE(SendToGoneReceiverTest)
 }
 
 
-#ifndef WIN_NT
+// Not on Android: on the CI emulator the ARM builds can't fork a child and see it exit cleanly.
+#if !defined(WIN_NT) && !defined(ANDROID)
 BOOST_AUTO_TEST_CASE(SendToDeadReceiverFileTest)
 {
 	// A receiver whose process died leaves its file behind with alive still set. The next
