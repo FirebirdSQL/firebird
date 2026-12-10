@@ -787,7 +787,7 @@ void EXE_receive(thread_db* tdbb,
 					{
 						const DSC* desc = &format->fmt_desc[i];
 
-						if (desc->isBlob())
+						if (DTYPE_IS_BLOB(desc->dsc_dtype))
 						{
 							const bid* id = (bid*) (static_cast<UCHAR*>(buffer) + (ULONG)(IPTR) desc->dsc_address);
 
@@ -1013,6 +1013,7 @@ static void activate_request(thread_db* tdbb, Request* request, jrd_tra* transac
 	provide transaction stability by preventing a relation from being
 	dropped after it has been referenced from an active transaction. */
 
+	statement->loadResources(tdbb, request);
 	transaction->postResources(tdbb, statement->getResources());
 
 	TRA_attach_request(transaction, request);

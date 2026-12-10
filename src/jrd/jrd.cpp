@@ -1072,6 +1072,7 @@ namespace Jrd
 		QualifiedMetaString	dpb_lc_ctype;
 		PathName	dpb_working_directory;
 		string	dpb_set_db_charset;
+		Firebird::UCharBuffer	dpb_address_path;
 		string	dpb_network_protocol;
 		PathName	dpb_remote_crypt;
 		string	dpb_remote_address;
@@ -3697,7 +3698,11 @@ int JAttachment::getSlice(CheckStatusWrapper* user_status, ITransaction* tra, IS
 				MOVE_CLEAR(slice, slice_length);
 			else
 			{
-				return_length = blb::get_slice(tdbb, transaction, reinterpret_cast<bid*>(array_id),
+				const bid* id = reinterpret_cast<bid*>(array_id);
+				if (array_id->gds_quad_high)
+					transaction->checkBlob(tdbb, id, NULL, true);
+
+				return_length = blb::get_slice(tdbb, transaction, id,
 											  sdl, param_length, param, slice_length, slice);
 			}
 		}
@@ -3883,7 +3888,11 @@ void JAttachment::putSlice(CheckStatusWrapper* user_status, ITransaction* tra, I
 
 		try
 		{
-			blb::put_slice(tdbb, transaction, reinterpret_cast<bid*>(array_id),
+			bid* const id = reinterpret_cast<bid*>(array_id);
+			if (array_id->gds_quad_high)
+				transaction->checkBlob(tdbb, id, NULL, true);
+
+			blb::put_slice(tdbb, transaction, id,
 				sdl, paramLength, param, sliceLength, slice);
 		}
 		catch (const Exception& ex)
@@ -7280,6 +7289,8 @@ void DatabaseOptions::get(const UCHAR* dpb, FB_SIZE_T dpb_length, bool& invalid_
 			{
 				ClumpletReader address_stack(ClumpletReader::UnTagged,
 											 rdr.getBytes(), rdr.getClumpLength());
+				rdr.getData(dpb_address_path);
+
 				while (!address_stack.isEof())
 				{
 					if (address_stack.getClumpTag() != isc_dpb_address)
@@ -7673,6 +7684,7 @@ static JAttachment* create_attachment(const PathName& alias_name,
 	}
 
 	attachment->att_filename = alias_name;
+	attachment->att_address_path = options.dpb_address_path;
 	attachment->att_network_protocol = options.dpb_network_protocol;
 	attachment->att_remote_crypt = options.dpb_remote_crypt;
 	attachment->att_remote_address = options.dpb_remote_address;

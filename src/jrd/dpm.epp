@@ -149,43 +149,41 @@ namespace
 		const auto relation = MetadataCache::getVersioned<Cached::Relation>(tdbb, rel_pages,
 			CacheFlag::AUTOCREATE | CacheFlag::NOSCAN);
 		const auto relPages = relation->getBasePages();
+		const auto pages = relPages->getPointerPages();
 
-		if (const auto ppCount = relPages->getPointerPageCount())
+		if (const auto ppCount = pages->getCount())
 		{
-			const ULONG sequence = ppCount - 1;
+			const ULONG sequence = (ULONG) ppCount - 1;
+			const auto firstPage = relPages->getFirstPointerPage(pages);
+			const auto lastPage = relPages->getLastPointerPage(pages);
+			fb_assert(firstPage && lastPage);
 
-			if (const auto ppNumber = relPages->getPointerPage(sequence))
+			WIN window(lastPage.value());
+			pointer_page* ppage = (pointer_page*) CCH_FETCH(tdbb, &window, LCK_read, pag_pointer);
+
+			HalfStaticArray<ULONG, 16> newPointerPages;
+			while (ppage->ppg_next)
 			{
-				WIN window(ppNumber.value());
-				pointer_page* ppage = (pointer_page*) CCH_FETCH(tdbb, &window, LCK_read, pag_pointer);
-
-				HalfStaticArray<ULONG, 16> newPointerPages;
-				while (ppage->ppg_next)
-				{
-					newPointerPages.add(ppage->ppg_next);
-					ppage = (pointer_page*) CCH_HANDOFF(tdbb, &window, ppage->ppg_next, LCK_read, pag_pointer);
-				}
-
-				CCH_RELEASE(tdbb, &window);
-
-				if (const auto newCount = (ULONG) newPointerPages.getCount())
-					relPages->updatePointerPages(sequence, newCount, newPointerPages.begin());
+				newPointerPages.add(ppage->ppg_next);
+				ppage = (pointer_page*) CCH_HANDOFF(tdbb, &window, ppage->ppg_next, LCK_read, pag_pointer);
 			}
+
+			CCH_RELEASE(tdbb, &window);
+
+			if (const auto newCount = (ULONG) newPointerPages.getCount())
+				relPages->updatePointerPages(ppCount, newCount, newPointerPages.begin());
 
 			if (!relPages->hasIndices())
 			{
 				// Try to guess IRT number for RDB$PAGES, it should be next page after first PP
-				if (const auto firstPage = relPages->getPointerPage(0))
-				{
-					const auto firstPageNum = firstPage.value();
-					WIN window(firstPageNum.getPageSpaceID(), firstPageNum.getPageNum() + 1);
-					index_root_page* root = (index_root_page*) CCH_FETCH(tdbb, &window, LCK_read, pag_undefined);
+				const auto firstPageNum = firstPage.value();
+				WIN window(firstPageNum.getPageSpaceID(), firstPageNum.getPageNum() + 1);
+				index_root_page* root = (index_root_page*) CCH_FETCH(tdbb, &window, LCK_read, pag_undefined);
 
-					if (root->irt_header.pag_type == pag_root && root->irt_relation == rel_pages)
-						relPages->setIndexRootPage(window.win_page);
+				if (root->irt_header.pag_type == pag_root && root->irt_relation == rel_pages)
+					relPages->setIndexRootPage(window.win_page);
 
-					CCH_RELEASE(tdbb, &window);
-				}
+				CCH_RELEASE(tdbb, &window);
 			}
 		}
 	}
@@ -778,7 +776,7 @@ ULONG DPM_data_pages(thread_db* tdbb, jrd_rel* relation)
 	const auto relPages = relation->getPages(tdbb);
 	const ULONG pageSpaceId = relPages->getPageSpaceId();
 
-	ULONG pages = relPages->rel_data_pages;
+	ULONG pages = relPages->getDataPages();
 	if (!pages)
 	{
 		WIN window(pageSpaceId);
@@ -796,8 +794,7 @@ ULONG DPM_data_pages(thread_db* tdbb, jrd_rel* relation)
 			for (USHORT slot = 0; slot < ppage->ppg_count; slot++)
 			{
 				if (ppage->ppg_page[slot] &&
-					!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary) &&
-					!PPG_DP_BIT_TEST(bits, slot, ppg_dp_empty))
+					!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary | ppg_dp_empty | ppg_dp_reserved))
 				{
 					pages++;
 				}
@@ -812,7 +809,7 @@ ULONG DPM_data_pages(thread_db* tdbb, jrd_rel* relation)
 		}
 
 		CCH_RELEASE(tdbb, &window);
-		relPages->rel_data_pages = pages;
+		pages = relPages->initDataPages(pages);
 	}
 
 #ifdef VIO_DEBUG
@@ -1071,6 +1068,9 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 		CCH_precedence(tdbb, &pwindow, window->win_page);
 		CCH_MARK(tdbb, &pwindow);
 
+		if (!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary | ppg_dp_empty | ppg_dp_reserved))
+			relPages->decDataPages();
+
 		PPG_DP_BIT_SET(bits, slot, ppg_dp_empty);
 		PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_full);
 
@@ -1096,8 +1096,12 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 
 	const ULONG dpSequence = ppage->ppg_sequence * dbb->dbb_dp_per_pp;
 	s = extent ? firstSlot : slot;
+	ULONG removedPages = 0;
 	for (i = 0; i < pages.getCount(); i++, s++)
 	{
+		if (!PPG_DP_BIT_TEST(bits, s, ppg_dp_secondary | ppg_dp_empty | ppg_dp_reserved))
+			removedPages++;
+
 		ppage->ppg_page[s] = 0;
 
 		if (relPages->rel_last_free_pri_dp == pages[i])
@@ -1106,11 +1110,10 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 		if (relPages->rel_last_free_blb_dp == pages[i])
 			relPages->rel_last_free_blb_dp = 0;
 
-		relPages->setDPNumber(dpSequence + s, 0);
+		relPages->invalidateDPNumber(tdbb, dpSequence + s);
 	}
 
-	if (relPages->rel_data_pages)
-		relPages->rel_data_pages -= pages.getCount();
+	relPages->decDataPages(removedPages);
 
 	const ULONG* ptr;
 	for (ptr = &ppage->ppg_page[ppage->ppg_count]; ptr > ppage->ppg_page; --ptr)
@@ -1254,7 +1257,7 @@ void DPM_delete_relation_pages(thread_db* tdbb, RelationPermanent* relation, Rel
 	fb_assert(rootPage);
 	PAG_release_page(tdbb, rootPage.value(), ZERO_PAGE_NUMBER);
 
-	relPages->reset();
+	relPages->reset(tdbb);
 }
 
 // Reserve pages for bulk insert, return count of reserved pages.
@@ -1602,7 +1605,6 @@ bool DPM_get(thread_db* tdbb, record_param* rpb, SSHORT lock_type)
 		relation->getId(), rpb->rpb_number.getValue(), lock_type);
 #endif
 
-	WIN* window = &rpb->getWindow(tdbb);
 	rpb->rpb_prior = NULL;
 
 	// Find starting point
@@ -1616,9 +1618,10 @@ bool DPM_get(thread_db* tdbb, record_param* rpb, SSHORT lock_type)
 		return false;
 
 	const auto relPages = rpb->rpb_relation->getPages(tdbb);
+	WIN* window = &rpb->getWindow(relPages->getPageSpaceId());
 
 	const ULONG dpSequence = rpb->rpb_number.getValue() / dbb->dbb_max_records;
-	ULONG page_number = relPages->getDPNumber(dpSequence);
+	ULONG page_number = relPages->getDPNumber(tdbb, dpSequence);
 
 	if (page_number)
 	{
@@ -1642,6 +1645,8 @@ bool DPM_get(thread_db* tdbb, record_param* rpb, SSHORT lock_type)
 
 		if (pageOk)
 			return false;
+
+		relPages->invalidateDPNumber(tdbb, dpSequence);
 	}
 
 	// Find the pointer page, data page, and record
@@ -1657,10 +1662,10 @@ bool DPM_get(thread_db* tdbb, record_param* rpb, SSHORT lock_type)
 #endif
 
 	page_number = page->ppg_page[slot];
-	relPages->setDPNumber(dpSequence, page_number);
 
 	if (page_number)
 	{
+		relPages->setDPNumber(tdbb, dpSequence, page_number);
 		CCH_HANDOFF(tdbb, window, page_number, lock_type, pag_data);
 		if (get_header(window, line, rpb) &&
 			!(rpb->rpb_flags & (rpb_blob | rpb_chained | rpb_fragment)))
@@ -1836,8 +1841,8 @@ bool DPM_next(thread_db* tdbb, record_param* rpb, USHORT lock_type, FindNextReco
 		relation->getId(), rpb->rpb_number.getValue());
 #endif
 
-	WIN* window = &rpb->getWindow(tdbb);
 	const auto relPages = rpb->rpb_relation->getPages(tdbb);
+	WIN* window = &rpb->getWindow(relPages->getPageSpaceId());
 
 	if (window->win_flags & WIN_large_scan)
 	{
@@ -1882,7 +1887,7 @@ bool DPM_next(thread_db* tdbb, record_param* rpb, USHORT lock_type, FindNextReco
 	}
 
 	ULONG dpSequence = rpb->rpb_number.getValue() / dbb->dbb_max_records;
-	ULONG page_number = relPages->getDPNumber(dpSequence);
+	ULONG page_number = relPages->getDPNumber(tdbb, dpSequence);
 
 	if (page_number)
 	{
@@ -1916,6 +1921,9 @@ bool DPM_next(thread_db* tdbb, record_param* rpb, USHORT lock_type, FindNextReco
 		}
 
 		CCH_RELEASE(tdbb, window);
+
+		if (!pageOk)
+			relPages->invalidateDPNumber(tdbb, dpSequence);
 	}
 
 	// Find the next pointer page, data page, and record
@@ -1960,7 +1968,7 @@ bool DPM_next(thread_db* tdbb, record_param* rpb, USHORT lock_type, FindNextReco
 				}
 #endif
 				dpSequence = ppage->ppg_sequence * dbb->dbb_dp_per_pp + slot;
-				relPages->setDPNumber(dpSequence, page_number);
+				relPages->setDPNumber(tdbb, dpSequence, page_number);
 				const data_page* dpage = (data_page*) CCH_HANDOFF(tdbb, window,
 									page_number, lock_type, pag_data);
 
@@ -2855,8 +2863,8 @@ static void check_swept(thread_db* tdbb, record_param* rpb)
  **************************************/
 	Database* dbb = tdbb->getDatabase();
 	jrd_tra* transaction = tdbb->getTransaction();
-	WIN* window = &rpb->getWindow(tdbb);
 	const auto relPages = rpb->rpb_relation->getPages(tdbb);
+	WIN* window = &rpb->getWindow(relPages->getPageSpaceId());
 
 	ULONG pp_sequence;
 	USHORT slot, line;
@@ -3452,6 +3460,7 @@ static USHORT extend_relation(thread_db* tdbb, jrd_rel* relation, WIN* window,
 		{
 			relPages->rel_pri_data_space = pp_sequence;
 			relPages->rel_sec_data_space = MIN(pp_sequence, relPages->rel_sec_data_space);
+			relPages->incDataPages();
 		}
 		else
 		{
@@ -3459,8 +3468,6 @@ static USHORT extend_relation(thread_db* tdbb, jrd_rel* relation, WIN* window,
 			relPages->rel_pri_data_space = MIN(pp_sequence, relPages->rel_pri_data_space);
 		}
 	}
-
-	relPages->rel_data_pages += cntAlloc;
 
 	*window = pp_window;
 	CCH_HANDOFF(tdbb, window, ppage->ppg_page[slot], LCK_write, pag_data);
@@ -3682,21 +3689,23 @@ static pointer_page* get_pointer_page(thread_db* tdbb,
  **************************************/
 	SET_TDBB(tdbb);
 
-	if (sequence >= relPages->getPointerPageCount())
+	if (!relPages->isKnownPage(sequence))
 	{
 		for (;;)
 		{
 			DPM_scan_pages(tdbb, relation, relPages);
 
+			const auto pages = relPages->getPointerPages();
+			const auto ppCount = pages->getCount();
+
 			// If the relation is gone, then we can't do anything anymore
-			if (!relPages->hasData())
+			if (!ppCount)
 				return nullptr;
 
-			const auto ppCount = relPages->getPointerPageCount();
 			if (sequence < ppCount)
-				break;			// we are in business again
+				break;	// we are in business again
 
-			const auto ppNumber = relPages->getPointerPage(ppCount - 1);
+			const auto ppNumber = relPages->getPointerPage(pages, ppCount - 1);
 			fb_assert(ppNumber);
 			if (!ppNumber)
 				return nullptr;
@@ -3710,24 +3719,24 @@ static pointer_page* get_pointer_page(thread_db* tdbb,
 
 			// hvlad: temporary tables don't save their pointer pages in RDB$PAGES
 			if (relPages->getInstanceId() == 0)
-			{
-				const auto pageSpaceId = relPages->getPageSpaceId();
-				DPM_pages(tdbb, relation->getId(), pag_pointer, ppCount, PageNumber(pageSpaceId, next_ppg));
-			}
+				DPM_pages(tdbb, relation->getId(), pag_pointer, ppCount, relPages->toPageNumber(next_ppg));
 		}
 	}
 
-	const auto ppNumber = relPages->getPointerPage(sequence);
-	if (!ppNumber)
-		return nullptr;
+	const auto pages = relPages->getPointerPages();
 
-	window->win_page = ppNumber.value();
-	pointer_page* page = (pointer_page*) CCH_FETCH(tdbb, window, lock, pag_pointer);
+	if (const auto ppNumber = relPages->getPointerPage(pages, sequence))
+	{
+		window->win_page = ppNumber.value();
+		const auto page = (pointer_page*) CCH_FETCH(tdbb, window, lock, pag_pointer);
 
-	if (page->ppg_relation != relation->getId() || page->ppg_sequence != sequence)
-		CORRUPT(259);	// msg 259 bad pointer page
+		if (page->ppg_relation != relation->getId() || page->ppg_sequence != sequence)
+			CORRUPT(259);	// msg 259 bad pointer page
 
-	return page;
+		return page;
+	}
+
+	return nullptr;
 }
 
 
@@ -3752,7 +3761,7 @@ static rhd* locate_space(thread_db* tdbb,
 	CHECK_DBB(dbb);
 
 	const auto relPages = rpb->rpb_relation->getPages(tdbb);
-	WIN* window = &rpb->getWindow(tdbb);
+	WIN* window = &rpb->getWindow(relPages->getPageSpaceId());
 
 	// If there is a preferred page, try there first
 
@@ -3901,6 +3910,8 @@ static rhd* locate_space(thread_db* tdbb,
 					// When restoring, mark slot as swept, data page will be marked by our caller
 					if (swept_at_restore(tdbb, rpb->rpb_relation))
 						PPG_DP_BIT_SET(bits, slot, ppg_dp_swept);
+
+					relPages->incDataPages();
 				}
 				else
 					PPG_DP_BIT_SET(bits, slot, ppg_dp_secondary);
@@ -4070,6 +4081,7 @@ static void mark_full(thread_db* tdbb, record_param* rpb)
 	const UCHAR bit_swept_set = ((*byte & PPG_DP_BIT_MASK(slot, ppg_dp_swept)) == 0) ? 0 : dpg_swept;
 	const UCHAR bit_scnd_set  = ((*byte & PPG_DP_BIT_MASK(slot, ppg_dp_secondary)) == 0) ? 0 : dpg_secondary;
 	const bool bit_empty_set  = ((*byte & PPG_DP_BIT_MASK(slot, ppg_dp_empty)) != 0);
+	const bool bit_reserved_set = ((*byte & PPG_DP_BIT_MASK(slot, ppg_dp_reserved)) != 0);
 
 	if ((flags & (dpg_full | dpg_large | dpg_swept | dpg_secondary)) ==
 			(bit_full_set | bit_large_set | bit_swept_set | bit_scnd_set) &&
@@ -4078,6 +4090,9 @@ static void mark_full(thread_db* tdbb, record_param* rpb)
 		CCH_RELEASE(tdbb, &pp_window);
 		return;
 	}
+
+	const bool wasPrimary = !bit_scnd_set && !bit_empty_set && !bit_reserved_set;
+	const bool isPrimary = !(flags & dpg_secondary) && !dpEmpty && !bit_reserved_set;
 
 	CCH_precedence(tdbb, &pp_window, rpb->getWindow(tdbb).win_page);
 	CCH_MARK(tdbb, &pp_window);
@@ -4137,6 +4152,14 @@ static void mark_full(thread_db* tdbb, record_param* rpb)
 	}
 	else
 		*byte &= ~bit;
+
+	if (isPrimary != wasPrimary)
+	{
+		if (isPrimary)
+			relPages->incDataPages();
+		else
+			relPages->decDataPages();
+	}
 
 	CCH_RELEASE(tdbb, &pp_window);
 }
@@ -4355,7 +4378,8 @@ void DPM_copy_data(thread_db* tdbb, RelationPermanent* relation, RelationPages* 
 	typedef Pair<NonPooled<ULONG, ULONG> > PagesPair;
 	GenericMap<PagesPair> dataPagesMap;
 
-	const ULONG ppCount = orgPages->getPointerPageCount();
+	const auto orgPointerPages = orgPages->getPointerPages();
+	const ULONG ppCount = orgPointerPages->getCount();
 	HalfStaticArray<ULONG, 256> newPointerPages(ppCount);
 
 	ULONG sequence = 0;
@@ -4378,7 +4402,7 @@ void DPM_copy_data(thread_db* tdbb, RelationPermanent* relation, RelationPages* 
 
 	// Copy and fix every pointer page and allocate and map its datapages
 	sequence = 0;
-	for (const auto oldPage : *orgPages->getPointerPages().getPointer())
+	for (const auto oldPage : *orgPointerPages.getPointer())
 	{
 		oldWindow.win_page = oldPage;
 		const pointer_page* oldPP = (pointer_page*) CCH_FETCH(tdbb, &oldWindow, LCK_read, pag_pointer);
@@ -4631,9 +4655,15 @@ void DPM_copy_data(thread_db* tdbb, RelationPermanent* relation, RelationPages* 
 
 	// Add pages RDB$PAGES for the new relation
 
+	// Hold the accessor for the whole loop: a temporary would release the
+	// hazard pointer before the loop body walks the page numbers
+
 	sequence = 0;
-	for (const auto pageNo : *newPages->getPointerPages().getPointer())
+	const auto newPointerPagesAccessor = newPages->getPointerPages();
+	for (const auto pageNo : *newPointerPagesAccessor.getPointer())
 		DPM_pages(tdbb, relation->getId(), pag_pointer, sequence++, newPages->toPageNumber(pageNo));
+
+	fb_assert(sequence == newPointerPagesAccessor->getCount());  // every pointer page got an RDB$PAGES entry
 
 	DPM_pages(tdbb, relation->getId(), pag_root, 0, rootPage);
 

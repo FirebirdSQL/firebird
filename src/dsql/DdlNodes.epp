@@ -848,8 +848,12 @@ static void saveField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, const M
 	if (!relation)
 		return;
 
-	MemoryPool& p = relation->rel_flags & REL_new_relation ?
-		*tdbb->getDefaultPool() : dsqlScratch->getAttachment()->dbb_pool;
+	// Field blocks have to live as long as the relation they are linked into:
+	// the statement's pool for a relation that is not committed yet and
+	// the transaction's pool for a relation cached by METD_get_relation()
+
+	MemoryPool& p = (relation->rel_flags & REL_new_relation) ?
+		*tdbb->getDefaultPool() : dsqlScratch->getTransaction()->getPool();
 	dsql_fld* field = FB_NEW_POOL(p) dsql_fld(p);
 	field->fld_name = fieldName;
 	field->fld_next = relation->rel_fields;
@@ -876,8 +880,15 @@ static dsql_rel* saveRelation(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 		MemoryPool& pool = *tdbb->getDefaultPool();
 		relation = FB_NEW_POOL(pool) dsql_rel(pool);
 		relation->rel_name = relationName;
+
+		// The relation is not committed yet and lives in the statement's pool.
+		// Note, that REL_creating is cleared as soon as the bare relation is
+		// stored in the system tables, while the field blocks saved in it have
+		// to be allocated in the same pool as the relation itself.
+
+		relation->rel_flags = REL_new_relation;
 		if (!view)
-			relation->rel_flags = REL_creating;
+			relation->rel_flags |= REL_creating;
 	}
 
 	if (relation)
@@ -1061,7 +1072,7 @@ void DdlNode::deletePrivilegesByRelName(thread_db* tdbb, jrd_tra* transaction,
 }
 
 void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTriggerWhen when,
-	int action, const QualifiedName& objectName, const QualifiedName& oldNewObjectName, const string& sqlText)
+	int action, const QualifiedName& objectName, const QualifiedName& oldNewObjectName, const string* sqlText)
 {
 	Attachment* const attachment = transaction->tra_attachment;
 
@@ -1074,7 +1085,9 @@ void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTrigge
 	context.eventType = DDL_TRIGGER_ACTION_NAMES[action][0];
 	context.objectType = DDL_TRIGGER_ACTION_NAMES[action][1];
 	context.objectName = objectName;
-	context.sqlText = sqlText;
+
+	if (sqlText)
+		context.sqlText = *sqlText;
 
 	if (oldNewObjectName.object.hasData())
 	{
@@ -1090,12 +1103,18 @@ void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTrigge
 	savePoint.release();	// everything is ok
 }
 
+void DdlNode::executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction, DdlTriggerWhen when,
+	int action, const QualifiedName& objectName, const QualifiedName& oldNewObjectName, const string& sqlText)
+{
+	executeDdlTrigger(tdbb, transaction, when, action, objectName, oldNewObjectName, &sqlText);
+}
+
 void DdlNode::executeDdlTrigger(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 	jrd_tra* transaction, DdlTriggerWhen when, int action, const QualifiedName& objectName,
 	const QualifiedName& oldNewObjectName)
 {
 	executeDdlTrigger(tdbb, transaction, when, action, objectName, oldNewObjectName,
-		*dsqlScratch->getDsqlStatement()->getSqlText());
+		dsqlScratch->getDsqlStatement()->getSqlText());
 }
 
 void DdlNode::storeGlobalField(thread_db* tdbb, jrd_tra* transaction, QualifiedName& name,
@@ -2342,7 +2361,7 @@ bool CreateAlterFunctionNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch*
 		// Get all comments and defaults from the old parameter list
 
 		CollectedParameterMap collectedParameters;
-		collectParameters(tdbb, collectedParameters);
+		collectParameters(tdbb, collectedParameters, transaction);
 
 		// Delete all old arguments ...
 
@@ -2741,12 +2760,11 @@ void CreateAlterFunctionNode::compile(thread_db* tdbb, DsqlCompilerScratch* dsql
 	invalid = false;
 }
 
-void CreateAlterFunctionNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items)
+void CreateAlterFunctionNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items, jrd_tra* transaction)
 {
 	AutoRequest requestHandle;
-	auto* metaTransaction = tdbb->getAttachment()->getMetaTransaction(tdbb);
 
-	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE metaTransaction)
+	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE transaction)
 		ARG IN RDB$FUNCTION_ARGUMENTS
 		WITH ARG.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 ARG.RDB$FUNCTION_NAME EQ name.object.c_str() AND
@@ -3358,7 +3376,7 @@ bool CreateAlterProcedureNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch
 		// Get all comments and defaults from the old parameter list
 
 		CollectedParameterMap collectedParameters;
-		collectParameters(tdbb, collectedParameters);
+		collectParameters(tdbb, collectedParameters, transaction);
 
 		// Delete all old input and output parameters ...
 
@@ -3715,12 +3733,11 @@ void CreateAlterProcedureNode::compile(thread_db* /*tdbb*/, DsqlCompilerScratch*
 	invalid = false;
 }
 
-void CreateAlterProcedureNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items)
+void CreateAlterProcedureNode::collectParameters(thread_db* tdbb, CollectedParameterMap& items, jrd_tra* transaction)
 {
 	AutoRequest requestHandle;
-	auto* metaTransaction = tdbb->getAttachment()->getMetaTransaction(tdbb);
 
-	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE metaTransaction)
+	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE transaction)
 		PRM IN RDB$PROCEDURE_PARAMETERS
 		WITH PRM.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 PRM.RDB$PROCEDURE_NAME EQ name.object.c_str() AND
@@ -5000,6 +5017,7 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 
 	const USHORT origLen = DTYPE_IS_TEXT(origFld.dyn_dsc.dsc_dtype) ?
 		origFld.dyn_charlen : DSC_string_length(&origFld.dyn_dsc);
+	USHORT minLen = origLen;
 
 	// Check to make sure that the old and new types are compatible
 	switch (origFld.dyn_dtype)
@@ -5045,6 +5063,20 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 			{
 				// msg 208: New size specified for column %s must be at least %d characters.
 				errorCode = isc_dyn_char_fld_too_small;
+			}
+			else
+			{
+				// NONE and OCTETS take the old bytes as they are, one character per byte, so
+				// they need room for the old length in bytes - #5036 (CORE-4730).
+				const auto newCharSet = newFld.dyn_dsc.getCharSet();
+
+				if ((newCharSet == CS_NONE || newCharSet == CS_BINARY) &&
+					newCharSet != origFld.dyn_dsc.getCharSet() &&
+					newFld.dyn_charbytelen < origFld.dyn_charbytelen)
+				{
+					minLen = origFld.dyn_charbytelen;
+					errorCode = isc_dyn_char_fld_too_small;
+				}
 			}
 			break;
 
@@ -5375,7 +5407,7 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 	case isc_dyn_char_fld_too_small:
 		// msg 208: New size specified for column %s must be at least %d characters.
 		status_exception::raise(
-			Arg::Gds(errorCode) << origFld.dyn_fld_name.toQuotedString() << Arg::Num(origLen));
+			Arg::Gds(errorCode) << origFld.dyn_fld_name.toQuotedString() << Arg::Num(minLen));
 		break;
 
 	case isc_dyn_scale_too_big:
@@ -6497,7 +6529,7 @@ bool CreateAlterSequenceNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch*
 
 			// Perhaps it's better to move this to DFW?
 			if (newStep != oldStep)
-				MET_update_generator_increment(tdbb, id, newStep);
+				MET_update_generator_increment(tdbb, id, newStep, transaction);
 		}
 
 		transaction->getGenIdCache()->put(id, val);
@@ -7414,8 +7446,10 @@ void RelationNode::defineField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 	{
 		if (!(relation->rel_flags & REL_new_relation))
 		{
-			dsql_fld* permField = FB_NEW_POOL(dsqlScratch->getAttachment()->dbb_pool) dsql_fld(
-				dsqlScratch->getAttachment()->dbb_pool);
+			// The relation is cached by METD_get_relation in the transaction's
+			// pool, so the copy of the field has to be allocated there as well.
+			MemoryPool& pool = dsqlScratch->getTransaction()->getPool();
+			dsql_fld* permField = FB_NEW_POOL(pool) dsql_fld(pool);
 
 			*permField = *field;
 			field = permField;
@@ -9089,7 +9123,7 @@ void RelationNode::makeLttVersion(thread_db* tdbb, jrd_tra* transaction, LocalTe
 		AutoPtr<jrd_rel> versRel = FB_NEW_POOL(attPool) jrd_rel(attPool, relation->getPermanent());
 		versRel->rel_current_fmt = relation->rel_current_fmt + 1;
 		versRel->rel_dbkey_length = relation->rel_dbkey_length;
-		versRel->setPages(relation);
+		versRel->setPageSpaceId(relation->getPageSpaceId());
 		relation->getPermanent()->storeObject(tdbb, versRel, CacheFlag::NOCOMMIT);
 
 		relation = versRel.release();
@@ -9964,6 +9998,13 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 
 		if (tempFlag != REL_temp_ltt)
 			executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_AFTER, DDL_TRIGGER_CREATE_TABLE, name, {});
+
+		// Update DSQL cache
+		METD_drop_relation(transaction, name);
+
+		// Fill the table inside the guarded block, so a failure here cleans up the new relation
+		if (withData)
+			executeInsert(tdbb, dsqlScratch, transaction);
 	}
 	catch (const Exception&)
 	{
@@ -9989,12 +10030,6 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 
 		throw;
 	}
-
-	// Update DSQL cache
-	METD_drop_relation(transaction, name);
-
-	if (withData)
-		executeInsert(tdbb, dsqlScratch, transaction);
 
 	savePoint.release();	// everything is ok
 }
@@ -10933,7 +10968,7 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 
 			fb_assert(newPages->getPageSpaceId() == pageSpaceId.value());
 			fb_assert(newPages->getPageSpaceId() != orgPages->getPageSpaceId());
-			newPages->reset(pageSpaceId.value());
+			newPages->reset(tdbb, pageSpaceId.value());
 
 			// Protect relation from modification to create a consistent table copy.
 			// The lock is held until the transaction end.
@@ -11008,8 +11043,10 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 	{
 		if (!(relation->rel_flags & REL_new_relation))
 		{
-			dsql_fld* permField = FB_NEW_POOL(dsqlScratch->getAttachment()->dbb_pool)
-				dsql_fld(dsqlScratch->getAttachment()->dbb_pool);
+			// The relation is cached by METD_get_relation in the transaction's
+			// pool, so the copy of the field has to be allocated there as well.
+			MemoryPool& pool = dsqlScratch->getTransaction()->getPool();
+			dsql_fld* permField = FB_NEW_POOL(pool) dsql_fld(pool);
 			*permField = *field;
 
 			field = permField;
@@ -11203,7 +11240,7 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 						}
 
 						MET_update_generator_increment(tdbb, id,
-							clause->identityOptions->increment.value());
+							clause->identityOptions->increment.value(), transaction);
 					}
 
 					dsc schemaDesc, nameDesc;
@@ -11697,7 +11734,8 @@ void AlterRelationNode::alterLocalTempTable(thread_db* tdbb, DsqlCompilerScratch
 							lttField.charSetId.value_or(CS_NONE), lttField.collationId.value_or(COLLATE_NONE));
 
 						origDom.dyn_fld_name.object = lttField.name;
-						origDom.dyn_charbytelen = lttField.desc.dsc_length;
+						origDom.dyn_charbytelen = DTYPE_IS_TEXT(lttField.desc.dsc_dtype) ?
+							DSC_string_length(&lttField.desc) : lttField.desc.dsc_length;
 						origDom.dyn_dtype = blr_dtypes[lttField.desc.dsc_dtype];
 						origDom.dyn_precision = lttField.precision;
 						origDom.dyn_sub_type = lttField.desc.dsc_sub_type;
@@ -11711,6 +11749,8 @@ void AlterRelationNode::alterLocalTempTable(thread_db* tdbb, DsqlCompilerScratch
 
 						newDom.dyn_fld_name.object = field->fld_name;
 						newDom.dyn_charbytelen = field->length;
+						if (field->dtype == dtype_varying)
+							newDom.dyn_charbytelen -= sizeof(USHORT);
 						newDom.dyn_dtype = blr_dtypes[field->dtype];
 						newDom.dyn_precision = field->precision;
 						newDom.dyn_sub_type = field->subType;

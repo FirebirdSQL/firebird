@@ -265,6 +265,9 @@
     <ClCompile Include="..\..\..\src\jrd\tests\CompressorTest.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\..\src\jrd\tests\DataPageNumberCacheTest.cpp" />
+  </ItemGroup>
+  <ItemGroup>
     <ClCompile Include="..\..\..\src\jrd\tests\EventManagerTest.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -272,6 +275,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\..\src\jrd\tests\RecordNumberTest.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\..\..\src\jrd\tests\RelationPagesTest.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\..\src\jrd\tests\TimeZoneUtilTest.cpp" />

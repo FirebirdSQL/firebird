@@ -1828,18 +1828,22 @@ DmlNode* DeclareLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compile
 
 				for (USHORT i = 0; i < segmentCount; ++i)
 				{
-					const auto code = blrReader.getByte();
-					if (code == blr_dcl_local_table_index_segment)
-						index.segments.add({ blrReader.getWord(), 0 });
-					else
+					if (blrReader.getByte() != blr_dcl_local_table_index_segment)
 						PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index segment subcode");
+
+					auto& segment = index.segments.add();
+					segment.fieldId = blrReader.getWord();
+					segment.length = 0;
 
 					if (blrReader.peekByte() == blr_dcl_local_table_index_seg_length)
 					{
 						blrReader.getByte();
-						index.segments.back().length = blrReader.getWord();
+						segment.length = blrReader.getWord();
 					}
 				}
+
+				if (blrReader.getByte() != blr_end)
+					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index terminator");
 
 				break;
 			}
@@ -2208,6 +2212,8 @@ void DeclareLocalTableNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 					dsqlScratch->appendUShort(segment.length);
 				}
 			}
+
+			dsqlScratch->appendUChar(blr_end);
 		}
 
 		dsqlScratch->appendUChar(blr_end);
@@ -2467,7 +2473,11 @@ void DeclareLocalTableNode::reset(thread_db* tdbb, Request* request) const
 
 		try
 		{
-			permanent->deletePages(tdbb, tempInstanceId);
+			{	// scope
+				// getTempPages() resolves frame relation pages using tdbb_temp_frame_id
+				AutoSetRestore<FB_UINT64> autoFrameId(&tdbb->tdbb_temp_frame_id, tempInstanceId);
+				permanent->deletePages(tdbb, tempInstanceId);
+			}
 
 			if (transaction)
 				transaction->discardTempFrameActions(relation, tempInstanceId);
@@ -2933,7 +2943,7 @@ DmlNode* DeclareSubProcNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 			PAR_error(csb, Arg::Gds(isc_prc_out_param_mismatch) << name);
 
 		Format* format = Format::newFormat(pool, paramArray.getCount());
-		subProc->prc_record_format = format;
+		subProc->setRecordFormat(format);
 		format->fmt_length = FLAG_BYTES(format->fmt_count);
 
 		for (USHORT i = 0; i < count - 1u; i += 2u)
@@ -4567,6 +4577,8 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	auto& pool = dsqlScratch->getPool();
 
+	SortedObjectsArray<MetaName> namedOutputs;
+
 	if (dsqlCallSyntax && !dsqlScratch->isPsql() && inputSources && inputSources->items.hasData())
 	{
 		const auto positionalArgCount = inputSources->items.getCount() -
@@ -4626,6 +4638,28 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (outputTargets && outputTargets->items.hasData())
 			{
+				// In DSQL, an unresolved :name used as output argument is the same as a question mark.
+				for (auto& target : outputTargets->items)
+				{
+					if (const auto varNode = nodeAs<VariableNode>(target);
+						varNode &&
+						varNode->dsqlNamedParamIndex &&
+						!dsqlScratch->mainScratch &&
+						!dsqlScratch->resolveVariable(varNode->dsqlName))
+					{
+						if (namedOutputs.exist(varNode->dsqlName))
+						{
+							ERRD_post(
+								Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+								Arg::Gds(isc_dsql_named_param_output_conflict) <<
+									Arg::Str(varNode->dsqlName.toQuotedString()));
+						}
+
+						namedOutputs.add(varNode->dsqlName);
+						target = FB_NEW_POOL(pool) ParameterNode(pool);
+					}
+				}
+
 				auto targetArgIt = outputTargets->items.begin();
 				const auto targetArgEnd = outputTargets->items.end();
 				const auto positionalArgCount = outputTargets->items.getCount() -
@@ -4766,6 +4800,22 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (mismatchStatus.hasData())
 				status_exception::raise(Arg::Gds(isc_prcmismat) << dsqlName.toQuotedString() << mismatchStatus);
+		}
+	}
+
+	// A named output argument cannot also be an input parameter.
+
+	if (namedOutputs.hasData())
+	{
+		for (const auto parameter : dsqlScratch->getDsqlStatement()->getSendMsg()->msg_parameters)
+		{
+			if (parameter->par_name.hasData() && namedOutputs.exist(parameter->par_name))
+			{
+				ERRD_post(
+					Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+					Arg::Gds(isc_dsql_named_param_output_conflict) <<
+						Arg::Str(parameter->par_name.toQuotedString()));
+			}
 		}
 	}
 
@@ -6151,15 +6201,25 @@ ExecBlockNode* ExecBlockNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 		newParam->type->fld_id = paramIt - node->parameters.begin();
 
+		dsql_var* variable = nullptr;
+
 		if (!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_SUB_ROUTINE))
 		{
 			newParam->type->resolve(dsqlScratch);
 
-			dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
+			variable = dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
 				dsql_var::TYPE_INPUT, 0, (USHORT) (2 * index), index);
 		}
 
 		newParam->parameterExpr = doDsqlPass(dsqlScratch, newParam->parameterExpr);
+
+		// A named parameter may be shared by more than one input, so the input must be read
+		// from the message item of its parameter.
+		if (const auto paramNode = nodeAs<ParameterNode>(newParam->parameterExpr);
+			variable && paramNode && paramNode->dsqlParameter)
+		{
+			variable->msgItem = paramNode->dsqlParameter->par_parameter;
+		}
 
 		if (newParam->defaultClause)
 			newParam->defaultClause->value = doDsqlPass(dsqlScratch, newParam->defaultClause->value);
@@ -9787,8 +9847,8 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 
 	for (const auto& [innerNumber, outerNumber] : csb->outerVarsMap)
 	{
-		auto& outerVariables = *csb->mainCsb->csb_variables;
-		if (outerNumber >= outerVariables.count() || !outerVariables[outerNumber])
+		auto* outerVariables = csb->mainCsb->csb_variables;
+		if (!outerVariables || outerNumber >= outerVariables->count() || !(*outerVariables)[outerNumber])
 		{
 			fb_assert(false);
 			status_exception::raise(Arg::Gds(isc_random) <<
@@ -9805,7 +9865,7 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 				"Invalid blr_outer_map_variable: inner variable already exist");
 		}
 
-		innerVariables[innerNumber] = outerVariables[outerNumber];
+		innerVariables[innerNumber] = (*outerVariables)[outerNumber];
 	}
 
 	for (const auto& [innerNumber, outerNumber] : csb->outerLocalTablesMap)
@@ -10712,7 +10772,7 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 					DeclareLocalTableNode::validateRecord(localTable, rpb->rpb_record);
 
 				if (localTable && !localTable->useLtt)
-					localTableImpure->recordBuffer->store(rpb->rpb_record);
+					localTableImpure->recordBuffer->store(tdbb, rpb->rpb_record);
 				else if (auto* extFile = relation->getExtFile())
 					extFile->store(tdbb, rpb);
 				else if (relation->isVirtual())
@@ -11049,15 +11109,16 @@ const StmtNode* SetGeneratorNode::execute(thread_db* tdbb, Request* request, Exe
 	if (request->req_operation == Request::req_evaluate)
 	{
 		jrd_tra* const transaction = request->req_transaction;
+		const auto& sqlText = request->getStatement()->sqlText;
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_BEFORE,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		dsc* const desc = EVL_expr(tdbb, request, value);
 		DPM_gen_id(tdbb, generator.id, true, MOV_get_int64(tdbb, desc, 0));
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_AFTER,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		request->req_operation = Request::req_return;
 	}
@@ -12370,7 +12431,7 @@ StmtNode* UsingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (const auto paramNode = nodeAs<ParameterNode>(temp))
 			{
-				if (paramNode->dsqlParameter)
+				if (paramNode->dsqlParameter && paramNode->dsqlName.isEmpty())
 				{
 					paramNode->dsqlParameter->par_name = newParam->name;
 					paramNode->dsqlParameter->par_alias = newParam->name;
@@ -12378,8 +12439,18 @@ StmtNode* UsingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 			}
 		}
 
+		USHORT msgItem = (USHORT) (2 * index);
+
+		// A named parameter may be shared by more than one input, so the input must be read
+		// from the message item of its parameter.
+		if (const auto paramNode = nodeAs<ParameterNode>(newParam->parameterExpr);
+			paramNode && paramNode->dsqlParameter)
+		{
+			msgItem = paramNode->dsqlParameter->par_parameter;
+		}
+
 		dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
-			dsql_var::TYPE_INPUT, 0, (USHORT) (2 * index), index);
+			dsql_var::TYPE_INPUT, 0, msgItem, index);
 
 		++index;
 	}

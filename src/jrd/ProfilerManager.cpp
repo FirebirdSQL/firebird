@@ -467,9 +467,12 @@ SINT64 ProfilerManager::startSession(thread_db* tdbb, std::optional<SLONG> flush
 	if (samplingInterval.has_value())
 		checkSamplingInterval(samplingInterval.value());
 
+	// Keep the profiler paused while the session is being (re)started and restore the previous state
+	// only on failure. On success, the new session starts unpaused.
 	const bool oldPaused = paused;
+	bool started = false;
 	setPaused(true);
-	Cleanup restorePaused([&] { setPaused(oldPaused); });
+	Cleanup restorePaused([&] { setPaused(started ? false : oldPaused); });
 
 	resetCache();
 
@@ -548,6 +551,7 @@ SINT64 ProfilerManager::startSession(thread_db* tdbb, std::optional<SLONG> flush
 		throw;
 	}
 
+	started = true;
 	setPaused(false);
 
 	if (flushInterval.has_value())
@@ -913,8 +917,9 @@ void ProfilerManager::cancelSession()
 
 		currentSession->pluginSession->cancel(&status);
 		currentSession = nullptr;
-		updateActive();
 	}
+
+	setPaused(false);
 }
 
 void ProfilerManager::finishSession(thread_db* tdbb, bool flushData)
@@ -933,8 +938,9 @@ void ProfilerManager::finishSession(thread_db* tdbb, bool flushData)
 
 		currentSession->pluginSession->finish(&status, timestamp);
 		currentSession = nullptr;
-		updateActive();
 	}
+
+	setPaused(false);
 
 	if (flushData)
 		flush();
@@ -973,7 +979,7 @@ void ProfilerManager::discard()
 	stopSampling();
 
 	currentSession = nullptr;
-	updateActive();
+	setPaused(false);
 	activePlugins.clear();
 }
 
@@ -1162,6 +1168,10 @@ void ProfilerListener::watcherThread()
 	{
 		iscLogException("Error in profiler watcher thread\n", ex);
 	}
+
+	// Nobody answers from now on: a client that hasn't delivered its request yet
+	// gets an error instead of waiting forever
+	chatServer.disconnect();
 }
 
 IpcResponseMessage ProfilerListener::processCommand(thread_db* tdbb, const IpcRequestMessage& requestMessage)
