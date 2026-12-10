@@ -1604,18 +1604,18 @@ int gstat(Firebird::UtilSvc* uSvc)
 	}
 
 	uSvc->started();
-	dba_mem* alloced = tddba->head_of_mem_list;
-	while (alloced != 0)
-	{
-		delete[] alloced->memory;
-		alloced = alloced->mem_next;
-	}
-
 	// close file
 	while (tddba->tablespaces.hasData())
 	{
 		const auto tablespace = tddba->tablespaces.pop();
 		db_close(tablespace.file);
+	}
+
+	dba_mem* alloced = tddba->head_of_mem_list;
+	while (alloced != 0)
+	{
+		delete[] alloced->memory;
+		alloced = alloced->mem_next;
 	}
 
 	// free linked lists
