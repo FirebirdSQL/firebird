@@ -1757,12 +1757,12 @@ static StackBounds getStackBounds()
 			constexpr StackSize DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
 			const auto size = lim.rlim_cur == RLIM_INFINITY ? DEFAULT_STACK_SIZE : lim.rlim_cur;
 			if (size > 0 && size < high)
-				return {high - static_cast<StackSize>(size), high};
+				return {StackSize(high - static_cast<StackSize>(size)), StackSize (high)};
 		}
 	}
 #endif
 
-	return {low, high};
+	return {StackSize(low), StackSize(high)};
 #else
 #error Implement getStackBounds for this platform
 #endif
