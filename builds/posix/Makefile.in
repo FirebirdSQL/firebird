@@ -240,7 +240,7 @@ endif
 ifeq ($(CLIENT_ONLY_FLG),N)
 ifeq ($(RE2_BUILD_FLG),Y)
 	@mkdir -p $(RE2_BUILD_DIR)
-	CXX="$(CXX)" CXXFLAGS="$(CXXFLAGS) -O3 -g -fPIC" AR="$(AR)" $(MAKE) -C $(SRCDIR)/extern/re2 OBJ_DIR=$(RE2_BUILD_DIR)
+	CXX="$(CXX)" CXXFLAGS="$(CXXFLAGS) $(RE2_BUILD_FLAGS)" AR="$(AR)" $(MAKE) -C $(SRCDIR)/extern/re2 OBJ_DIR=$(RE2_BUILD_DIR) $(RE2_BUILD_TARGET)
 	ln -sf $(RE2_BUILD_DIR)/libre2.a $(STATIC_LIB)
 endif
 
@@ -363,7 +363,7 @@ libcds_process:
 	mkdir -p $(LIBCDS_BUILD_DIR)
 	cd $(LIBCDS_BUILD_DIR); \
 	cmake -DCMAKE_BUILD_TYPE=$(FB_CMAKE_BUILD_TYPE) -DCMAKE_CXX_COMPILER="$(CXX)" -DCMAKE_CXX_FLAGS=-fPIC $(LIBCDS)
-	AR="$(AR)" $(MAKE) -C $(LIBCDS_BUILD_DIR)
+	AR="$(AR)" $(MAKE) -C $(LIBCDS_BUILD_DIR) $(LIBCDS_BUILD_TARGET)
 
 ifeq ($(TARGET),Debug)
 	ln -sf $(LIBCDS_BUILD_DIR)/bin/libcds-s_d.a $(STATIC_LIB)/libcds.a
