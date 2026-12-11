@@ -154,6 +154,8 @@ Retrieval::Retrieval(thread_db* aTdbb, Optimizer* opt, StreamType streamNumber,
 	  indexScratches(getPool()),
 	  inversionCandidates(getPool())
 {
+	fb_assert(csb);
+
 	const auto dbb = tdbb->getDatabase();
 
 	const auto tail = &csb->csb_rpt[stream];
@@ -1274,8 +1276,6 @@ InversionNode* Retrieval::makeIndexScanNode(IndexScratch* indexScratch) const
 	const auto idx = indexScratch->index;
 	auto& segments = indexScratch->segments;
 
-	fb_assert(csb);
-
 	// For external requests, determine index name (to be reported in plans)
 	QualifiedName indexName;
 	if (relation && !(csb->csb_g_flags & csb_internal))
@@ -1432,7 +1432,7 @@ InversionNode* Retrieval::makeIndexScanNode(IndexScratch* indexScratch) const
 	// mark the index as utilized for the purposes of this compile
 	idx->idx_runtime_flags |= idx_used;
 
-	const ULONG impure = csb ? csb->allocImpure<impure_inversion>() : 0;
+	const ULONG impure = csb->allocImpure<impure_inversion>();
 	return FB_NEW_POOL(getPool()) InversionNode(retrieval, impure);
 }
 
