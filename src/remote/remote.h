@@ -1290,6 +1290,13 @@ typedef rem_port* (*t_port_connect)(rem_port*, PACKET*);
 
 typedef Firebird::RefPtr<rem_port> RemPortPtr;
 
+namespace Tls { struct Session; }
+const UCHAR PORT_TLS_UNDECIDED = 0;
+const UCHAR PORT_TLS_PLAIN = 1;
+const UCHAR PORT_TLS_ACTIVE = 2;
+const UCHAR PORT_TLS_HANDSHAKE = 3;	// SuperServer: the TLS handshake advances as the client's bytes arrive (never waits)
+const UCHAR PORT_TLS_REFUSED = 4;	// refused and logged once; any later pass before the close drops it silently
+
 struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 {
 #ifdef DEV_BUILD
@@ -1341,6 +1348,9 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	SLONG			port_dummy_packet_interval; // keep alive dummy packet interval
 	SLONG			port_dummy_timeout;	// time remaining until keepalive packet
 	SOCKET			port_handle;		// handle for INET socket
+	Tls::Session* port_tls;			// TLS session under the wire protocol (tls.h); NULL = plain
+	Firebird::string port_tls_user;		// the login this client connection was opened for (per-login certificates: %u)
+	UCHAR			port_tls_state;		// PORT_TLS_UNDECIDED (a server port before its first byte) / PLAIN / ACTIVE
 	SOCKET			port_channel;		// handle for connection (from by OS)
 	struct linger	port_linger;		// linger value as defined by SO_LINGER
 	Rdb*			port_context;
@@ -1507,7 +1517,8 @@ public:
 		port_server(0), port_server_flags(0), port_protocol(0), port_buff_size((USHORT)(rpt / 2)),
 		port_flags(0), port_partial_data(false), port_z_data(false),
 		port_connect_timeout(0), port_dummy_packet_interval(0),
-		port_dummy_timeout(0), port_handle(INVALID_SOCKET), port_channel(INVALID_SOCKET), port_context(0),
+		port_dummy_timeout(0), port_handle(INVALID_SOCKET), port_tls(NULL), port_tls_state(0),
+		port_channel(INVALID_SOCKET), port_context(0),
 		port_thread_guard(0),
 #ifdef WIN_NT
 		port_pipe(INVALID_HANDLE_VALUE), port_event(INVALID_HANDLE_VALUE),

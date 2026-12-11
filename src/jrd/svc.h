@@ -342,6 +342,7 @@ private:
 
 	Firebird::string	svc_network_protocol;
 	Firebird::string	svc_remote_address;
+	Firebird::string	svc_tls_user;		// Tls: the verified client certificate's Common Name
 	Firebird::string	svc_remote_process;
 	SLONG				svc_remote_pid;
 

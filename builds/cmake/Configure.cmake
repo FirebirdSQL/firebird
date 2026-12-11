@@ -191,6 +191,7 @@ set(include_files_list
     winsock2.h
     zlib.h
     tomcrypt.h
+    openssl/ssl.h
 )
 check_includes(include_files_list)
 

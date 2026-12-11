@@ -473,8 +473,10 @@ $(COMMON_LIB):	$(Common_Objects)
 	-$(RM) $@
 	$(STATICLIB_LINK) $@ $^
 
+# the Tls tests make their own certificates with OpenSSL, so this test program links it when the headers
+# were found (Firebird itself loads libssl / libcrypto at run time and links neither)
 $(COMMON_TEST): $(Common_Test_Objects) $(COMMON_LIB)
-	$(EXE_LINK) $(EXE_LINK_OPTIONS) $^ -o $@ -L$(LIB) -L$(STATIC_LIB) $(LINK_LIBS)
+	$(EXE_LINK) $(EXE_LINK_OPTIONS) $^ -o $@ -L$(LIB) -L$(STATIC_LIB) $(LINK_LIBS) @TLS_TEST_LIBS@
 
 $(ALLOC_BENCH): $(Alloc_Bench_Objects) $(COMMON_LIB) $(LIBFIREBIRD_BASENAME)
 	mkdir -p $(@D)

@@ -9,8 +9,10 @@ set(remote_src
     protocol.cpp
     remote.cpp
     inet.cpp
+    tls.cpp
 
     remote.h
+    tls.h
 
      ../common/xdr.cpp
      ../common/sdl.cpp

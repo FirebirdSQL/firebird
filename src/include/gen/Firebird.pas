@@ -4357,6 +4357,10 @@ const
 	isc_dpb_search_path = byte(105);
 	isc_dpb_blr_request_search_path = byte(106);
 	isc_dpb_gbak_restore_has_schema = byte(107);
+	isc_dpb_tls_subject = byte(240);
+	isc_dpb_tls_issuer = byte(241);
+	isc_dpb_tls_serial = byte(242);
+	isc_dpb_tls_user = byte(243);
 	isc_dpb_address = byte(1);
 	isc_dpb_addr_protocol = byte(1);
 	isc_dpb_addr_endpoint = byte(2);
@@ -4364,6 +4368,7 @@ const
 	isc_dpb_addr_crypt = byte(4);
 	isc_dpb_addr_flag_conn_compressed = $01;
 	isc_dpb_addr_flag_conn_encrypted = $02;
+	isc_dpb_addr_flag_conn_tls = $40;
 	isc_dpb_pages = byte(1);
 	isc_dpb_records = byte(2);
 	isc_dpb_indices = byte(4);
@@ -4448,6 +4453,10 @@ const
 	isc_spb_os_user = byte(122);
 	isc_spb_config = byte(123);
 	isc_spb_expected_db = byte(124);
+	isc_spb_tls_subject = byte(240);
+	isc_spb_tls_issuer = byte(241);
+	isc_spb_tls_serial = byte(242);
+	isc_spb_tls_user = byte(243);
 	isc_action_svc_backup = byte(1);
 	isc_action_svc_restore = byte(2);
 	isc_action_svc_repair = byte(3);

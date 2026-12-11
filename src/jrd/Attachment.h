@@ -581,6 +581,9 @@ public:
 	Firebird::string att_remote_protocol;	// Details about the remote protocol
 	Firebird::string att_remote_host;		// Host name of remote client
 	Firebird::string att_remote_os_user;	// OS user name of remote client
+	Firebird::string att_tls_subject;		// Tls: verified client certificate subject (RFC 2253), issuer,
+	Firebird::string att_tls_issuer;		// and serial number (hex); empty = none
+	Firebird::string att_tls_serial;
 	RandomGenerator att_random_generator;	// Random bytes generator
 	Lock*		att_temp_pg_lock;			// temporary pagespace ID lock
 	DSqlCache att_dsql_cache;	// DSQL cache locks

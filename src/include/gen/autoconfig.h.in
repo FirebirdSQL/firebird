@@ -390,6 +390,10 @@
 /* Define to 1 if libtomcrypt is in use. */
 #cmakedefine HAVE_TOMCRYPT 1
 
+/* Define to 1 if you have the <openssl/ssl.h> header file. */
+#cmakedefine HAVE_OPENSSL_SSL_H 1
+#cmakedefine HAVE_TLS_TESTS 1
+
 
 /******************************************************************************
  *
