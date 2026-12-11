@@ -31,9 +31,6 @@
 #include "firebird.h"
 #include <stdio.h>
 #include <string.h>
-#ifndef WIN_NT
-#include <syslog.h>		// refused logins to the security log
-#endif
 #include "ibase.h"			// fb_shutdown_callback() is used from it
 #include "../common/gdsassert.h"
 #ifdef UNIX
@@ -501,26 +498,6 @@ bool engine_shutdown = false;
 
 void loginFail(const string& login, const string& remId)
 {
-	// every refused login (wrong password, unknown user, refused method) goes to the security log -- the
-	// engine's audit trace never sees it, because the login is refused here, before any database is attached.
-	// Windows: the Application event log, source Firebird (a Warning, event ID 1)
-#ifdef WIN_NT
-	{
-		string line;
-		line.printf("Firebird audit: LOGIN REFUSED | user %s | from %s",
-			login.hasData() ? login.c_str() : "(none)", remId.hasData() ? remId.c_str() : "(unknown)");
-		HANDLE h = RegisterEventSourceA(NULL, "Firebird");
-		if (h)
-		{
-			const char* strings[1] = {line.c_str()};
-			ReportEventA(h, EVENTLOG_WARNING_TYPE, 0, 1, NULL, 1, 0, strings, NULL);
-			DeregisterEventSource(h);
-		}
-	}
-#else
-	syslog(LOG_AUTHPRIV | LOG_WARNING, "Firebird audit: LOGIN REFUSED | user %s | from %s",
-		login.hasData() ? login.c_str() : "(none)", remId.hasData() ? remId.c_str() : "(unknown)");
-#endif
 	// do not remove variables - both functions should be called
 	bool f1 = usernameFailedLogins->loginFail(login);
 	bool f2 = remoteFailedLogins->loginFail(remId);
