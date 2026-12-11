@@ -132,36 +132,38 @@ namespace {
 														 Arg::Str(file_name));
 		}
 
-		// Create missing path components
-		ObjectsArray<PathName> paths;
-		PathName name = file_name;
-
-		for (;;)
-		{
-			PathName path, file;
-			PathUtils::splitLastComponent(path, file, name);
-			if (path.isEmpty())
-				break;
-
-			int rc = PathUtils::makeDir(path.c_str());
-			if (rc == 0 || rc == EEXIST)
-				break;
-			paths.push(path);
-			name = path;
-		}
-
-		while (paths.hasData())
-		{
-			PathName path(paths.pop());
-			if (PathUtils::makeDir(path.c_str()) != 0)
-				break;
-		}
-
-		// If the database is updateable, then try opening the external files in
-		// RW mode. If the DB is ReadOnly, then open the external files only in
-		// ReadOnly mode, thus being consistent.
+		// If the database is updateable then create missing path components
 		if (!dbb->readOnly())
+		{
+			ObjectsArray<PathName> paths;
+			PathName name = file_name;
+
+			for (;;)
+			{
+				PathName path, file;
+				PathUtils::splitLastComponent(path, file, name);
+				if (path.isEmpty())
+					break;
+
+				int rc = PathUtils::makeDir(path.c_str());
+				if (rc == 0 || rc == EEXIST)
+					break;
+				paths.push(path);
+				name = path;
+			}
+
+			while (paths.hasData())
+			{
+				PathName path(paths.pop());
+				if (PathUtils::makeDir(path.c_str()) != 0)
+					break;
+			}
+
+			// If the database is updateable, then try opening the external files in
+			// RW mode. If the DB is ReadOnly, then open the external files only in
+			// ReadOnly mode, thus being consistent.
 			ext_file->ext_ifi = os_utils::fopen(file_name, FOPEN_TYPE);
+		}
 
 		if (!ext_file->ext_ifi)
 		{
