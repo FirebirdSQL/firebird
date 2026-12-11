@@ -686,6 +686,21 @@ public:
 				break;
 		}
 	}
+		void resetDataPages(ULONG maxStale = MAX_ULONG) noexcept
+	{
+		if (maxStale == MAX_ULONG)
+		{
+			m_dataPageCount.store(0, std::memory_order_relaxed);
+			return;
+		}
+
+		ULONG current = m_dataPageCount.load(std::memory_order_relaxed);
+		while (current && current <= maxStale)
+		{
+			if (m_dataPageCount.compare_exchange_weak(current, 0, std::memory_order_relaxed))
+				break;
+		}
+	}
 
 private:
 	ULONG m_pageSpaceId;
