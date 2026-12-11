@@ -100,6 +100,13 @@ run test-build gmake -C gen -j"$JOBS" TARGET=Release tests
 export FIREBIRD="$fb_source/gen/Release/firebird"
 export FIREBIRD_LOCK="$fb_check/locks"
 export LD_LIBRARY_PATH="$FIREBIRD/lib:/usr/local/lib"
+# The recursive configuration-include test keeps directory handles open.
+case "$(ulimit -Sn)" in
+	unlimited) ;;
+	*) if [ "$(ulimit -Sn)" -lt 1024 ]; then
+		ulimit -Sn 1024 || fail 'The common tests require a file descriptor limit of at least 1024.'
+	fi ;;
+esac
 run common-tests "$FIREBIRD/tests/common_test" --log_level=all
 run engine-tests "$FIREBIRD/tests/libEngine${fb_ods}_test" --log_level=all
 run isql-tests "$FIREBIRD/tests/isql_test" --log_level=all

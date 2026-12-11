@@ -17,7 +17,8 @@ dependencies include a C++20 compiler, GNU Make, CMake, unzip, GNU libtool,
 Autoconf, Automake/aclocal, ICU headers/libraries, libiconv and gettext; libatomic
 may also be needed when the compiler uses out-of-line atomic operations.
 The bundled tommath/tomcrypt sources are used by the check script. Dependencies
-must already be installed; the script does not install packages or change limits.
+must already be installed. For the common tests, the script can raise its own
+soft file descriptor limit to 1024 within the existing hard limit.
 
 From the repository root:
 
@@ -60,7 +61,7 @@ a clean-install script over an active database server.
 | ICU loading | OpenBSD's shared-library ABI suffix is not treated as an ICU release number. The header ICU major selects renamed entry points; runtime version validation remains in place. |
 | Module ownership | Compare loaded objects, including for version-resolved names; do not accept a dependency's symbol as the requested module's export. |
 | Direct I/O | Keep the filesystem cache by default. Reject explicit unsupported direct-I/O requests in the engine, gbak and nbackup. Forced writes are unchanged. |
-| Build dependencies | Use the generated GNU libtool and actual `dlname` from the tommath/tomcrypt `.la` files instead of Linux soname guesses. Use the platform C++ runtime. |
+| Build dependencies | Use the generated GNU libtool and actual `dlname` from the tommath/tomcrypt `.la` files instead of Linux soname guesses. Link the base libc++ statically into executables that replace the global allocator. |
 | SDK | Install each public compatibility header independently; header installation is part of both server and client-only builds. |
 
 The OpenBSD shared-memory header version is 3, distinguishing this layout from
