@@ -1120,7 +1120,7 @@ static void		release_sql_request(Rsr*);
 static void		release_transaction(Rtr*);
 
 static void		send_error(rem_port* port, PACKET* apacket, ISC_STATUS errcode);
-static void		send_error(rem_port* port, PACKET* apacket, const Firebird::Arg::StatusVector&);
+static ISC_STATUS	send_error(rem_port* port, PACKET* apacket, const Firebird::Arg::StatusVector&);
 static void		set_server(rem_port*, USHORT);
 static int		shut_server(const int, const int, void*);
 static int		pre_shutdown(const int, const int, void*);
@@ -4774,11 +4774,23 @@ ISC_STATUS rem_port::put_segment(P_OP op, P_SGMT * segment, PACKET* sendL)
 
 	while (p < end)
 	{
-		length = *p++;
-		length += *p++ << 8;
-		const ULONG max_length = end - p;
-		if (length > max_length)
-			length = max_length;
+		ULONG remaining = end - p;
+		ULONG needed = sizeof(USHORT);
+
+		if (remaining >= needed)
+		{
+			length = *p++;
+			length += *p++ << 8;
+
+			remaining -= needed;
+			needed = length;
+		}
+
+		if (needed > remaining)
+		{
+			return send_error(this, sendL,
+				Arg::Gds(isc_random) << "Size of segment greater than available data");
+		}
 
 		blob->rbl_iface->putSegment(&status_vector, length, p);
 
@@ -5507,12 +5519,12 @@ static void send_error(rem_port* port, PACKET* apacket, ISC_STATUS errcode)
 }
 
 // Maybe this can be a member of rem_port?
-static void send_error(rem_port* port, PACKET* apacket, const Firebird::Arg::StatusVector& err)
+static ISC_STATUS send_error(rem_port* port, PACKET* apacket, const Firebird::Arg::StatusVector& err)
 {
 	LocalStatus ls;
 	CheckStatusWrapper status_vector(&ls);
 	err.copyTo(&status_vector);
-	port->send_response(apacket, 0, 0, &status_vector, false);
+	return port->send_response(apacket, 0, 0, &status_vector, false);
 }
 
 
