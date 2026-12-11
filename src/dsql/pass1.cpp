@@ -1761,6 +1761,8 @@ static string pass1_alias_concat(const string& input1, const string& input2)
 static RseNode* pass1_rse(DsqlCompilerScratch* dsqlScratch, RecordSourceNode* input,
 	ValueListNode* order, RowsClause* rows, bool updateLock, USHORT flags)
 {
+	fb_utils::checkThreadStackDepth();
+
 	string save_alias;
 	RseNode* rseNode = nodeAs<RseNode>(input);
 	const bool isRecursive = rseNode && (rseNode->dsqlFlags & RecordSourceNode::DFLAG_RECURSIVE);
