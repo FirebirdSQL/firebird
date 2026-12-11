@@ -210,15 +210,19 @@ endif
 ifeq ($(CLOOP_GENERATION_FLG),Y)
 	mkdir -p $(GEN_ROOT)/$(TARGET)/cloop
 
-ifeq ($(PLATFORM),DARWIN)
+ifneq (,$(filter $(PLATFORM),DARWIN OPENBSD))
 	cd $(GEN_ROOT)/$(TARGET)/cloop && \
 	cmake -DCMAKE_BUILD_TYPE=$(FB_CMAKE_BUILD_TYPE) -DCMAKE_CXX_COMPILER="$(CXX)" -DCLOOP_BUILD_TESTS=OFF $(SRCDIR)/extern/cloop
 else
 	cd $(GEN_ROOT)/$(TARGET)/cloop && \
 	cmake -DCMAKE_BUILD_TYPE=$(FB_CMAKE_BUILD_TYPE) -DCMAKE_CXX_COMPILER="$(CXX)" -DCLOOP_BUILD_TESTS=OFF -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++" $(SRCDIR)/extern/cloop
 endif
+ifeq ($(PLATFORM),OPENBSD)
+	$(MAKE) -C $(GEN_ROOT)/$(TARGET)/cloop
+else
 	cd $(GEN_ROOT)/$(TARGET)/cloop && \
 	cmake --build .
+endif
 endif
 
 	mkdir -p $(ROOT)/temp/extern/decNumber $(GEN_ROOT)/extern/decNumber
