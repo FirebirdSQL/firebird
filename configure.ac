@@ -1188,6 +1188,8 @@ AC_CHECK_FUNCS(pthread_mutex_consistent)
 AC_CHECK_FUNCS(pthread_rwlockattr_setkind)
 AC_CHECK_FUNCS(pthread_cancel)
 AC_CHECK_FUNCS(pthread_atfork)
+AC_CHECK_FUNCS([pthread_get_stackaddr_np pthread_get_stacksize_np])
+AC_CHECK_FUNCS([pthread_getattr_np pthread_attr_getstack])
 AC_CHECK_FUNCS(sigset)
 
 dnl Check for fallocate() system call

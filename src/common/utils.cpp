@@ -83,6 +83,28 @@
 #include <sys/times.h>
 #endif
 
+// Stack validation scope begin
+#include <stdint.h>
+
+#ifdef WIN_NT
+#include <intrin.h>
+#include <processthreadsapi.h> // GetCurrentThreadStackLimits
+
+// Support for pre Windows 8 systems
+#if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
+#define HAS_MODERN_STACK_SIZE_FUN
+#endif
+
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+#ifdef HPUX
+#include <ucontext.h>
+#endif
+// End
+
 
 namespace fb_utils
 {
@@ -1908,5 +1930,142 @@ bool isLoopbackAddress(const std::string_view address)
 
 	return startsWith(address, ipv4loopback) || startsWith(address, ipv6loopback);
 }
+
+namespace ThreadStack {
+
+using StackSize = uintptr_t;
+
+// Support both UP and DOWN grows
+#if defined(HPPA) || defined(__hppa) || defined(__hppa__) // On PA-RISC, the stack grows toward higher addresses
+constexpr bool GROWS_UP = true;
+#else
+constexpr bool GROWS_UP = false;
+#endif
+
+// Safe space to cover work between checks and construction of exceptions
+// Should be bigger then the biggest local variable
+constexpr StackSize STACK_RESERVE = 96 * 1024;
+
+struct StackBounds
+{
+	StackSize low;
+	StackSize high;
+};
+
+static StackBounds getStackBounds()
+{
+#if defined(WIN_NT)
+
+#ifdef HAS_MODERN_STACK_SIZE_FUN // Windows 8+
+	ULONG_PTR low = 0, high = 0;
+	GetCurrentThreadStackLimits(&low, &high);
+
+	return {StackSize(low), StackSize(high)};
+#else
+	// Old way
+	const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+	const auto high = reinterpret_cast<StackSize>(tib->StackBase);
+
+	// Query a byte inside the stack reservation (StackBase is exclusive).
+	MEMORY_BASIC_INFORMATION info{};
+	if (!VirtualQuery(reinterpret_cast<const void*>(high - 1), &info, sizeof(info)))
+	{
+		fb_assert(false);
+		Firebird::system_call_failed::raise("VirtualQuery", GetLastError());
+	}
+
+	return {reinterpret_cast<StackSize>(info.AllocationBase), high};
+#endif
+
+#elif defined(HAVE_PTHREAD_GET_STACKADDR_NP) && defined(HAVE_PTHREAD_GET_STACKSIZE_NP)
+	const auto thread = pthread_self();
+	const auto high = reinterpret_cast<uintptr_t>(pthread_get_stackaddr_np(thread));
+	const auto size = pthread_get_stacksize_np(thread);
+
+	return {high - size, high};
+
+#elif defined(HPUX)
+	ucontext_t context{};
+	if (getcontext(&context) == -1)
+	{
+		fb_assert(false);
+		Firebird::system_call_failed::raise("getcontext", errno);
+	}
+
+	const auto low = reinterpret_cast<uintptr_t>(context.uc_stack.ss_sp);
+	return {StackSize(low), StackSize(low + context.uc_stack.ss_size)};
+
+#elif defined(HAVE_PTHREAD_GETATTR_NP) && defined(HAVE_PTHREAD_ATTR_GETSTACK)
+	pthread_attr_t attr{};
+	{
+		const int retCode = pthread_getattr_np(pthread_self(), &attr);
+		if (retCode != 0)
+			Firebird::system_call_failed::raise("pthread_getattr_np", retCode);
+	}
+
+	void* baseAddress = nullptr;
+	size_t stackSize = 0;
+	{
+		const int retCode = pthread_attr_getstack(&attr, &baseAddress, &stackSize);
+		pthread_attr_destroy(&attr);
+		if (retCode != 0)
+			Firebird::system_call_failed::raise("pthread_attr_getstack", retCode);
+	}
+
+	const auto low = reinterpret_cast<uintptr_t>(baseAddress);
+	return {StackSize(low), StackSize(low + stackSize)};
+#else
+#error Implement getStackBounds for this platform
+#endif
+}
+
+static StackSize getStackLimit()
+{
+	const StackBounds bounds = getStackBounds();
+	if (bounds.low == 0 || bounds.high <= bounds.low)
+	{
+		fb_assert(false);
+		Firebird::status_exception::raise(Firebird::Arg::Gds(isc_random)
+			<< Firebird::Arg::Str("Cannot determine current thread stack bounds"));
+	}
+
+	if (bounds.high - bounds.low <= STACK_RESERVE)
+		Firebird::status_exception::raise(Firebird::Arg::Gds(isc_stack_size_limit));
+
+	if constexpr (GROWS_UP)
+		return bounds.high - STACK_RESERVE;
+	else
+		return bounds.low + STACK_RESERVE;
+}
+
+static bool hasStackSpace(const StackSize current, const StackSize limit)
+{
+	if constexpr (GROWS_UP)
+		return current <= limit;
+	else
+		return current >= limit;
+}
+
+} // namespace ThreadStack
+
+void checkThreadStackDepth()
+{
+	// Keep current in this function
+#if defined(__GNUC__) || defined(__clang__)
+	const auto current = reinterpret_cast<ThreadStack::StackSize>(__builtin_frame_address(0));
+#elif defined(WIN_NT)
+	const auto current = reinterpret_cast<ThreadStack::StackSize>(_AddressOfReturnAddress());
+#else
+	volatile char marker = 0;
+	const auto current = reinterpret_cast<ThreadStack::StackSize>(&marker);
+#endif
+
+	// One stack per thread. This is valid unless SwitchToFiber/swapcontext/Boost.Context is used (witch is not)
+	static thread_local const ThreadStack::StackSize limit = ThreadStack::getStackLimit();
+
+	if (!ThreadStack::hasStackSpace(current, limit))
+		Firebird::status_exception::raise(Firebird::Arg::Gds(isc_stack_size_limit));
+}
+
 
 } // namespace fb_utils
