@@ -30,7 +30,7 @@ suffixes such as `p0` do not belong in these environment variables. Make sure
 there is sufficient space for sources, objects, test binaries and the staging
 copy; a source archive's size is not a build-space estimate.
 
-The script performs configuration, Release build, common/engine unit tests,
+The script performs configuration, a Release build, common, engine and isql unit tests,
 staging, a C client SDK compile/link/run check, and an embedded SQL check with
 the staged binaries. The SQL check creates and drops a disposable UTF8 database.
 The script writes logs beneath

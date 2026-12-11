@@ -102,6 +102,7 @@ export FIREBIRD_LOCK="$fb_check/locks"
 export LD_LIBRARY_PATH="$FIREBIRD/lib:/usr/local/lib"
 run common-tests "$FIREBIRD/tests/common_test" --log_level=all
 run engine-tests "$FIREBIRD/tests/libEngine${fb_ods}_test" --log_level=all
+run isql-tests "$FIREBIRD/tests/isql_test" --log_level=all
 run stage gmake -C gen -f Makefile.install TARGET=Release DESTDIR="$fb_check/stage" install
 
 export FIREBIRD="$fb_check/stage/opt/firebird-openbsd-test"
