@@ -1932,13 +1932,13 @@ using StackSize = uintptr_t;
 
 // Support both UP and DOWN grows
 #if defined(HPPA) || defined(__hppa) || defined(__hppa__) // On PA-RISC, the stack grows toward higher addresses
-constexpr bool GROWS_UP = true;
+static const bool GROWS_UP = true;
 #else
-constexpr bool GROWS_UP = false;
+static const bool GROWS_UP = false;
 #endif
 
 // Safe space to cover work between checks and construction of exceptions with large local variables
-constexpr StackSize STACK_RESERVE = 128 * 1024; // Same as AutoStorage::ProbeStack
+static const StackSize STACK_RESERVE = 128 * 1024; // Same as AutoStorage::ProbeStack
 
 struct StackBounds
 {
@@ -2017,7 +2017,7 @@ static StackBounds getStackBounds()
 		if (os_utils::getrlimit(RLIMIT_STACK, &lim) == 0)
 		{
 			// Keep a finite recursion limit even with an unlimited stack
-			constexpr StackSize DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
+			const StackSize DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
 			const auto size = lim.rlim_cur == RLIM_INFINITY ? DEFAULT_STACK_SIZE : lim.rlim_cur;
 			if (size > 0 && size < high)
 				return {high - static_cast<StackSize>(size), high};
@@ -2041,9 +2041,9 @@ static StackSize getStackLimit()
 	}
 
 	if (bounds.high - bounds.low <= STACK_RESERVE)
-		Firebird::status_exception::raise(Firebird::Arg::Gds(isc_stack_size_limit));
+		Firebird::status_exception::raise(Firebird::Arg::Gds(isc_random) << "The statement is too deeply nested");
 
-	if constexpr (GROWS_UP)
+	if (GROWS_UP)
 		return bounds.high - STACK_RESERVE;
 	else
 		return bounds.low + STACK_RESERVE;
@@ -2051,7 +2051,7 @@ static StackSize getStackLimit()
 
 static bool hasStackSpace(const StackSize current, const StackSize limit)
 {
-	if constexpr (GROWS_UP)
+	if (GROWS_UP)
 		return current <= limit;
 	else
 		return current >= limit;
@@ -2075,7 +2075,7 @@ void checkThreadStackDepth()
 	static thread_local const ThreadStack::StackSize limit = ThreadStack::getStackLimit();
 
 	if (!ThreadStack::hasStackSpace(current, limit))
-		Firebird::status_exception::raise(Firebird::Arg::Gds(isc_stack_size_limit));
+		Firebird::status_exception::raise(Firebird::Arg::Gds(isc_random) << "The statement is too deeply nested");
 }
 
 } // namespace fb_utils
