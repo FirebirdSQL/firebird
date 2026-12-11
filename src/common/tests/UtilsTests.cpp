@@ -1,0 +1,54 @@
+#include "boost/test/unit_test.hpp"
+
+#include "firebird.h"
+#include "../utils_proto.h"
+
+
+BOOST_AUTO_TEST_SUITE(UtilsSuite)
+BOOST_AUTO_TEST_SUITE(RecursionChecks)
+
+// Constant and utils
+
+static FB_UINT64 counter = 0;
+
+void recursionTest(const FB_UINT64 remaining)
+{
+	fb_utils::checkThreadStackDepth();
+
+	if (remaining == 0)
+		return;
+
+	++counter;
+
+	[[maybe_unused]]
+	volatile UCHAR buffer[BUFFER_TINY]; // Grow stack;
+	for (auto& value : buffer)
+		value = 0;
+
+	recursionTest(remaining - 1);
+
+	// Avoid buffer removal in optimization
+	[[maybe_unused]] const UCHAR observed = buffer[remaining % sizeof(buffer)];
+}
+
+BOOST_AUTO_TEST_CASE(StackSizeTest)
+{
+	counter = 0;
+	BOOST_CHECK_EXCEPTION(recursionTest(std::numeric_limits<ULONG>::max()), Firebird::status_exception,
+	[](const Firebird::status_exception& ex)
+	{
+		return ex.value()[1] == isc_stack_size_limit;
+	});
+
+	BOOST_TEST_CHECK(counter > 100); // Check error is not instant
+}
+
+BOOST_AUTO_TEST_CASE(StackValidSizeTest)
+{
+	counter = 0;
+	BOOST_CHECK_NO_THROW(recursionTest(50));
+	BOOST_TEST_CHECK(counter == 50); // Check error is not instant
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+BOOST_AUTO_TEST_SUITE_END()
