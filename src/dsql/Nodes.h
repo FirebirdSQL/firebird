@@ -28,6 +28,7 @@
 #include "../dsql/Visitors.h"
 #include "../common/classes/array.h"
 #include "../common/classes/NestConst.h"
+#include "../common/utils_proto.h"
 
 namespace Jrd {
 
@@ -119,6 +120,8 @@ public:
 	template <typename T>
 	static T* doDsqlPass(DsqlCompilerScratch* dsqlScratch, NestConst<T>& node)
 	{
+		fb_utils::checkThreadStackDepth();
+
 		if (!node)
 			return NULL;
 
@@ -301,6 +304,8 @@ public:
 	// Merge missing values, computed values, validation expressions, and views into a parsed request.
 	template <typename T> static void doPass1(thread_db* tdbb, CompilerScratch* csb, T** node)
 	{
+		fb_utils::checkThreadStackDepth();
+
 		if (!*node)
 			return;
 
@@ -546,6 +551,8 @@ public:
 
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor)
 	{
+		fb_utils::checkThreadStackDepth();
+
 		bool ret = false;
 
 		NodeRefsHolder holder(visitor.getPool());

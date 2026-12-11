@@ -1606,6 +1606,8 @@ StmtNode* PAR_parse_stmt(thread_db* tdbb, CompilerScratch* csb)
 // Parse a BLR node.
 DmlNode* PAR_parse_node(thread_db* tdbb, CompilerScratch* csb)
 {
+	fb_utils::checkThreadStackDepth();
+
 	SET_TDBB(tdbb);
 
 	const ULONG blr_offset = csb->csb_blr_reader.getOffset();

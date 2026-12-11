@@ -244,6 +244,9 @@ namespace fb_utils
 	private:
 		int reason;
 	};
+
+	void checkThreadStackDepth();
+
 } // namespace fb_utils
 
 #endif // INCLUDE_UTILS_PROTO_H
