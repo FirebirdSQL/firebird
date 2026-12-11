@@ -6,6 +6,7 @@
 #include "../common/isc_s_proto.h"
 #include "../common/StatusHolder.h"
 #include "../common/config/config.h"
+#include "../common/ipc/IpcSharedSignal.h"
 #include "../common/utils_proto.h"
 #include <array>
 #include <atomic>
@@ -29,6 +30,7 @@ struct TestHeader : MemoryHeader
 {
 	event_t event;
 	event_t ready;
+	IpcSharedSignal signal;
 	unsigned counter;
 };
 
@@ -72,6 +74,7 @@ public:
 		{
 			initHeader(header);
 			header->counter = 0;
+			new (&header->signal) IpcSharedSignal();
 			if (shared->eventInit(&header->event) != FB_SUCCESS ||
 				shared->eventInit(&header->ready) != FB_SUCCESS)
 				system_call_failed::raise("eventInit");
@@ -205,6 +208,14 @@ BOOST_AUTO_TEST_CASE(ChildProcess)
 			BOOST_REQUIRE(shared.memory->eventPost(&header->event) == FB_SUCCESS);
 		}
 	}
+	else if (strcmp(suite.argv[1], "shared-signal") == 0)
+	{
+		auto* header = shared.memory->getHeader();
+		BOOST_REQUIRE(shared.memory->eventPost(&header->ready) == FB_SUCCESS);
+		BOOST_REQUIRE(header->signal.wait(std::chrono::seconds(3)));
+		header->signal.reset();
+		BOOST_TEST(!header->signal.wait(std::chrono::milliseconds(20)));
+	}
 	else if (strcmp(suite.argv[1], "owner-exit") == 0)
 	{
 		shared.memory->mutexLock();
@@ -307,6 +318,17 @@ BOOST_AUTO_TEST_CASE(EventAcrossMappings, * boost::unit_test::timeout(20))
 	const SLONG value = shared.memory->eventClear(event);
 	Child child("post", shared.name.c_str());
 	BOOST_TEST(shared.memory->eventWait(event, value, 3000000) == FB_SUCCESS);
+	BOOST_TEST(child.succeeded());
+}
+
+BOOST_AUTO_TEST_CASE(SharedSignalAcrossProcesses, * boost::unit_test::timeout(20))
+{
+	TestMemory shared;
+	auto* header = shared.memory->getHeader();
+	const auto value = shared.memory->eventClear(&header->ready);
+	Child child("shared-signal", shared.name.c_str());
+	BOOST_REQUIRE(shared.memory->eventWait(&header->ready, value, 3000000) == FB_SUCCESS);
+	header->signal.signal();
 	BOOST_TEST(child.succeeded());
 }
 
