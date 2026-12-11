@@ -145,29 +145,32 @@ void ExternalFile::open(Database* dbb)
 													 Arg::Str(ext_filename));
 	}
 
-	// Create missing path components
-	ObjectsArray<PathName> paths;
-	PathName name = ext_filename;
-
-	for (;;)
+	// If the database is updateable then create missing path components
+	if (!dbb->readOnly())
 	{
-		PathName path, file;
-		PathUtils::splitLastComponent(path, file, name);
-		if (path.isEmpty())
-			break;
+		ObjectsArray<PathName> paths;
+		PathName name = ext_filename;
 
-		int rc = PathUtils::makeDir(path.c_str());
-		if (rc == 0 || rc == EEXIST)
-			break;
-		paths.push(path);
-		name = path;
-	}
+		for (;;)
+		{
+			PathName path, file;
+			PathUtils::splitLastComponent(path, file, name);
+			if (path.isEmpty())
+				break;
 
-	while (paths.hasData())
-	{
-		PathName path(paths.pop());
-		if (PathUtils::makeDir(path.c_str()) != 0)
-			break;
+			int rc = PathUtils::makeDir(path.c_str());
+			if (rc == 0 || rc == EEXIST)
+				break;
+			paths.push(path);
+			name = path;
+		}
+
+		while (paths.hasData())
+		{
+			PathName path(paths.pop());
+			if (PathUtils::makeDir(path.c_str()) != 0)
+				break;
+		}
 	}
 
 	// If the database is updateable then try opening the external files in RW mode.
