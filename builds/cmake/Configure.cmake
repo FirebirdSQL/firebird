@@ -247,6 +247,21 @@ set(functions_list
 )
 check_functions(functions_list)
 
+if (UNIX)
+    find_package(Threads REQUIRED)
+    include(CMakePushCheckState)
+    cmake_push_check_state()
+    list(APPEND CMAKE_REQUIRED_LIBRARIES Threads::Threads)
+    set(stack_functions
+        pthread_get_stackaddr_np
+        pthread_get_stacksize_np
+        pthread_getattr_np
+        pthread_attr_getstack
+    )
+    check_functions(stack_functions)
+    cmake_pop_check_state()
+endif()
+
 if (APPLE)
     set(HAVE_QSORT_R 0 CACHE STRING "Disabled on OS X" FORCE)
 endif()
