@@ -664,7 +664,7 @@ void TracePluginImpl::appendGlobalCounts(IPerformanceStats* stats)
 		{
 			if (const auto cnt = globalCounters[index])
 			{
-				temp.printf(", %" QUADFORMAT"d read(s)", cnt);
+				temp.printf(", %" SQUADFORMAT" %s", cnt, suffix);
 				record.append(temp);
 			}
 		};
