@@ -1512,9 +1512,6 @@ void DFW_perform_work(thread_db* tdbb, jrd_tra* transaction)
 
 	Jrd::ContextPoolHolder context(tdbb, transaction->tra_pool);
 
-	// Metadata changes made by the transaction are being applied again
-	transaction->tra_flags &= ~TRA_dfw_failed;
-
 	/* Loop for as long as any of the deferred work routines says that it has
 	more to do.  A deferred work routine should be able to deal with any
 	value of phase, either to say that it wants to be called again in the
@@ -1568,10 +1565,6 @@ void DFW_perform_work(thread_db* tdbb, jrd_tra* transaction)
 			// Do any necessary cleanup
 			if (!phase)
 			{
-				// Cleanup is done. Metadata changes of the transaction were not applied,
-				// its uncommitted metadata must not be used, see Attachment::getMetaTransaction().
-				transaction->tra_flags |= TRA_dfw_failed;
-
 				ex.stuffException(tdbb->tdbb_status_vector);
 				ERR_punt();
 			}

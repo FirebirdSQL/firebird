@@ -697,7 +697,7 @@ public:
 	bool locksmith(thread_db* tdbb, SystemPrivilege sp) const;
 	jrd_tra* getSysTransaction();
 	void setSysTransaction(jrd_tra* trans);	// used only by TRA_init
-	jrd_tra* getMetaTransaction(thread_db* tdbb);	// read only read committed, to read metadata
+	jrd_tra* getMetaTransaction(thread_db* tdbb, const jrd_rel* relation = nullptr);	// read only read committed, to read metadata
 	void createMetaTransaction(thread_db* tdbb);
 	void rollbackMetaTransaction(thread_db* tdbb);
 

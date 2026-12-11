@@ -983,7 +983,7 @@ void Jrd::Attachment::createMetaTransaction(thread_db* tdbb)
 	}
 }
 
-jrd_tra* Jrd::Attachment::getMetaTransaction(thread_db* tdbb)
+jrd_tra* Jrd::Attachment::getMetaTransaction(thread_db* tdbb, const jrd_rel* relation)
 {
 /**************************************
  *
@@ -997,8 +997,11 @@ jrd_tra* Jrd::Attachment::getMetaTransaction(thread_db* tdbb)
  *	uncommitted changes of other transactions (system transaction sees them).
  *
  *	After a failed attempt to commit (deferred work failed and was cleaned up)
- *	own uncommitted changes are not seen: they describe metadata that was
- *	never applied, e.g. a record format already removed by the cleanup.
+ *	own uncommitted changes of a relation poisoned by the cleanup are not seen
+ *	until the transaction ends: its RDB$RELATIONS record refers to the new record
+ *	format, which was removed by the cleanup (see make_version()). Own uncommitted
+ *	changes of other relations are seen, they may be made after the failed attempt
+ *	to commit.
  *
  **************************************/
 	jrd_tra* const tra = tdbb->getTransaction();
@@ -1011,8 +1014,10 @@ jrd_tra* Jrd::Attachment::getMetaTransaction(thread_db* tdbb)
 		createMetaTransaction(tdbb);
 	}
 
+	const bool poisoned = tra && relation && relation->rel_bad_tran == tra->tra_number;
+
 	att_meta_transaction->tra_number =
-		(tra && tra->tra_number/* && !(tra->tra_flags & TRA_dfw_failed)*/) ? tra->tra_number : 1;
+		(tra && tra->tra_number && !poisoned) ? tra->tra_number : 1;
 
 	return att_meta_transaction;
 }

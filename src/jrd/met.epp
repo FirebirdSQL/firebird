@@ -1258,7 +1258,7 @@ Format* MET_current(thread_db* tdbb, jrd_rel* relation)
 	if (!(relation->rel_flags & REL_scanned))
 	{
 		// See scan_relation() why the metadata read transaction is used
-		jrd_tra* const metaTransaction = attachment->getMetaTransaction(tdbb);
+		jrd_tra* const metaTransaction = attachment->getMetaTransaction(tdbb, relation);
 
 		AutoCacheRequest request(tdbb, irq_l_curr_format, IRQ_REQUESTS);
 
@@ -1508,7 +1508,20 @@ Format* MET_format(thread_db* tdbb, jrd_rel* relation, USHORT number)
 	END_FOR
 
 	if (!format)
+	{
 		format = Format::newFormat(*relation->rel_pool);
+
+		// Format of a relation poisoned by the failed attempt to commit of the current
+		// transaction may be missing because it was removed by the cleanup, see make_version().
+		// Don't cache the empty format: the number is used by the next successful DDL.
+
+		const jrd_tra* const tra = tdbb->getTransaction();
+		if (tra && relation->rel_bad_tran == tra->tra_number)
+		{
+			format->fmt_version = number;
+			return format;
+		}
+	}
 
 	format->fmt_version = number;
 
@@ -4135,7 +4148,7 @@ static void scan_relation(thread_db* tdbb, jrd_rel* relation)
 	// Other attachments are signalled to rescan the relation once the DDL transaction
 	// is committed, see DFW_perform_post_commit_work().
 
-	jrd_tra* const metaTransaction = attachment->getMetaTransaction(tdbb);
+	jrd_tra* const metaTransaction = attachment->getMetaTransaction(tdbb, relation);
 
 	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
 		REL IN RDB$RELATIONS WITH REL.RDB$RELATION_ID EQ relation->rel_id
