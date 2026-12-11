@@ -1118,7 +1118,15 @@ rem_port* INET_connect(const TEXT* name,
 	if (packet)
 		gai_hints.ai_family = af;
 	else
+	{
+#ifdef OPENBSD
+		// An IPv6 wildcard socket cannot accept IPv4 connections on OpenBSD.
+		gai_hints.ai_family = host.hasData() ? AF_UNSPEC :
+			(ipv6 && portConfig->getIPv6V6Only() ? AF_INET6 : AF_INET);
+#else
 		gai_hints.ai_family = ((host.hasData() || !ipv6) ? AF_UNSPEC : AF_INET6);
+#endif
+	}
 	gai_hints.ai_socktype = SOCK_STREAM;
 
 #if !defined(WIN_NT) && !defined(__clang__)
@@ -1404,13 +1412,17 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
  *
  **************************************/
 
-	const int ipv6_v6only = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
-
-	int n = setsockopt(port->port_handle, IPPROTO_IPV6, IPV6_V6ONLY,
-				   (SCHAR*) &ipv6_v6only, sizeof(ipv6_v6only));
-
-	if (n == -1)
-		gds__log("setsockopt: error setting IPV6_V6ONLY to %d", ipv6_v6only);
+	int n;
+#ifndef OPENBSD
+	if (pai->ai_family == AF_INET6)
+	{
+		const int ipv6_v6only = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
+		n = setsockopt(port->port_handle, IPPROTO_IPV6, IPV6_V6ONLY,
+			(SCHAR*) &ipv6_v6only, sizeof(ipv6_v6only));
+		if (n == -1)
+			gds__log("setsockopt: error setting IPV6_V6ONLY to %d", ipv6_v6only);
+	}
+#endif
 
 #ifndef WIN_NT
 	// dimitr:	on Windows, lack of SO_REUSEADDR works the same way as it was specified on POSIX,
@@ -2087,9 +2099,14 @@ static rem_port* aux_request( rem_port* port, PACKET* packet)
 	}
 #endif
 
-	optval = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
-	// ignore failure, we already have it logged from the main listening port
-	setsockopt(n, IPPROTO_IPV6, IPV6_V6ONLY, (SCHAR*) &optval, sizeof(optval));
+#ifndef OPENBSD
+	if (our_address.family() == AF_INET6)
+	{
+		optval = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
+		// Ignore failure; the main listener already logs it.
+		setsockopt(n, IPPROTO_IPV6, IPV6_V6ONLY, (SCHAR*) &optval, sizeof(optval));
+	}
+#endif
 
 	if (bind(n, our_address.ptr(), our_address.length()) < 0)
 	{

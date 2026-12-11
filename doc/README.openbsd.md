@@ -81,6 +81,10 @@ Auxiliary connections use the port bytes shared by supported sockaddr layouts
 instead of interpreting a peer's OS-specific family field. Server replies retain
 layout conversion for older BSD/Darwin clients. IPv6 normalization includes
 OpenBSD's family value 24. Cross-platform event delivery still needs testing.
+An unspecified bind address uses IPv4 by default on OpenBSD. To listen on
+IPv6, set an explicit IPv6 address in RemoteBindAddress or set IPv6V6Only
+for an IPv6 wildcard listener. OpenBSD requires separate sockets for serving
+both families.
 
 CRC32C's SSE4.2 requirement is limited to that routine/translation unit; the
 existing runtime CPU dispatch is retained. Monotonic timing falls back to
