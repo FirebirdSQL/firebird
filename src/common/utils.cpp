@@ -1743,7 +1743,26 @@ static StackBounds getStackBounds()
 	}
 
 	const auto low = reinterpret_cast<uintptr_t>(baseAddress);
-	return {StackSize(low), StackSize(low + stackSize)};
+	const auto high = low + stackSize;
+
+#if defined(USE_LWP_AS_THREAD_ID) && !defined(__GLIBC__)
+	// On musl the main thread's stack can grow beyond the initial mapping
+	// Other threads have fixed-size stacks.
+	if (!GROWS_UP && getThreadId() == getpid())
+	{
+		struct rlimit lim{};
+		if (os_utils::getrlimit(RLIMIT_STACK, &lim) == 0)
+		{
+			// Keep a finite recursion limit even with an unlimited stack
+			constexpr StackSize DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
+			const auto size = lim.rlim_cur == RLIM_INFINITY ? DEFAULT_STACK_SIZE : lim.rlim_cur;
+			if (size > 0 && size < high)
+				return {high - static_cast<StackSize>(size), high};
+		}
+	}
+#endif
+
+	return {low, high};
 #else
 #error Implement getStackBounds for this platform
 #endif
