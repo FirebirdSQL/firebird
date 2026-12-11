@@ -4873,6 +4873,18 @@ void ReadRelationReq::reset(const ReadRelationMeta* meta)
 		compile(&status, DB);
 		if (status->getState() & IStatus::STATE_ERRORS)
 		{
+			if (fb_utils::containsErrorCode(status->getErrors(), isc_relnotdef))
+			{
+				// Relation is not defined, the only reason - it was dropped after
+				// gbak create its list of relations. This is not fatal and backup
+				// can continue with other relations.
+				// Leave request as not compiled, error will be reported by caller.
+
+				m_meta = nullptr;
+				m_relation = nullptr;
+				return;
+			}
+
 			BURP_error_redirect(&status, 27);
 			// msg 27 isc_compile_request failed
 			fb_print_blr(m_meta->m_blr.begin(), m_meta->m_blr.getCount(), NULL, NULL, 0);
@@ -4949,11 +4961,27 @@ void ReadRelationReq::receive(CheckStatusWrapper* status)
 bool BackupRelationTask::tableReader(Item& item)
 {
 	item.m_request.reset(&m_metadata);
-	item.m_request.setParams(item.m_ppSequence, item.m_ppSequence + 1);
 
-	put_data(item.m_relation, &item.m_request);
+	if (item.m_request.compiled())
+	{
+		item.m_request.setParams(item.m_ppSequence, item.m_ppSequence + 1);
+		put_data(item.m_relation, &item.m_request);
+	}
+	else
+	{
+		MutexLockGuard guard(m_mutex, FB_FUNCTION);
 
-	item.getBackupTask()->releaseBuffer(item);
+		if (m_relation->rel_max_pp)
+		{
+			// Stop reading table by all workers.
+			m_relation->rel_max_pp = 0;
+
+			BURP_print(false, 443, m_relation->rel_name);
+			// msg 443 Relation @1 was unexpectedly dropped and will be skipped
+		}
+	}
+
+	releaseBuffer(item);
 	return true;
 }
 
