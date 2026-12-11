@@ -143,14 +143,47 @@ _serial, _user, 240-243, and the same isc_spb_ tags); copies of those tags sent 
 are removed. Triggers can record them for audit.
 
 
+Audit records to syslog (Windows: the event log):
+
+  Two additions send security records to the operating system's log, so that a central log
+server or SIEM receives them and a local user cannot edit them away. Both work with or
+without Tls.
+
+- Refused logins. Every login the remote server refuses (wrong password, unknown user,
+  refused authentication method) is written as one record:
+
+    Firebird audit: LOGIN REFUSED | user <login> | from <address>
+
+  Linux / Unix: syslog, facility authpriv, priority warning. Windows: the Application event
+  log, source Firebird, a Warning with event ID 1. The engine's own audit trace never sees
+  these attempts, because they are refused before any database is attached. Nothing needs
+  to be configured.
+
+- The system audit trace. In fbtrace.conf, log_filename may name syslog instead of a file:
+
+    log_filename = syslog:<facility>
+
+  where <facility> is authpriv, auth, daemon, user or local0 .. local7 (any other value
+  means authpriv). Every trace record becomes one syslog message at priority notice, its
+  lines joined by " | " and prefixed "Firebird audit: "; a record longer than 1800 bytes is
+  sent as numbered parts ("Firebird audit [2/3]: ..."). max_log_size does not apply. On
+  Windows the same setting writes to the Application event log, source Firebird, event ID
+  1, an Information entry of up to 16000 characters per part; the facility is ignored there,
+  so one fbtrace.conf serves both platforms.
+
+  To see the Firebird entries in the Windows event viewer without a "description cannot be
+  found" note, the event source Firebird may be registered with a message file; the record
+  text is complete either way.
+
+
 Compatibility (old = Firebird without this feature; new = with it):
 
                                   old server    new server   new server   new server
                                                 Disabled     Enabled      Required
   old client                      plain         plain        plain        refused
-  new client, Tls Disabled    plain         plain        plain        refused
-  new client, Tls Enabled     plain         plain        TLS          TLS
-  new client, Tls Required    refused       refused      TLS          TLS
+  new client, Tls Disabled      plain         plain        plain        refused
+  new client, Tls Enabled       plain         plain        TLS          TLS
+  new client, Tls Required      refused       refused      TLS          TLS
 
   "refused" means the connection fails with an error that names the reason; a refusal on a
 Required server is logged with the client's address. All 18 combinations, including the
