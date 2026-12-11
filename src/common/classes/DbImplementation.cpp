@@ -62,6 +62,7 @@ namespace {
 [[maybe_unused]] static constexpr UCHAR OsMms = 6;
 [[maybe_unused]] static constexpr UCHAR OsFreeBsd = 7;
 [[maybe_unused]] static constexpr UCHAR OsNetBsd = 8;
+[[maybe_unused]] static constexpr UCHAR OsOpenBsd = 9;
 
 [[maybe_unused]] static constexpr UCHAR CcMsvc = 0;
 [[maybe_unused]] static constexpr UCHAR CcGcc = 1;
@@ -107,7 +108,8 @@ const char* operatingSystem[] = {
 	"AIX",
 	"MVS",
 	"FreeBSD",
-	"NetBSD"
+	"NetBSD",
+	"OpenBSD"
 };
 
 const char* compiler[] = {
@@ -131,7 +133,8 @@ constexpr UCHAR backwardTable[FB_NELEM(hardware) * FB_NELEM(operatingSystem)] =
 /* AIX */		0,		0,		0,		35,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,
 /* MVS */		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,
 /* FreeBSD */	61,		67,		0,		92,		91,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		89,		0,		0,		0,		0,
-/* NetBSD */	62,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0
+/* NetBSD */	62,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,
+/* OpenBSD */	0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0,		0
 };
 
 
