@@ -1062,13 +1062,21 @@ rem_port* INET_connect(const TEXT* name,
 		inet_error(true, port, "listen", isc_net_connect_listen_err, 0);
 	}
 
+	const char* const bindAddress = !packet ? portConfig->getRemoteBindAddress() : nullptr;
 	if ((!name || !name[0]) && !packet)
-		name = portConfig->getRemoteBindAddress();
+		name = bindAddress;
 
 #ifdef HAVE_AF_UNIX_SUPPORT
 	if (af == AF_UNIX)
 		return unix_connect(port, name, packet, flag);
 #endif
+
+	// A port-only server argument leaves the TCP bind address to the configuration.
+	if (explicitTcpPort && name[0] == '/')
+	{
+		protocol = name + 1;
+		name = bindAddress;
+	}
 
 	if (name)
 	{
@@ -1077,7 +1085,8 @@ rem_port* INET_connect(const TEXT* name,
 
 		if (pos != string::npos)
 		{
-			protocol = host.substr(pos + 1);
+			if (protocol.isEmpty())
+				protocol = host.substr(pos + 1);
 			host = host.substr(0, pos);
 		}
 
@@ -1086,6 +1095,12 @@ rem_port* INET_connect(const TEXT* name,
 			// host name or address is in brackets, remove them
 			host.erase(host.length() - 1);
 			host.erase(0, 1);
+		}
+
+		if (!packet && name[0] && host.isEmpty())
+		{
+			gds__log("INET/INET_connect: missing host in bind address '%s'", name);
+			inet_gen_error(true, port, Arg::Gds(isc_net_lookup_err) << Arg::Gds(isc_host_unknown));
 		}
 	}
 
