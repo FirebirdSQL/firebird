@@ -649,6 +649,11 @@ private:
 public:
 	bool dsqlAll;		// UNION ALL
 	bool recursive;		// union node is a recursive union
+
+	bool isMultiBranch() const
+	{
+		return clauses.getCount() > 1;
+	}
 };
 
 class WindowSourceNode final : public TypedNode<RecordSourceNode, RecordSourceNode::TYPE_WINDOW>
@@ -783,6 +788,21 @@ public:
 	bool isFullJoin() const
 	{
 		return (rse_jointype == blr_full);
+	}
+
+	// An RSE with its own clauses is compiled as a separate record source and
+	// can't be merged into the parent one (see RseNode::pass1Source() and
+	// RelationSourceNode::pass1Source()).
+	bool hasOwnClauses() const
+	{
+		return (rse_sorted || rse_projection || rse_first || rse_skip || rse_plan);
+	}
+
+	// Check whether this RSE, being a source of a join RSE, keeps its join
+	// structure inside the parent one instead of becoming a separate record source.
+	bool isMergeableJoin() const
+	{
+		return (!isLateral() && !hasOwnClauses());
 	}
 
 	bool hasWriteLock() const
