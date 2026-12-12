@@ -712,6 +712,11 @@ public:
 	// but it's not constant (and thus cannot be used as an initializer expression).
 	virtual bool deterministic(thread_db* tdbb) const;
 
+	// Check if the expression gives the same result in every session: its time zone and DECFLOAT
+	// settings, the current date and time, the user and the context. Returns what it depends on, or
+	// nullptr. Runs on a compiled expression, where computed fields are already expanded.
+	virtual const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb);
+
 	// Check if expression could return NULL or expression can turn NULL into a true/false.
 	virtual bool possiblyUnknown() const;
 
@@ -818,6 +823,14 @@ public:
 	virtual ExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override = 0;
 
 public:
+	// The walk behind sessionDependency(): checkConversions also looks at the types the children bring
+	// together, compares treats the node as a comparison of its children.
+	const char* childrenSessionDependency(thread_db* tdbb, CompilerScratch* csb, bool checkConversions,
+		bool compares = false);
+
+	// What converting a value of one type to another takes from the session, if anything.
+	static const char* conversionSessionDependency(const dsc& from, const dsc& to);
+
 	ULONG impureOffset;
 	USHORT nodFlags;
 };
@@ -1128,6 +1141,7 @@ public:
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override = 0;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 
 	bool dsqlAggregateFinder(AggregateFinder& visitor) override;
 	bool dsqlAggregate2Finder(Aggregate2Finder& visitor) override;
@@ -1281,6 +1295,13 @@ public:
 		  stream(INVALID_STREAM),
 		  dsqlFlags(0)
 	{
+	}
+
+	// A compiled record source doesn't list its parts as children. The ones that can be checked
+	// walk them; any other kind is taken to depend on the session.
+	const char* sessionDependency(thread_db*, CompilerScratch*) override
+	{
+		return "SELECT";
 	}
 
 	Kind getKind() override

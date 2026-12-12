@@ -6276,6 +6276,7 @@ const
 	 isc_dyn_cant_set_ts_index = 336068942;
 	 isc_dyn_dup_tablespace = 336068943;
 	 isc_dyn_cannot_mod_sys_ts = 336068944;
+	 isc_dyn_index_session_dependent = 336068945;
 	 isc_gbak_unknown_switch = 336330753;
 	 isc_gbak_page_size_missing = 336330754;
 	 isc_gbak_page_size_toobig = 336330755;

@@ -406,7 +406,7 @@ found:
 }
 
 Statement* Statement::makeBoolExpression(thread_db* tdbb, BoolExprNode*& node,
-	CompilerScratch* csb, bool internalFlag)
+	CompilerScratch* csb, bool internalFlag, std::function<void (ExprNode*)> check)
 {
 	fb_assert(csb->csb_node->getKind() == DmlNode::KIND_BOOLEAN);
 
@@ -414,11 +414,14 @@ Statement* Statement::makeBoolExpression(thread_db* tdbb, BoolExprNode*& node,
 		[&]
 		{
 			node = Optimizer::transformBoolean(tdbb, csb);
+
+			if (check)
+				check(node);
 		});
 }
 
 Statement* Statement::makeValueExpression(thread_db* tdbb, ValueExprNode*& node, dsc& desc,
-	CompilerScratch* csb, bool internalFlag)
+	CompilerScratch* csb, bool internalFlag, std::function<void (ExprNode*)> check)
 {
 	fb_assert(csb->csb_node->getKind() == DmlNode::KIND_VALUE);
 
@@ -427,6 +430,9 @@ Statement* Statement::makeValueExpression(thread_db* tdbb, ValueExprNode*& node,
 		{
 			node = static_cast<ValueExprNode*>(csb->csb_node);
 			node->getDesc(tdbb, csb, &desc);
+
+			if (check)
+				check(node);
 		});
 }
 

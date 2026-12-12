@@ -5548,7 +5548,8 @@ void upgradeSingleIndex(thread_db* tdbb,
 	bid* condition_source,
 	const TEXT* schema_name,
 	const TEXT* foreign_key_schema_name,
-	const TEXT* package_name)
+	const TEXT* package_name,
+	bool checkSessionIndependent)
 {
 	// Mark old index for deletion
 	auto* node = FB_NEW_POOL(indexList.getPool())
@@ -5586,6 +5587,8 @@ void upgradeSingleIndex(thread_db* tdbb,
 	// request creation of new index
 	auto* store = FB_NEW_POOL(indexList.getPool()) StoreIndexNode(QualifiedName(index_name, schema_name, package_name),
 		node->getRelation(), expression_blr, false);
+	// A new type or expression under the index gives it a new meaning, checked like CREATE INDEX.
+	store->checkSessionIndependent = checkSessionIndependent;
 	indexList.push(store);
 }
 
@@ -5595,7 +5598,7 @@ void upgradeSingleIndex(thread_db* tdbb,
 // Updates the field names in an index and forces the index to be rebuilt with the new field names.
 void AlterDomainNode::modifyLocalFieldIndex(thread_db* tdbb, jrd_tra* transaction,
 	const QualifiedName& relationName, const MetaName& fieldName, const MetaName& newFieldName,
-	ModifyIndexList& indexList)
+	ModifyIndexList& indexList, bool checkSessionIndependent)
 {
 	bool first = true;
 
@@ -5638,7 +5641,8 @@ void AlterDomainNode::modifyLocalFieldIndex(thread_db* tdbb, jrd_tra* transactio
 	            IDX.RDB$CONDITION_SOURCE.NULL ? nullptr : &IDX.RDB$CONDITION_SOURCE,
 	            IDX.RDB$SCHEMA_NAME.NULL ? nullptr : IDX.RDB$SCHEMA_NAME,
         	    IDX.RDB$FOREIGN_KEY_SCHEMA_NAME.NULL ? nullptr : IDX.RDB$FOREIGN_KEY_SCHEMA_NAME,
-        	    IDX.RDB$PACKAGE_NAME.NULL ? nullptr : IDX.RDB$PACKAGE_NAME);
+				IDX.RDB$PACKAGE_NAME.NULL ? nullptr : IDX.RDB$PACKAGE_NAME,
+				checkSessionIndependent);
 		}
 
 		// Change the name of the field in the index
@@ -5688,7 +5692,8 @@ void AlterDomainNode::modifyLocalFieldIndex(thread_db* tdbb, jrd_tra* transactio
 	            IDX.RDB$CONDITION_SOURCE.NULL ? nullptr : &IDX.RDB$CONDITION_SOURCE,
 	            IDX.RDB$SCHEMA_NAME.NULL ? nullptr : IDX.RDB$SCHEMA_NAME,
         	    IDX.RDB$FOREIGN_KEY_SCHEMA_NAME.NULL ? nullptr : IDX.RDB$FOREIGN_KEY_SCHEMA_NAME,
-        	    IDX.RDB$PACKAGE_NAME.NULL ? nullptr : IDX.RDB$PACKAGE_NAME);
+				IDX.RDB$PACKAGE_NAME.NULL ? nullptr : IDX.RDB$PACKAGE_NAME,
+				checkSessionIndependent);
 		}
 	}
 	END_FOR
@@ -5956,7 +5961,7 @@ void AlterDomainNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 				{
 					modifyLocalFieldIndex(tdbb, transaction,
 						QualifiedName(DOM.RDB$RELATION_NAME, DOM.RDB$SCHEMA_NAME, DOM.RDB$PACKAGE_NAME),
-						DOM.RDB$FIELD_NAME, DOM.RDB$FIELD_NAME, indexList);
+						DOM.RDB$FIELD_NAME, DOM.RDB$FIELD_NAME, indexList, true);
 				}
 				END_FOR
 
@@ -11033,6 +11038,9 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 {
 	Attachment* const attachment = transaction->tra_attachment;
 
+	// Set when the column gets a new type or COMPUTED BY expression.
+	bool meaningChanged = false;
+
 	dsql_fld* field = clause->field;
 
 	// Add the field to the relation being defined for parsing purposes.
@@ -11261,6 +11269,7 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 			else
 			{
 				// We have the type. Default and type/domain are exclusive for now.
+				meaningChanged = true;
 
 				QualifiedName newDomainName;
 				dyn_fld newDom;
@@ -11486,7 +11495,7 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 
 		// Update any indices that exist.
 		AlterDomainNode::modifyLocalFieldIndex(tdbb, transaction, name,
-			field->fld_name, field->fld_name, indexList);
+			field->fld_name, field->fld_name, indexList, meaningChanged);
 	}
 	catch (const Exception&)
 	{
@@ -13367,6 +13376,26 @@ void ModifyIndexList::erase(thread_db* tdbb, MetaName name)
 //----------------------
 
 
+// An index key is computed in the session that stores the row and looked up in the session that reads
+// it, so an expression or condition that depends on the session gives two keys for one value (#9420).
+// Runs on the compiled node, while the compiler scratch still describes its streams.
+static std::function<void (ExprNode*)> indexSessionCheck(thread_db* tdbb, CompilerScratch*& csb,
+	const QualifiedName& indexName, bool check)
+{
+	if (!check)
+		return nullptr;
+
+	return [tdbb, &csb, &indexName](ExprNode* node)
+	{
+		if (const auto dependency = node->sessionDependency(tdbb, csb))
+		{
+			// Expression or condition of index @1 depends on the session (@2)
+			status_exception::raise(Arg::Gds(isc_dyn_index_session_dependent) <<
+				indexName.toQuotedString() << dependency);
+		}
+	};
+}
+
 void StoreIndexNode::step2(thread_db* tdbb, jrd_tra* transaction)
 {
 	fb_assert(indexRelation);
@@ -13499,7 +13528,8 @@ MetaId StoreIndexNode::create(thread_db* tdbb, jrd_tra* transaction)
 					transaction);
 
 				idx.idx_condition_statement = Statement::makeBoolExpression(tdbb,
-					idx.idx_condition_node, csb, false);
+					idx.idx_condition_node, csb, false,
+					indexSessionCheck(tdbb, csb, indexName, checkSessionIndependent));
 
 				idx.idx_flags |= idx_condition;
 			}
@@ -13781,7 +13811,8 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 				transaction);
 
 			idx.idx_expression_statement = Statement::makeValueExpression(tdbb,
-				idx.idx_expression_node, idx.idx_expression_desc, csb, false);
+				idx.idx_expression_node, idx.idx_expression_desc, csb, false,
+				indexSessionCheck(tdbb, csb, indexName, checkSessionIndependent));
 
 			// fake a description of the index
 
@@ -13815,13 +13846,18 @@ MetaId StoreIndexNode::createExpression(thread_db* tdbb, jrd_tra* transaction)
 					transaction);
 
 				idx.idx_condition_statement = Statement::makeBoolExpression(tdbb,
-					idx.idx_condition_node, csb, false);
+					idx.idx_condition_node, csb, false,
+					indexSessionCheck(tdbb, csb, indexName, checkSessionIndependent));
 
 				idx.idx_flags |= idx_condition;
 			}
 			catch (const Exception&)
 			{
 				dbb->deletePool(new_pool);
+
+				// The expression compiled; its statement owns the pool it lives in.
+				idx.idx_expression_statement->release(tdbb);
+				idx.idx_expression_statement = nullptr;
 				throw;
 			}
 		}
@@ -14363,7 +14399,10 @@ ModifyIndexNode* CreateIndexNode::store(thread_db* tdbb, MemoryPool& p, jrd_tra*
 	}
 
 	auto* rel = MetadataCache::getPerm<Cached::Relation>(tdbb, definition.relation, CacheFlag::AUTOCREATE);
-	return FB_NEW_POOL(p) StoreIndexNode(definition.index, rel, definition.expressionBlr.hasData(), definition.concurrently.asBool());
+	const auto node = FB_NEW_POOL(p) StoreIndexNode(definition.index, rel, definition.expressionBlr.hasData(),
+		definition.concurrently.asBool());
+	node->checkSessionIndependent = definition.checkSessionIndependent;
+	return node;
 }
 
 
@@ -14427,6 +14466,7 @@ void CreateIndexNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 	definition.descending = descending;
 	definition.inactive = !active;
 	definition.concurrently = concurrently;
+	definition.checkSessionIndependent = true;
 
 	if (segments && segments->hasData())
 	{
