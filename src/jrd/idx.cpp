@@ -449,7 +449,9 @@ public:
 		m_items(*m_pool),
 		m_stop(false),
 		m_countPP(0),
-		m_nextPP(0)
+		m_nextPP(0),
+		m_timeZone(tdbb->getAttachment()->att_current_timezone),
+		m_decStatus(tdbb->getAttachment()->att_dec_status)
 	{
 		Attachment* att = tdbb->getAttachment();
 
@@ -683,6 +685,9 @@ private:
 	volatile bool m_stop;
 	ULONG m_countPP;
 	ULONG m_nextPP;
+	// The creator's session settings, which the workers build their keys with
+	const USHORT m_timeZone;
+	const DecimalStatus m_decStatus;
 };
 
 bool IndexCreateTask::handler(WorkItem& _item)
@@ -704,6 +709,12 @@ bool IndexCreateTask::handler(WorkItem& _item)
 
 	Database* dbb = tdbb->getDatabase();
 	Attachment* attachment = tdbb->getAttachment();
+
+	// A worker attachment comes from the pool with its own session settings.
+	// Build the keys in the creator's time zone and DECFLOAT rounding.
+	AutoSetRestore timeZone(&attachment->att_current_timezone, m_timeZone);
+	AutoSetRestore decStatus(&attachment->att_dec_status, m_decStatus);
+
 	jrd_rel* relation = MetadataCache::getVersioned<Cached::Relation>(tdbb, m_creation->relation->getId(), CacheFlag::AUTOCREATE);
 
 	index_desc* idx = &item->m_idx;
