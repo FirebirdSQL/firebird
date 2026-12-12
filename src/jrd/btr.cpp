@@ -261,11 +261,12 @@ namespace
 static ULONG add_node(thread_db*, WIN*, index_insertion*, temporary_key*, RecordNumber*,
 					  ULONG*, ULONG*);
 static void compress(thread_db*, const dsc*, const SSHORT scale, temporary_key*,
-					 USHORT, SSHORT, bool, USHORT, bool*);
+					 USHORT, SSHORT, bool, USHORT, bool*, int = 0);
 static USHORT compress_root(thread_db*, index_root_page*);
 static void copy_key(const temporary_mini_key*, temporary_mini_key*);
 static contents delete_node(thread_db*, WIN*, UCHAR*);
 static void delete_tree(thread_db*, MetaId, MetaId, PageNumber, PageNumber);
+static bool double_key_rounded(thread_db*, const dsc*, double, SSHORT, int);
 
 template<typename RS>
 static ULONG fast_load(thread_db*, IndexCreation&, SelectivityList&, RS* scb);
@@ -286,6 +287,7 @@ static void generate_jump_nodes(thread_db*, btree_page*, JumpNodeList*, USHORT,
 
 static ULONG insert_node(thread_db*, WIN*, index_insertion*, temporary_key*,
 						 RecordNumber*, ULONG*, ULONG*);
+static bool key_rounded(thread_db*, const dsc*, const dsc*, int);
 
 static INT64_KEY make_int64_key(SINT64, SSHORT);
 #ifdef DEBUG_INDEXKEY
@@ -998,7 +1000,9 @@ void IndexScanListIterator::makeKeys(thread_db* tdbb, temporary_key* lower, temp
 		(m_retrieval->irb_desc.idx_flags & idx_unique) ? INTL_KEY_UNIQUE :
 		INTL_KEY_SORT;
 
-	// Make the lower bound key
+	// Make the lower bound key. BTR_make_bounds() checked the bounds for rounding once:
+	// the excluded bound is on the last segment, after the list one, and is the same
+	// for every list value
 
 	idx_e errorCode = BTR_make_key(tdbb, m_retrieval->irb_lower_count, getLowerValues(),
 		getScale(), &m_retrieval->irb_desc, lower, keyType, nullptr);
@@ -2627,13 +2631,23 @@ bool BTR_make_bounds(thread_db* tdbb, const IndexRetrieval* retrieval,
 
 		bool forceIncludeUpper = false, forceIncludeLower = false;
 
+		// If the search value was rounded on its way to the key and the key lies inside
+		// the range, rows equal to the key satisfy the condition, so an excluded bound has
+		// to include it. For "v < x" (the upper key, or the lower one of a descending index)
+		// that's x above its key (sign 1), for "v > x" x below it (sign -1).
+		const bool descendingIndex = (retrieval->irb_generic & irb_descending);
+		const int upperSign = (retrieval->irb_generic & irb_exclude_upper) ?
+			(descendingIndex ? -1 : 1) : 0;
+		const int lowerSign = (retrieval->irb_generic & irb_exclude_lower) ?
+			(descendingIndex ? 1 : -1) : 0;
+
 		if (const auto count = retrieval->irb_upper_count)
 		{
 			const auto values = iterator ? iterator->getUpperValues() :
 				retrieval->irb_value + retrieval->irb_desc.idx_count;
 
 			errorCode = BTR_make_key(tdbb, count, values, retrieval->irb_scale,
-				idx, upper, keyType, &forceIncludeUpper);
+				idx, upper, keyType, &forceIncludeUpper, upperSign);
 		}
 
 		if (errorCode == idx_e_ok)
@@ -2644,7 +2658,7 @@ bool BTR_make_bounds(thread_db* tdbb, const IndexRetrieval* retrieval,
 					retrieval->irb_value;
 
 				errorCode = BTR_make_key(tdbb, count, values, retrieval->irb_scale,
-					idx, lower, keyType, &forceIncludeLower);
+					idx, lower, keyType, &forceIncludeLower, lowerSign);
 			}
 		}
 
@@ -2683,7 +2697,8 @@ idx_e BTR_make_key(thread_db* tdbb,
 				   const index_desc* idx,
 				   temporary_key* key,
 				   USHORT keyType,
-				   bool* forceInclude)
+				   bool* forceInclude,
+				   int roundSign)
 {
 /**************************************
  *
@@ -2694,6 +2709,9 @@ idx_e BTR_make_key(thread_db* tdbb,
  * Functional description
  *	Construct a (possibly) compound search key given a key count,
  *	a vector of value expressions, and a place to put the key.
+ *	forceInclude is set when the key's bound must not be excluded;
+ *	roundSign (1: "v < x", -1: "v > x") asks for that when the last
+ *	segment's value was rounded to a key inside the range.
  *
  **************************************/
 	const auto dbb = tdbb->getDatabase();
@@ -2728,7 +2746,8 @@ idx_e BTR_make_key(thread_db* tdbb,
 
 		key->key_flags |= key_empty;
 
-		compress(tdbb, desc, scale ? *scale : 0, key, tail->idx_itype, tail->idx_length, descending, keyType, forceInclude);
+		compress(tdbb, desc, scale ? *scale : 0, key, tail->idx_itype, tail->idx_length, descending, keyType,
+			forceInclude, roundSign);
 
 		if (fuzzy && (key->key_flags & key_empty))
 		{
@@ -2764,7 +2783,7 @@ idx_e BTR_make_key(thread_db* tdbb,
 			compress(tdbb, desc, scale ? *scale++ : 0, &temp, tail->idx_itype, tail->idx_length, descending,
 				(n == count - 1 ?
 					keyType : ((idx->idx_flags & idx_unique) ? INTL_KEY_UNIQUE : INTL_KEY_SORT)),
-				forceInclude);
+				forceInclude, (n == count - 1 ? roundSign : 0));
 
 			if (!(temp.key_flags & key_empty))
 				is_key_empty = false;
@@ -4245,7 +4264,8 @@ static void compress(thread_db* tdbb,
 					 USHORT itype,
 					 SSHORT ilength,
 					 bool descending, USHORT key_type,
-					 bool* forceInclude)
+					 bool* forceInclude,
+					 int roundSign)
 {
 /**************************************
  *
@@ -4289,7 +4309,7 @@ static void compress(thread_db* tdbb,
 	size_t multiKeyLength;
 	UCHAR* ptr;
 	UCHAR* p = key->key_data;
-	SSHORT scale = matchScale ? matchScale : desc->dsc_scale;
+	SSHORT scale = (matchScale && matchScale != irb_scale_approx) ? matchScale : desc->dsc_scale;
 
 	if (itype == idx_string || itype == idx_byte_array || itype == idx_metadata ||
 		itype == idx_decimal || itype == idx_bcd || itype >= idx_first_intl_string)
@@ -4309,6 +4329,7 @@ static void compress(thread_db* tdbb,
 
 				if (itype == idx_bcd)
 				{
+					fb_assert(matchScale != irb_scale_approx);
 					Int128 i;
 					try
 					{
@@ -4328,6 +4349,14 @@ static void compress(thread_db* tdbb,
 						i = MOV_get_dec128(tdbb, desc).sign() < 0 ? MIN_Int128 : MAX_Int128;
 						if (forceInclude)
 							*forceInclude = true;
+					}
+
+					if (roundSign && forceInclude && !*forceInclude &&
+						!(desc->isExact() && desc->dsc_scale >= scale))
+					{
+						dsc keyDesc;
+						keyDesc.makeInt128(static_cast<SCHAR>(scale), &i);
+						*forceInclude = key_rounded(tdbb, desc, &keyDesc, roundSign);
 					}
 
 					length = i.makeIndexKey(&buffer, scale);
@@ -4513,6 +4542,25 @@ static void compress(thread_db* tdbb,
 		temp.temp_double = MOV_get_double(tdbb, desc);
 		temp_is_negative = (temp.temp_double < 0);
 
+		// A double key can be a rounded value too. A DOUBLE or FLOAT value is its own key,
+		// and an exact value no finer than an exact column can't land on a column value's key.
+		if (roundSign && forceInclude && !*forceInclude && !desc->isApprox())
+		{
+			if (matchScale == irb_scale_approx)
+			{
+				// DOUBLE or FLOAT column: the key is the column value. Only a DECFLOAT
+				// value is compared with it as something other than a double.
+				if (desc->isDecFloat())
+				{
+					dsc keyDesc;
+					keyDesc.makeDouble(&temp.temp_double);
+					*forceInclude = key_rounded(tdbb, desc, &keyDesc, roundSign);
+				}
+			}
+			else if (!(desc->isExact() && desc->dsc_scale >= matchScale))
+				*forceInclude = double_key_rounded(tdbb, desc, temp.temp_double, matchScale, roundSign);
+		}
+
 #ifdef DEBUG_INDEXKEY
 		fprintf(stderr, "NUMERIC %lg ", temp.temp_double);
 #endif
@@ -4520,6 +4568,7 @@ static void compress(thread_db* tdbb,
 	else if (itype == idx_numeric2)
 	{
 		int64_key_op = true;
+		fb_assert(matchScale != irb_scale_approx);
 		SINT64 v = 0;
 		try
 		{
@@ -4540,6 +4589,15 @@ static void compress(thread_db* tdbb,
 			if (forceInclude)
 				*forceInclude = true;
 		}
+
+		if (roundSign && forceInclude && !*forceInclude &&
+			!(desc->isExact() && desc->dsc_scale >= scale))
+		{
+			dsc keyDesc;
+			keyDesc.makeInt64(static_cast<SCHAR>(scale), &v);
+			*forceInclude = key_rounded(tdbb, desc, &keyDesc, roundSign);
+		}
+
 		temp.temp_int64_key = make_int64_key(v, scale);
 		temp_copy_length = sizeof(temp.temp_int64_key.d_part);
 		temp_is_negative = (temp.temp_int64_key.d_part < 0);
@@ -5248,6 +5306,40 @@ static void delete_tree(thread_db* tdbb,
 	}
 }
 
+
+static bool double_key_rounded(thread_db* tdbb, const dsc* desc, double key, SSHORT scale, int roundSign)
+{
+/**************************************
+ *
+ *	d o u b l e _ k e y _ r o u n d e d
+ *
+ **************************************
+ *
+ * Functional description
+ *	The same as key_rounded() for a double key of an exact column (SMALLINT,
+ *	INTEGER, NUMERIC up to 9 digits) at the given scale: on an INTEGER column
+ *	"v < 1.0000000000000000001" looks up 1.0. The key can't tell, but the only
+ *	column value that can have it is the key rounded to the column's scale:
+ *	such values have at most 10 digits, so each has its own double.
+ *
+ **************************************/
+	// Beyond 10 digits at the column's scale no column value has this key
+	double units = key;
+	for (SSHORT i = scale; i < 0; i++)
+		units *= 10;
+
+	if (!(fabs(units) < 1e10))
+		return false;
+
+	dsc keyDesc;
+	keyDesc.makeDouble(&key);
+	SINT64 columnValue = MOV_get_int64(tdbb, &keyDesc, scale);
+
+	dsc columnDesc;
+	columnDesc.makeInt64(static_cast<SCHAR>(scale), &columnValue);
+
+	return key_rounded(tdbb, desc, &columnDesc, roundSign);
+}
 
 
 template<typename RS>
@@ -7891,6 +7983,49 @@ static ULONG insert_node(thread_db* tdbb,
 	}
 
 	return split_page;
+}
+
+
+static bool key_rounded(thread_db* tdbb, const dsc* desc, const dsc* keyDesc, int roundSign)
+{
+/**************************************
+ *
+ *	k e y _ r o u n d e d
+ *
+ **************************************
+ *
+ * Functional description
+ *	Whether compress() rounded a search value to a key on the side of the
+ *	range (roundSign > 0: the value is above its key, < 0: below it). On a
+ *	NUMERIC(18,1) column "v < 0.01" looks up 0.0, and a bound excluding that
+ *	key would lose v = 0.0. The comparison is the one the boolean makes on
+ *	the rows. If it fails where the conversion to the key didn't - comparing at
+ *	the value's finer scale can overflow, and the conversion takes text the
+ *	comparison refuses ('0x10') - the bound stays as it was.
+ *
+ **************************************/
+	try
+	{
+		const int result = MOV_compare(tdbb, desc, keyDesc);
+		return (roundSign > 0) ? (result > 0) : (result < 0);
+	}
+	catch (const Exception& ex)
+	{
+		ex.stuffException(tdbb->tdbb_status_vector);
+		const ISC_STATUS* st = tdbb->tdbb_status_vector->getErrors();
+
+		// The errors a comparison of two numbers, or of a number and text, can raise
+		if (!(fb_utils::containsErrorCode(st, isc_arith_except) ||
+			fb_utils::containsErrorCode(st, isc_decfloat_invalid_operation) ||
+			fb_utils::containsErrorCode(st, isc_decfloat_inexact_result) ||
+			fb_utils::containsErrorCode(st, isc_convert_error)))
+		{
+			throw;
+		}
+
+		tdbb->tdbb_status_vector->init();
+		return false;
+	}
 }
 
 

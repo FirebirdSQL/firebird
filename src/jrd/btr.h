@@ -270,8 +270,11 @@ public:
 	QualifiedName* irb_name;		// Index name
 	ValueExprNode** irb_value;		// Matching value (for equality search)
 	LookupValueList* irb_list;		// Matching values list (for IN <list>)
-	SSHORT* irb_scale;				// Scale for int64/int128 key
+	SSHORT* irb_scale;				// Scale of a numeric key's column (irb_scale_approx: DOUBLE, FLOAT)
 };
+
+// irb_scale of a DOUBLE or FLOAT column's segment: a column scale is never positive
+inline constexpr SSHORT irb_scale_approx = 1;
 
 // Flag values for irb_generic
 inline constexpr int irb_partial	= 1;				// Partial match: not all segments or starting of key only
