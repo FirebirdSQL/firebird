@@ -3583,10 +3583,18 @@ void CastNode::setParameterName(dsql_par* parameter) const
 	parameter->par_name = parameter->par_alias = dsqlAlias;
 }
 
-bool CastNode::setParameterType(DsqlCompilerScratch* /*dsqlScratch*/,
+bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 	std::function<void (dsc*)> /*makeDesc*/, bool /*forceVarChar*/)
 {
 	// ASF: Attention: CastNode::dsqlPass calls us with NULL node.
+
+	// The target type decides the parameters' type, so makeDesc and forceVarChar aren't used.
+	const auto makeTargetDesc = [this] (dsc* desc)
+		{
+			DsqlDescMaker::fromField(desc, dsqlField);
+			if (!dsqlField->fullDomain)
+				desc->setNullable(true);
+		};
 
 	ParameterNode* paramNode = nodeAs<ParameterNode>(source);
 
@@ -3597,11 +3605,22 @@ bool CastNode::setParameterType(DsqlCompilerScratch* /*dsqlScratch*/,
 		if (parameter)
 		{
 			parameter->par_node = source;
-			DsqlDescMaker::fromField(&parameter->par_desc, dsqlField);
-			if (!dsqlField->fullDomain)
-				parameter->par_desc.setNullable(true);
+			makeTargetDesc(&parameter->par_desc);
 			return true;
 		}
+	}
+	else if (source && format.isEmpty() &&
+		!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_NAMED_PARAMS))
+	{
+		// Hand the target type to the parameters of a source whose type is still unknown,
+		// e.g. CASE/IIF/DECODE with only parameter results. Not with FORMAT, where the source's
+		// type isn't the target's, nor with named parameters, where a later use of the name
+		// would be merged with this type instead of deciding it.
+		dsc sourceDesc;
+		DsqlDescMaker::fromNode(dsqlScratch, &sourceDesc, source);
+
+		if (sourceDesc.isUnknown())
+			return PASS1_set_parameter_type(dsqlScratch, source, makeTargetDesc, false);
 	}
 
 	return false;
