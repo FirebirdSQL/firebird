@@ -266,10 +266,10 @@ gpre_ctx* SQE_context(gpre_req* request)
 
 	// If the next token is recognized as a keyword, it can't be a SQL "alias".
 	// It may, however, be an "end of line" token.  If so, trade it in on the
-	// next "real" token.
+	// next "real" token. A quoted name is never a keyword, so it can be an alias.
 
 	gpre_sym* symbol = gpreGlob.token_global.tok_symbol;
-	if (symbol && symbol->sym_type == SYM_keyword)
+	if (symbol && symbol->sym_type == SYM_keyword && !isQuoted(gpreGlob.token_global.tok_type))
 	{
 		if (!gpreGlob.token_global.tok_length)
 			CPR_token();
