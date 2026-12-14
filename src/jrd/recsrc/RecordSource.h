@@ -1902,8 +1902,6 @@ namespace Jrd
 			CSetId toCharset = CS_UTF8) const;
 		CSetId getServerCharset(thread_db* tdbb) const;
 		void appendFilterValue(const Firebird::string& value, Firebird::string& conjunctSql) const;
-		// Removes quotes of a string literal
-		void trimLiteralSingleQuotes(Firebird::string& value) const;
 		// Checks sql-feature support by external provider
 		const bool externalSqlFeatureSupport(thread_db* tdbb, info_sql_features feature) const;
 

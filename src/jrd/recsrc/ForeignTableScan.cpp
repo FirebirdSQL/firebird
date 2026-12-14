@@ -638,11 +638,6 @@ void ForeignTableScan::appendFilterValue(const string& value, string& conjunctSq
 	conjunctSql.append(value);
 }
 
-void ForeignTableScan::trimLiteralSingleQuotes(Firebird::string& value) const
-{
-	value = value.substr(1, value.size() - 2);
-}
-
 bool ForeignTableScan::applySort(thread_db* tdbb, const SortNode* sort)
 {
 	const bool extNullOrdering = externalSqlFeatureSupport(tdbb, fb_feature_sql_op_null_ordering);
