@@ -476,6 +476,7 @@ static ISC_STATUS getErrorCodeByObjectType(int obj_type)
 		break;
 	case obj_package_constant:
 		err_code = isc_const_name;
+		break;
 	case obj_foreign_server:
 		err_code = isc_foreign_server;
 		break;

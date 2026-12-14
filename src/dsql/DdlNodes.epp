@@ -1657,6 +1657,7 @@ void CommentOnNode::checkPermission(thread_db* tdbb)
 
 		case obj_tablespace:
 			SCL_check_tablespace(tdbb, name.object, SCL_alter);
+			break;
 
 		case obj_foreign_server:
 			SCL_check_foreign_server(tdbb, name.object, SCL_alter);
@@ -1836,6 +1837,7 @@ void CommentOnNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, j
 			columnClause = "rdb$tablespace_name";
 			useSchemaClause = false;
 			status << Arg::Gds(isc_dyn_ts_not_found) << Arg::Str(objNameStr);
+			break;
 
 		case obj_foreign_server:
 			tableClause = "rdb$foreign_servers";

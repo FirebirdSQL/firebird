@@ -2397,6 +2397,7 @@ bool VIO_erase(thread_db* tdbb, record_param* rpb, jrd_tra* transaction)
 			id = MOV_get_long(tdbb, &desc, 0);
 			EVL_field(0, rpb->rpb_record, f_ts_file, &desc);
 			DFW_post_work(transaction, dfw_delete_tablespace, &desc, nullptr, id);
+			break;
 
 		case rel_foreign_servers:
 			protect_system_table_delupd(tdbb, relation, "DELETE");
@@ -3847,6 +3848,7 @@ bool VIO_modify(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb, j
 				EVL_field(0, new_rpb->rpb_record, f_ts_file, &desc1);
 				DFW_post_work(transaction, dfw_modify_tablespace, &desc1, nullptr, id);
 			}
+			break;
 
 		case rel_foreign_servers:
 			protect_system_table_delupd(tdbb, relation, "UPDATE");
