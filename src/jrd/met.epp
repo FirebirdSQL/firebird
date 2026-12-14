@@ -3367,7 +3367,7 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 				dependencies.push(dependency);
 
 				const QualifiedName depName(REL.RDB$RELATION_NAME, REL.RDB$SCHEMA_NAME);
-				MET_store_dependencies(tdbb, dependencies, nullptr, depName, obj_view);
+				MET_store_dependencies(tdbb, dependencies, nullptr, depName, obj_relation);
 			}
 		}
 
