@@ -94,6 +94,11 @@
 #ifdef HPUX
 #include <ucontext.h>
 #endif
+
+#if defined(LINUX) && !defined(__GLIBC__)
+#include "../common/ThreadStart.h" // USE_LWP_AS_THREAD_ID
+#include <sys/resource.h> // getrlimit
+#endif
 // End
 
 
@@ -1773,7 +1778,7 @@ static StackBounds getStackBounds()
 	if (!GROWS_UP && getThreadId() == getpid())
 	{
 		struct rlimit lim;
-		if (os_utils::getrlimit(RLIMIT_STACK, &lim) == 0)
+		if (::getrlimit(RLIMIT_STACK, &lim) == 0)
 		{
 			// Keep a finite recursion limit even with an unlimited stack
 			const StackSize DEFAULT_STACK_SIZE = 8 * 1024 * 1024;
