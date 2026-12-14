@@ -14266,8 +14266,8 @@ ModifyIndexNode* CreateIndexNode::store(thread_db* tdbb, MemoryPool& p, jrd_tra*
 
 			if (!VREL.RDB$FOREIGN_SERVER_NAME.NULL)
 			{
-				// msg 341: "attempt to index a foreign table"
-				status_exception::raise(Arg::PrivateDyn(336));
+				// msg 340: "attempt to index a foreign table"
+				status_exception::raise(Arg::PrivateDyn(340));
 			}
 		}
 		END_FOR
