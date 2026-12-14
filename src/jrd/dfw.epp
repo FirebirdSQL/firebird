@@ -487,25 +487,6 @@ static ISC_STATUS getErrorCodeByObjectType(int obj_type)
 	return err_code;
 }
 
-static ISC_STATUS getErrorNotFound(int obj_type)
-{
-	ISC_STATUS err_code = 0;
-
-	switch (obj_type)
-	{
-	case obj_procedure:
-		err_code = isc_dyn_proc_not_found;
-		break;
-	case obj_udf:
-		err_code = isc_dyn_func_not_found;
-		break;
-	default:
-		fb_assert(false);
-	}
-
-	return err_code;
-}
-
 static void raiseDatabaseInUseError(bool timeout)
 {
 	if (timeout)
