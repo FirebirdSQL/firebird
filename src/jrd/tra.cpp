@@ -66,6 +66,7 @@
 #include "../common/utils_proto.h"
 #include "../lock/lock_proto.h"
 #include "../dsql/dsql.h"
+#include "../dsql/DsqlStatementCache.h"
 #include "../dsql/dsql_proto.h"
 #include "../common/StatusArg.h"
 #include "../jrd/replication/Publisher.h"
@@ -92,6 +93,7 @@ static TraNumber bump_transaction_id(thread_db*, WIN*);
 #else
 static header_page* bump_transaction_id(thread_db*, WIN*, bool);
 #endif
+static void cleanup_poisoned(thread_db* tdbb, jrd_tra* transaction, TraNumber poisonNumber);
 static void retain_context(thread_db* tdbb, jrd_tra* transaction, bool commit, int state);
 static void expand_view_lock(thread_db* tdbb, jrd_tra*, jrd_rel*, UCHAR lock_type,
 	const char* option_name, RelationLockTypeMap& lockmap, const int level);
@@ -530,7 +532,10 @@ void TRA_commit(thread_db* tdbb, jrd_tra* transaction, const bool retaining_flag
 
 	if (retaining_flag)
 	{
+		// See TRA_rollback(): retain_context() gives the transaction a new number
+		const TraNumber oldNumber = transaction->tra_number;
 		retain_context(tdbb, transaction, true, tra_committed);
+		cleanup_poisoned(tdbb, transaction, oldNumber);
 		trace.finish(ITracePlugin::RESULT_SUCCESS);
 		return;
 	}
@@ -539,6 +544,10 @@ void TRA_commit(thread_db* tdbb, jrd_tra* transaction, const bool retaining_flag
 
 	REPL_trans_commit(tdbb, transaction);
 	TRA_set_state(tdbb, transaction, transaction->tra_number, tra_committed);
+
+	// A poisoned transaction can still commit: TRA_prepare() does not release user savepoints,
+	// so ROLLBACK TO SAVEPOINT after failed prepare() removes the failed deferred work
+	cleanup_poisoned(tdbb, transaction, transaction->tra_number);
 
 	// Perform any post commit work
 
@@ -1546,7 +1555,11 @@ void TRA_rollback(thread_db* tdbb, jrd_tra* transaction, const bool retaining_fl
 
 	if (retaining_flag)
 	{
+		// Changes of the failed DDL are undone, cleanup must not wait for the final ROLLBACK.
+		// retain_context() gives the transaction a new number, so the old one is passed explicitly.
+		const TraNumber oldNumber = transaction->tra_number;
 		retain_context(tdbb, transaction, false, state);
+		cleanup_poisoned(tdbb, transaction, oldNumber);
 		trace.finish(ITracePlugin::RESULT_SUCCESS);
 		return;
 	}
@@ -1554,71 +1567,7 @@ void TRA_rollback(thread_db* tdbb, jrd_tra* transaction, const bool retaining_fl
 	REPL_trans_rollback(tdbb, transaction);
 	TRA_set_state(tdbb, transaction, transaction->tra_number, state);
 
-	auto poisonNumber = transaction->tra_flags & TRA_poisoned ? transaction->tra_number : 0;
-	if (poisonNumber)
-	{
-		// User requests should be released by user himself,
-		// but what about procedures & functions - cleanup them now.
-
-		// Collect poisoned relations
-		HalfStaticArray<jrd_rel*, 8> poisonedRelations;
-
-		auto* attachment = tdbb->getAttachment();
-		auto relations = attachment->att_relations;
-		auto* ptr = relations->begin();
-		for (const auto end = relations->end(); ptr < end; ++ptr)
-		{
-			auto* rel = *ptr;
-			if (!rel)
-				continue;
-
-			if (rel->rel_bad_tran == poisonNumber)
-			{
-				rel->rel_bad_tran = MAX_TRA_NUMBER;
-				poisonedRelations.push(rel);
-			}
-		}
-
-		// Cleanup statements using them
-		for (auto* rel : poisonedRelations)
-		{
-			for (auto* stmt : attachment->att_statements)
-			{
-				bool found = false;
-				for (auto& resource : stmt->resources)
-				{
-					if (resource.rsc_type == Resource::rsc_relation &&
-						resource.rsc_rel == rel)
-					{
-						found = true;
-						break;
-					}
-				}
-
-				if (found)
-				{
-					if (stmt->flags & Statement::FLAG_INTERNAL)
-						continue;
-
-					const Routine* routine = stmt->procedure;
-					if (!routine)
-						routine = stmt->function;
-
-					if (routine && !(routine->flags & Routine::FLAG_OBSOLETE))
-					{
-						// Make it be reloaded next time
-						Routine* r = const_cast<Routine*>(routine);
-						if (r->existenceLock)
-						{
-							LCK_release(tdbb, r->existenceLock);
-							r->existenceLock = nullptr;
-						}
-						r->flags |= Routine::FLAG_OBSOLETE;
-					}
-				}
-			}
-		}
-	}
+	cleanup_poisoned(tdbb, transaction, transaction->tra_number);
 
 	TRA_release_transaction(tdbb, transaction, &trace);
 }
@@ -2662,6 +2611,183 @@ static void restart_requests(thread_db* tdbb, jrd_tra* trans)
 	}
 }
 
+
+
+static bool statement_stopped(const Statement* statement)
+{
+	if (statement->flags & Statement::FLAG_STOP)
+		return true;
+
+	for (const auto* subStatement : statement->subStatements)
+	{
+		if (statement_stopped(subStatement))
+			return true;
+	}
+
+	return false;
+}
+
+
+static bool uses_poisoned_relation(const Statement* statement)
+{
+	for (const auto& resource : statement->resources)
+	{
+		if (resource.rsc_type == Resource::rsc_relation && resource.rsc_rel &&
+			resource.rsc_rel->rel_bad_tran != MAX_TRA_NUMBER)
+		{
+			return true;
+		}
+	}
+
+	for (const auto* subStatement : statement->subStatements)
+	{
+		if (uses_poisoned_relation(subStatement))
+			return true;
+	}
+
+	return false;
+}
+
+
+static void release_stopped_triggers(thread_db* tdbb, TrigVector* vector)
+{
+	if (!vector)
+		return;
+
+	// Trigger::release() does nothing when the trigger is being executed.
+	// A trigger that uses a relation still poisoned by another transaction stays stopped
+	// until that transaction is rolled back: compiled again now, it would not be stopped.
+	for (auto& trigger : *vector)
+	{
+		if (trigger.statement && statement_stopped(trigger.statement) &&
+			!uses_poisoned_relation(trigger.statement))
+		{
+			trigger.release(tdbb);
+		}
+	}
+}
+
+
+static void cleanup_poisoned(thread_db* tdbb, jrd_tra* transaction, TraNumber poisonNumber)
+{
+/**************************************
+ *
+ *	c l e a n u p _ p o i s o n e d
+ *
+ **************************************
+ *
+ * Functional description
+ *	End (rollback or commit) of a transaction whose deferred work failed:
+ *	unmark relations poisoned by it and make objects whose compiled statements
+ *	were stopped in make_version() be compiled again on the next use.
+ *
+ **************************************/
+	if (!(transaction->tra_flags & TRA_poisoned))
+		return;
+
+	transaction->tra_flags &= ~TRA_poisoned;
+
+	// User requests should be released by user himself,
+	// but what about procedures, functions & triggers - cleanup them now.
+
+	// Collect poisoned relations
+	HalfStaticArray<jrd_rel*, 8> poisonedRelations;
+
+	auto* attachment = tdbb->getAttachment();
+	auto relations = attachment->att_relations;
+	auto* ptr = relations->begin();
+	for (const auto end = relations->end(); ptr < end; ++ptr)
+	{
+		auto* rel = *ptr;
+		if (!rel)
+			continue;
+
+		if (rel->rel_bad_tran == poisonNumber)
+		{
+			rel->rel_bad_tran = MAX_TRA_NUMBER;
+			poisonedRelations.push(rel);
+		}
+	}
+
+	// Cleanup statements using them
+	for (auto* rel : poisonedRelations)
+	{
+		for (auto* stmt : attachment->att_statements)
+		{
+			bool found = false;
+			for (auto& resource : stmt->resources)
+			{
+				if (resource.rsc_type == Resource::rsc_relation &&
+					resource.rsc_rel == rel)
+				{
+					found = true;
+					break;
+				}
+			}
+
+			if (found)
+			{
+				if (stmt->flags & Statement::FLAG_INTERNAL)
+					continue;
+
+				// Statement of a local subroutine points to the subroutine itself,
+				// the routine to be reloaded is the owner of the top level statement
+				const Statement* root = stmt;
+				while (root->parentStatement)
+					root = root->parentStatement;
+
+				const Routine* routine = root->procedure;
+				if (!routine)
+					routine = root->function;
+
+				if (routine && !(routine->flags & Routine::FLAG_OBSOLETE))
+				{
+					// Make it be reloaded next time
+					Routine* r = const_cast<Routine*>(routine);
+					if (r->existenceLock)
+					{
+						LCK_release(tdbb, r->existenceLock);
+						r->existenceLock = nullptr;
+					}
+					// Reload rescans the routine: FLAG_SCANNED together with FLAG_BEING_SCANNED
+					// breaks the scan of a recursive routine (assertion in MET_procedure())
+					r->flags |= Routine::FLAG_OBSOLETE;
+					r->flags &= ~Routine::FLAG_SCANNED;
+				}
+			}
+		}
+	}
+
+	if (poisonedRelations.isEmpty())
+		return;
+
+	// Cached DSQL statements may hold stopped statements or the routines marked
+	// obsolete above. The cache and the poisoned metadata belong to this attachment only.
+	if (attachment->att_dsql_instance)
+		attachment->att_dsql_instance->dbb_statement_cache->purge(tdbb, false);
+
+	// Triggers (database, DDL and table ones, including triggers of other relations)
+	// with stopped statements are compiled again when fired next time
+	for (unsigned i = 0; i < DB_TRIGGER_MAX; i++)
+		release_stopped_triggers(tdbb, attachment->att_triggers[i]);
+
+	release_stopped_triggers(tdbb, attachment->att_ddl_triggers);
+
+	relations = attachment->att_relations;
+	for (ptr = relations->begin(); ptr < relations->end(); ++ptr)
+	{
+		auto* rel = *ptr;
+		if (!rel)
+			continue;
+
+		release_stopped_triggers(tdbb, rel->rel_pre_store);
+		release_stopped_triggers(tdbb, rel->rel_post_store);
+		release_stopped_triggers(tdbb, rel->rel_pre_erase);
+		release_stopped_triggers(tdbb, rel->rel_post_erase);
+		release_stopped_triggers(tdbb, rel->rel_pre_modify);
+		release_stopped_triggers(tdbb, rel->rel_post_modify);
+	}
+}
 
 static void retain_context(thread_db* tdbb, jrd_tra* transaction, bool commit, int state)
 {
