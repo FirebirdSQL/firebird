@@ -17207,10 +17207,10 @@ void DropForeignServerNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 		executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_BEFORE,
 			DDL_TRIGGER_DROP_FOREIGN_SERVER, qualifiedName, {});
 
-		ERASE FSERV;
-
 		if (!FSERV.RDB$SECURITY_CLASS.NULL)
 			deleteSecurityClass(tdbb, transaction, FSERV.RDB$SECURITY_CLASS);
+
+		ERASE FSERV;
 
 		found = true;
 	}
