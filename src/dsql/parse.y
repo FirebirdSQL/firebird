@@ -2739,7 +2739,7 @@ foreign_table_clause
 			{
 				$<createRelationNode>$ = newNode<CreateForeignRelationNode>($1);
 			}
-		'(' foreign_table_elements($2) ')' SERVER valid_symbol_name
+		'(' foreign_table_elements($2) ')' SERVER symbol_foreign_server_name
 			{
 				$$ = $2;
 				$$->foreignServer = *$7;
