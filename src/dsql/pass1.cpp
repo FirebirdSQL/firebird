@@ -238,7 +238,8 @@ FieldFinder::FieldFinder(MemoryPool& pool, USHORT aCheckScopeLevel, FieldMatchTy
 	: PermanentStorage(pool),
 	  checkScopeLevel(aCheckScopeLevel),
 	  matchType(aMatchType),
-	  field(false)
+	  field(false),
+	  ignoreSubSelects(false)
 {
 }
 
@@ -646,6 +647,10 @@ dsql_ctx* PASS1_make_context(DsqlCompilerScratch* dsqlScratch, RecordSourceNode*
 
 		fb_assert(tableValueFunctionContext);
 		tableValueFunctionContext->outputField = tableValueFunctionNode->makeField(dsqlScratch);
+
+		// Default column name is the function name, needed even if the column is not referenced.
+		if (tableValueFunctionContext->outputField->fld_name.isEmpty())
+			tableValueFunctionContext->outputField->fld_name = tableValueFunctionContext->funName;
 
 		context->ctx_proc_inputs = tableValueFunctionNode->inputList;
 	}
@@ -1883,6 +1888,8 @@ RecordSourceNode* PASS1_relation(DsqlCompilerScratch* dsqlScratch, RecordSourceN
 static RseNode* pass1_rse(DsqlCompilerScratch* dsqlScratch, RecordSourceNode* input,
 	ValueListNode* order, RowsClause* rows, bool updateLock, bool skipLocked, USHORT flags)
 {
+	fb_utils::checkThreadStackDepth();
+
 	ObjectsArray<QualifiedName> save_alias;
 	RseNode* rseNode = nodeAs<RseNode>(input);
 	const bool isRecursive = rseNode && (rseNode->dsqlFlags & RecordSourceNode::DFLAG_RECURSIVE);
@@ -2956,15 +2963,32 @@ static void pass1_union_auto_cast(DsqlCompilerScratch* dsqlScratch, ExprNode* in
 					// the necessary nodes.
 					castNode->setDsqlDesc(desc);
 
-					if ((aliasNode = nodeAs<DsqlAliasNode>(select_item)))
+					// Don't modify the select_item in place, as the original node may be
+					// shared by several select items (e.g. a recursive CTE column
+					// referenced more than once) and must stay intact. Create a shallow
+					// copy of the wrapper and attach the cast to it.
+					// NB: dsqlPass() must not be used for copying here. The underlying
+					// value is already resolved, so passing it again would re-resolve
+					// fields (and rdb$db_key) in the current, wrong scope.
+
+					if (auto orgAliasNode = nodeAs<DsqlAliasNode>(select_item))
 					{
+						aliasNode = FB_NEW_POOL(*tdbb->getDefaultPool()) DsqlAliasNode(
+							*tdbb->getDefaultPool(), orgAliasNode->name, NULL);
+						aliasNode->implicitJoin = orgAliasNode->implicitJoin;
 						aliasNode->value = castNode;
 						aliasNode->setDsqlDesc(desc);
+						list->items[position] = aliasNode;
 					}
-					else if ((derivedField = nodeAs<DerivedFieldNode>(select_item)))
+					else if (auto orgDerivedField = nodeAs<DerivedFieldNode>(select_item))
 					{
+						derivedField = FB_NEW_POOL(*tdbb->getDefaultPool()) DerivedFieldNode(
+							*tdbb->getDefaultPool(), orgDerivedField->name,
+							orgDerivedField->scope, NULL);
+						derivedField->context = orgDerivedField->context;
 						derivedField->value = castNode;
 						derivedField->setDsqlDesc(desc);
+						list->items[position] = derivedField;
 					}
 					else
 					{

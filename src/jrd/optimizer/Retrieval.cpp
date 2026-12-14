@@ -390,7 +390,7 @@ InversionCandidate* Retrieval::getInversion()
 			invCandidate->cost += navigationCandidate->cost;
 
 		// Add the records retrieval cost to the priorly calculated index scan cost
-		invCandidate->cost += cardinality * invCandidate->selectivity;
+		invCandidate->cost += cardinality * invCandidate->matchSelectivity;
 	}
 
 	// Add the streams where this stream is depending on

@@ -44,6 +44,21 @@ RoutinePermanent::RoutinePermanent(thread_db* tdbb, MemoryPool& p, MetaId metaId
 { }
 
 
+Routine::~Routine()
+{
+	// Parameter blocks are allocated in the pool of the routine, so they are
+	// released here. The message formats are released by their AutoPtr members.
+
+	for (auto& parameter : inputFields)
+		delete parameter.getObject();
+	inputFields.clear();
+
+	for (auto& parameter : outputFields)
+		delete parameter.getObject();
+	outputFields.clear();
+}
+
+
 // Create a MsgMetadata from a parameters array.
 MsgMetadata* Routine::createMetadata(const Array<NestConst<Parameter> >& parameters, bool isExtern)
 {
@@ -177,7 +192,7 @@ void Routine::parseBlr(thread_db* tdbb, CompilerScratch* csb, const bid* blob_id
 void Routine::parseMessages(thread_db* tdbb, CompilerScratch* csb, BlrReader blrReader)
 {
 	if (blrReader.getLength() < 2)
-		status_exception::raise(Arg::Gds(isc_metadata_corrupt));
+		PAR_error(csb, Arg::Gds(isc_metadata_corrupt));
 
 	csb->csb_schema = getName().schema;
 	csb->csb_blr_reader = blrReader;
@@ -185,13 +200,19 @@ void Routine::parseMessages(thread_db* tdbb, CompilerScratch* csb, BlrReader blr
 	PAR_getBlrVersionAndFlags(csb);
 
 	if (csb->csb_blr_reader.getByte() != blr_begin)
-		status_exception::raise(Arg::Gds(isc_metadata_corrupt));
+		PAR_error(csb, Arg::Gds(isc_metadata_corrupt));
 
 	while (csb->csb_blr_reader.getByte() == blr_message)
 	{
 		const USHORT msgNumber = csb->csb_blr_reader.getByte();
 		const USHORT count = csb->csb_blr_reader.getWord();
-		Format* format = Format::newFormat(*tdbb->getDefaultPool(), count);
+
+		// The format has to live as long as the routine, not as long as the pool
+		// the routine is compiled in: a sub-routine is parsed in a scratch pool
+		// of its own, while the routine itself is allocated in the pool it
+		// belongs to.
+
+		Format* format = Format::newFormat(getPermanent()->getPool(), count);
 
 		USHORT padField;
 		const bool shouldPad = csb->csb_message_pad.get(msgNumber, padField);

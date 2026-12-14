@@ -1622,6 +1622,8 @@ StmtNode* PAR_parse_stmt(thread_db* tdbb, CompilerScratch* csb)
 // Parse a BLR node.
 DmlNode* PAR_parse_node(thread_db* tdbb, CompilerScratch* csb)
 {
+	fb_utils::checkThreadStackDepth();
+
 	SET_TDBB(tdbb);
 
 	const ULONG blrOffset = csb->csb_blr_reader.getOffset();
@@ -1762,7 +1764,14 @@ static void setNodeLineColumn(CompilerScratch* csb, DmlNode* node, ULONG blrOffs
 		if (node->getKind() == DmlNode::KIND_STATEMENT)
 		{
 			const auto stmt = static_cast<StmtNode*>(node);
-			stmt->hasLineColumn = true;
+			stmt->flags |= StmtNode::FLAG_LINE_COLUMN;
+
+			// Statements past the limit share the last slot, which merges their line counters.
+			stmt->profileSlot = MIN(csb->csb_profile_slots, StmtNode::MAX_PROFILE_SLOT);
+
+			if (csb->csb_profile_slots < StmtNode::MAX_PROFILE_SLOT)
+				++csb->csb_profile_slots;
+
 			propagateNodeLineColumn(stmt);
 		}
 	}
@@ -1775,12 +1784,13 @@ static void propagateNodeLineColumn(StmtNode* wrapper)
 {
 	const auto inherit = [wrapper](StmtNode* child)
 	{
-		if (!child || child->hasLineColumn)
+		if (!child || (child->flags & StmtNode::FLAG_LINE_COLUMN))
 			return;
 
 		child->line = wrapper->line;
 		child->column = wrapper->column;
-		child->hasLineColumn = true;
+		child->profileSlot = wrapper->profileSlot;
+		child->flags |= StmtNode::FLAG_LINE_COLUMN;
 
 		propagateNodeLineColumn(child);
 	};
