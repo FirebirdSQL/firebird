@@ -3504,7 +3504,6 @@ jrd_prc* MET_procedure(thread_db* tdbb, USHORT id, bool noscan, USHORT flags)
 	if (procedure && !(procedure->flags & Routine::FLAG_OBSOLETE))
 	{
 		// Make sure PRC_being_scanned and PRC_scanned are not set at the same time
-
 		fb_assert(!(procedure->flags & Routine::FLAG_BEING_SCANNED) ||
 			!(procedure->flags & Routine::FLAG_SCANNED));
 
@@ -3544,7 +3543,7 @@ jrd_prc* MET_procedure(thread_db* tdbb, USHORT id, bool noscan, USHORT flags)
 	try {
 
 	procedure->flags |= (Routine::FLAG_BEING_SCANNED | flags);
-	procedure->flags &= ~(Routine::FLAG_OBSOLETE | Routine::FLAG_CLEARED);
+	procedure->flags &= ~(Routine::FLAG_OBSOLETE | Routine::FLAG_CLEARED | Routine::FLAG_SCANNED);
 
 	procedure->setId(id);
 	attachment->att_procedures[id] = procedure;
