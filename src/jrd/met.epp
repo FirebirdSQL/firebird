@@ -6054,7 +6054,7 @@ void MET_load_table_options(thread_db* tdbb, jrd_rel* relation)
 
 				FOR(REQUEST_HANDLE request)
 					FTFOPT IN RDB$FOREIGN_TABLE_FIELD_OPTIONS
-					WITH FTFOPT.RDB$SCHEMA_NAME EQ relation->getName().schema.c_str()AND
+					WITH FTFOPT.RDB$SCHEMA_NAME EQ relation->getName().schema.c_str() AND
 						FTFOPT.RDB$TABLE_NAME EQ relation->getName().object.c_str() AND
 						FTFOPT.RDB$FIELD_NAME EQ field->fld_name.c_str()
 				{
