@@ -17196,8 +17196,6 @@ void DropForeignServerNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 	bool found = false;
 	QualifiedName qualifiedName(name);
 
-	dropOptions(tdbb, transaction, name);
-
 	AutoCacheRequest requestHandle(tdbb, drq_drop_f_server, DYN_REQUESTS);
 
 	FOR (REQUEST_HANDLE requestHandle TRANSACTION_HANDLE transaction)
@@ -17206,6 +17204,8 @@ void DropForeignServerNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 	{
 		executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_BEFORE,
 			DDL_TRIGGER_DROP_FOREIGN_SERVER, qualifiedName, {});
+
+		dropOptions(tdbb, transaction, name);
 
 		if (!FSERV.RDB$SECURITY_CLASS.NULL)
 			deleteSecurityClass(tdbb, transaction, FSERV.RDB$SECURITY_CLASS);
@@ -17485,12 +17485,7 @@ void UserMappingNode::executeDrop(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 
 	// User mapping to external servers by MED specification does not have a name,
 	// make a unique name from the user and server.
-	const QualifiedName name(getUniqueName());
-
-	executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_BEFORE, DDL_TRIGGER_DROP_USER_MAPPING,
-		name, {});
-
-	dropOptions(tdbb, transaction, user, server);
+	const QualifiedName name(getUniqueName(user, server));
 
 	AutoCacheRequest requestHandle(tdbb, drq_drop_u_mapping, DYN_REQUESTS);
 
@@ -17499,6 +17494,11 @@ void UserMappingNode::executeDrop(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 		WITH FUM.RDB$USER EQ user.c_str() AND
 		FUM.RDB$FOREIGN_SERVER_NAME EQ server.c_str()
 	{
+		executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_BEFORE, DDL_TRIGGER_DROP_USER_MAPPING,
+			name, {});
+
+		dropOptions(tdbb, transaction, user, server);
+
 		ERASE FUM;
 
 		found = true;
@@ -17508,7 +17508,7 @@ void UserMappingNode::executeDrop(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 	if (found)
 	{
 	 	executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_AFTER, DDL_TRIGGER_DROP_USER_MAPPING,
-			QualifiedName(user), {});
+			name, {});
 	}
 
 	if (!found && !silent)
