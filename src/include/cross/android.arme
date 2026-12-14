@@ -317,6 +317,12 @@
 /* Define to 1 if you have the `pthread_rwlockattr_setkind' function. */
 /* #undef HAVE_PTHREAD_RWLOCKATTR_SETKIND */
 
+/* Define to 1 if you have the `pthread_attr_getstack' function. */
+#define HAVE_PTHREAD_ATTR_GETSTACK 1
+
+/* Define to 1 if you have the `pthread_getattr_np' function. */
+#define HAVE_PTHREAD_GETATTR_NP 1
+
 /* Define to 1 if you have the <pwd.h> header file. */
 #define HAVE_PWD_H 1
 
