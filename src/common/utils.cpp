@@ -1727,7 +1727,7 @@ static StackBounds getStackBounds()
 	const StackSize high = reinterpret_cast<StackSize>(tib->StackBase);
 
 	// Query a byte inside the stack reservation (StackBase is exclusive).
-	MEMORY_BASIC_INFORMATION info{};
+	MEMORY_BASIC_INFORMATION info = {0};
 	if (!VirtualQuery(reinterpret_cast<const void*>(high - 1), &info, sizeof(info)))
 	{
 		fb_assert(false);
