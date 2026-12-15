@@ -5336,6 +5336,13 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 
 		case op_cancel:
 			cancel_operation(port, receive->p_cancel_op.p_co_kind);
+			// op_cancel has no response. A response deferred before it
+			// (see execute_statement) would stay in the output buffer,
+			// and the client would wait for it. Send op_dummy, as case
+			// op_dummy does, to flush it; INET clients skip op_dummy.
+			// It is sent even when nothing is deferred.
+			sendL->p_operation = op_dummy;
+			port->send(sendL);
 			break;
 
 		case op_ping:
