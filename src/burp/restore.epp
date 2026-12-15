@@ -11914,8 +11914,8 @@ bool WriteRelationMeta::prepareBatch(BurpGlobals* tdgbl)
 		if (fbStatus->hasData())
 			general_on_error();
 
-		// Check for identity column
-		SSHORT identity_type = -1;
+		// Check for GENERATED ALWAYS identity column (a table may have many identity columns)
+		bool hasAlwaysIdentity = false;
 
 		RCRD_OFFSET offset = 0;
 		count = 0;
@@ -11976,14 +11976,14 @@ bool WriteRelationMeta::prepareBatch(BurpGlobals* tdgbl)
 
 			field->fld_parameter = count++;
 
-			if (field->fld_identity_type >= 0)
-				identity_type = field->fld_identity_type;
+			if (field->fld_identity_type == IDENT_TYPE_ALWAYS)
+				hasAlwaysIdentity = true;
 		}
 
 		fb_assert(m_sqlStatement.end()[-2] == ',');
 		m_sqlStatement.end()[-2] = ')';
 
-		if (identity_type == IDENT_TYPE_ALWAYS)
+		if (hasAlwaysIdentity)
 			m_sqlStatement += "overriding system value ";
 
 		m_batchMeta.assignRefNoIncr(builder->getMetadata(&tdgbl->throwStatus));
@@ -12062,8 +12062,8 @@ void WriteRelationMeta::prepareRequest(BurpGlobals* tdgbl)
 	// Let's reset count.
 	count = 0;
 
-	// Check for identity column
-	SSHORT identity_type = -1;
+	// Check for GENERATED ALWAYS identity column (a table may have many identity columns)
+	bool hasAlwaysIdentity = false;
 
 	for (field = m_relation->rel_fields; field; field = field->fld_next)
 	{
@@ -12161,8 +12161,8 @@ void WriteRelationMeta::prepareRequest(BurpGlobals* tdgbl)
 		field->fld_parameter = count++;
 		offset += length;
 
-		if (field->fld_identity_type >= 0)
-			identity_type = field->fld_identity_type;
+		if (field->fld_identity_type == IDENT_TYPE_ALWAYS)
+			hasAlwaysIdentity = true;
 	}
 
 	// Build fields for null flags
@@ -12185,7 +12185,7 @@ void WriteRelationMeta::prepareRequest(BurpGlobals* tdgbl)
 	add_byte(blr, blr_loop);
 	add_byte(blr, blr_receive);
 	add_byte(blr, 0);
-	if (identity_type == IDENT_TYPE_ALWAYS)
+	if (hasAlwaysIdentity)
 	{
 		add_byte(blr, blr_store3);
 		add_byte(blr, blr_store_override_system);
@@ -12227,7 +12227,7 @@ void WriteRelationMeta::prepareRequest(BurpGlobals* tdgbl)
 	}
 
 	add_byte(blr, blr_end);
-	if (identity_type == IDENT_TYPE_ALWAYS)
+	if (hasAlwaysIdentity)
 		add_byte(blr, blr_null);
 	add_byte(blr, blr_end);
 	add_byte(blr, blr_eoc);
