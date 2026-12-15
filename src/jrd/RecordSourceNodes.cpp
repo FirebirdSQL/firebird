@@ -386,12 +386,6 @@ SortNode* SortNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 	return this;
 }
 
-void SortNode::collectStreams(SortedStreamList& streamList) const
-{
-	for (const NestConst<ValueExprNode>* i = expressions.begin(); i != expressions.end(); ++i)
-		(*i)->collectStreams(streamList);
-}
-
 bool SortNode::containsStream(StreamType stream, bool only) const
 {
 	SortedStreamList nodeStreams;
