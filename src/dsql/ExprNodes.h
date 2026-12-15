@@ -2225,6 +2225,8 @@ public:
 
 	bool deterministic(thread_db* tdbb) const override;
 	bool constant() const override;
+	bool possiblyUnknown() const override;
+	bool ignoreNulls(const StreamList& streams) const override;
 
 	void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc) override;
 	ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override;
