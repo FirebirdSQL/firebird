@@ -40,13 +40,13 @@ void	PIO_close(Jrd::jrd_file*);
 Jrd::jrd_file*	PIO_create(Jrd::thread_db*, const Firebird::PathName&,
 							const bool, const bool);
 bool	PIO_expand(const TEXT*, USHORT, TEXT*, FB_SIZE_T);
-bool	PIO_fast_extension_is_supported(const Jrd::jrd_file& file) noexcept;
+bool	PIO_reservation_is_supported(const Jrd::jrd_file& file) noexcept;
 bool	PIO_extend(Jrd::thread_db* tdbb, Jrd::jrd_file* file, ULONG extPages, USHORT pageSize);
 void	PIO_flush(Jrd::thread_db*, Jrd::jrd_file*);
 void	PIO_force_write(Jrd::jrd_file*, const bool);
 ULONG	PIO_get_number_of_pages(const Jrd::jrd_file*, const USHORT);
 bool	PIO_header(Jrd::thread_db*, UCHAR*, unsigned);
-USHORT	PIO_init_data(Jrd::thread_db* tdbb, Jrd::jrd_file* file, Jrd::FbStatusVector* status_vector, ULONG startPage, USHORT initPages);
+ULONG	PIO_init_data(Jrd::thread_db* tdbb, Jrd::jrd_file* file, Jrd::FbStatusVector* status_vector, ULONG startPage, ULONG initPages);
 Jrd::jrd_file*	PIO_open(Jrd::thread_db*, const Firebird::PathName&,
 						 const Firebird::PathName&);
 bool	PIO_read(Jrd::thread_db*, Jrd::jrd_file*, Jrd::BufferDesc*, Ods::pag*, Jrd::FbStatusVector*);
@@ -68,6 +68,13 @@ inline bool PIO_on_raw_device(const Firebird::PathName&)
 #endif
 bool	PIO_write(Jrd::thread_db*, Jrd::jrd_file*, Jrd::BufferDesc*, Ods::pag*, Jrd::FbStatusVector*);
 bool	PIO_file_exists(const Firebird::PathName&);
+
+enum class EXTENSION_STRATEGY
+{
+	RESERVATION_ONLY,           // Unwritten extents
+	RESERVATION_WITH_EXTENSION, // Written extents
+};
+EXTENSION_STRATEGY PIO_get_extension_strategy(const Jrd::jrd_file& file) noexcept;
 
 #endif // JRD_PIO_PROTO_H
 

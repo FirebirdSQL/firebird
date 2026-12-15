@@ -215,9 +215,20 @@ bool PIO_expand(const TEXT* file_name, USHORT file_length, TEXT* expanded_name, 
 }
 
 
-bool PIO_fast_extension_is_supported(const Jrd::jrd_file& file) noexcept
+bool PIO_reservation_is_supported(const Jrd::jrd_file& file) noexcept
 {
 	return true;
+}
+
+
+EXTENSION_STRATEGY PIO_get_extension_strategy(const Jrd::jrd_file& /*file*/) noexcept
+{
+	// Writing a page beyond the VDL (Valid Data Length) may cause NTFS to call
+	// `NtfsZeroData` to zero fill the gap between the VDL and the start of the page.
+	// Prefer reservation with extension, as it performed better in all
+	// tested cases.
+	// We may need to investigate this behavior further and deeper if we want to change this strategy.
+	return EXTENSION_STRATEGY::RESERVATION_WITH_EXTENSION;
 }
 
 
@@ -381,8 +392,8 @@ bool PIO_header(thread_db* tdbb, UCHAR* address, unsigned length)
 static Firebird::InitInstance<ZeroBuffer> zeros;
 
 
-USHORT PIO_init_data(thread_db* tdbb, jrd_file* file, FbStatusVector* status_vector,
-					 ULONG startPage, USHORT initPages)
+ULONG PIO_init_data(thread_db* tdbb, jrd_file* file, FbStatusVector* status_vector,
+					 ULONG startPage, ULONG initPages)
 {
 /**************************************
  *
@@ -414,7 +425,7 @@ USHORT PIO_init_data(thread_db* tdbb, jrd_file* file, FbStatusVector* status_vec
 	if (startPage < 8)
 		return 0;
 
-	USHORT leftPages = initPages;
+	ULONG leftPages = initPages;
 	const ULONG initBy = MIN(MAX_ULONG - startPage, leftPages);
 	if (initBy < leftPages)
 		leftPages = initBy;

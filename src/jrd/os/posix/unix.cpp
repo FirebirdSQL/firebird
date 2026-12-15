@@ -299,13 +299,25 @@ bool PIO_expand(const TEXT* file_name, USHORT file_length, TEXT* expanded_name, 
 }
 
 
-bool PIO_fast_extension_is_supported(const Jrd::jrd_file& file) noexcept
+bool PIO_reservation_is_supported(const Jrd::jrd_file& file) noexcept
 {
 #if defined(HAVE_LINUX_FALLOC_H) && defined(HAVE_FALLOCATE)
-	return !(file.fil_flags & FIL_no_fast_extend);
+	return !(file.fil_flags & FIL_no_reservation_stage);
 #else
 	return false;
 #endif
+}
+
+
+EXTENSION_STRATEGY PIO_get_extension_strategy(const Jrd::jrd_file& file) noexcept
+{
+	const bool dsync = file.fil_flags & FIL_force_write;
+	const bool direct = file.fil_flags & FIL_no_fs_cache;
+
+	if (!dsync && !direct)
+		return EXTENSION_STRATEGY::RESERVATION_ONLY;
+
+	return EXTENSION_STRATEGY::RESERVATION_WITH_EXTENSION;
 }
 
 
@@ -327,7 +339,7 @@ bool PIO_extend(thread_db* tdbb, jrd_file* file, const ULONG extPages, const USH
 
 	EngineCheckout cout(tdbb, FB_FUNCTION, EngineCheckout::UNNECESSARY);
 
-	if (!PIO_fast_extension_is_supported(*file))
+	if (!PIO_reservation_is_supported(*file))
 		return false;
 
 	const ULONG filePages = PIO_get_number_of_pages(file, pageSize);
@@ -350,7 +362,7 @@ bool PIO_extend(thread_db* tdbb, jrd_file* file, const ULONG extPages, const USH
 		if (err != EOPNOTSUPP && err != ENOSYS)
 			unix_error("fallocate", file, isc_io_write_err);
 
-		file->fil_flags |= FIL_no_fast_extend;
+		file->fil_flags |= FIL_no_reservation_stage;
 		return false;
 	}
 
@@ -365,7 +377,7 @@ bool PIO_extend(thread_db* tdbb, jrd_file* file, const ULONG extPages, const USH
 
 	return true;
 #else
-	file->fil_flags |= FIL_no_fast_extend;
+	file->fil_flags |= FIL_no_reservation_stage;
 	return false;
 #endif // fallocate present
 }
@@ -582,8 +594,8 @@ bool PIO_header(thread_db* tdbb, UCHAR* address, unsigned length)
 static Firebird::InitInstance<ZeroBuffer> zeros;
 
 
-USHORT PIO_init_data(thread_db* tdbb, jrd_file* file, FbStatusVector* status_vector,
-					 ULONG startPage, USHORT initPages)
+ULONG PIO_init_data(thread_db* tdbb, jrd_file* file, FbStatusVector* status_vector,
+					 ULONG startPage, ULONG initPages)
 {
 /**************************************
  *
@@ -609,13 +621,10 @@ USHORT PIO_init_data(thread_db* tdbb, jrd_file* file, FbStatusVector* status_vec
 
 	EngineCheckout cout(tdbb, FB_FUNCTION, EngineCheckout::UNNECESSARY);
 
-	if (!seek_file(file, &bdb, &offset, status_vector))
-		return 0;
-
 	if (startPage < 8)
 		return 0;
 
-	USHORT leftPages = initPages;
+	ULONG leftPages = initPages;
 	const ULONG initBy = MIN(MAX_ULONG - startPage, leftPages);
 	if (initBy < leftPages)
 		leftPages = initBy;
@@ -630,18 +639,33 @@ USHORT PIO_init_data(thread_db* tdbb, jrd_file* file, FbStatusVector* status_vec
 		SLONG to_write = write_pages * dbb->dbb_page_size;
 		SINT64 written;
 
+		if (!seek_file(file, &bdb, &offset, status_vector))
+			return (initPages - leftPages);
+
 		for (int r = 0; r < IO_RETRY; r++)
 		{
-			if (!seek_file(file, &bdb, &offset, status_vector))
-				return (initPages - leftPages);
-
 			if ((written = os_utils::pwrite(file->fil_desc, zero_buff, to_write, LSEEK_OFFSET_CAST offset)) == to_write)
 				break;
 
-			if (written < 0 && !SYSCALL_INTERRUPTED(errno))
+			if (written < 0)
 			{
+				if (!SYSCALL_INTERRUPTED(errno))
+				{
+					unix_error("write", file, isc_io_write_err, status_vector);
+					return (initPages - leftPages);
+				}
+			}
+			else if (written < to_write)
+			{
+				// From docs:
+				// > If a write() requests that more bytes be written than there is room for
+				// > (for example, the process' file size limit or the physical end of a medium),
+				// > only as many bytes as there is room for shall be written.
+				// It means we exceeded the maximum allowed file size, set the error and return
+				// how many pages are available.
+				errno = EFBIG;
 				unix_error("write", file, isc_io_write_err, status_vector);
-				return (initPages - leftPages);
+				return (initBy - leftPages) + written / dbb->dbb_page_size;
 			}
 		}
 
