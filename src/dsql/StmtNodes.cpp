@@ -101,6 +101,8 @@ static void dsqlSetParameterName(DsqlCompilerScratch*, ExprNode*, const ValueExp
 static void dsqlSetParametersName(DsqlCompilerScratch*, CompoundStmtNode*, const RecordSourceNode*);
 static void cleanupRpb(thread_db* tdbb, record_param* rpb);
 static void forceWriteLock(thread_db* tdbb, record_param* rpb, jrd_tra* transaction);
+static Triggers& getStoreTriggers(jrd_rel* relation);
+static bool hasUserStoreTriggers(jrd_rel* relation);
 static void makeValidation(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
 	Array<ValidateInfo>& validations);
 static StmtNode* pass1ExpandView(thread_db* tdbb, CompilerScratch* csb, StreamType orgStream,
@@ -10489,8 +10491,7 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 
 		postTriggerAccess(csb, relation, ExternalAccess::exa_insert, view);
 
-		Triggers& triggers = relation->rel_triggers[TRIGGER_PRE_STORE] ?
-			relation->rel_triggers[TRIGGER_PRE_STORE] : relation->rel_triggers[TRIGGER_POST_STORE];
+		Triggers& triggers = getStoreTriggers(relation);
 
 		// Check out insert. If this is an insert thru a view, verify the view by checking for read
 		// access on the base table. If field-level select privileges are implemented, this needs
@@ -13746,6 +13747,29 @@ static void preModifyEraseTriggers(thread_db* tdbb, Triggers& triggers,
 	tdbb->getTransaction()->tra_rpblist->PopRpb(rpb, rpblevel);
 }
 
+// Get the insert triggers that decide how a store in a relation is processed.
+static Triggers& getStoreTriggers(jrd_rel* relation)
+{
+	return relation->rel_triggers[TRIGGER_PRE_STORE] ?
+		relation->rel_triggers[TRIGGER_PRE_STORE] : relation->rel_triggers[TRIGGER_POST_STORE];
+}
+
+// Check if a relation has user-defined (not system) insert triggers, which means that a store in it
+// is not redirected to its underlying relation. Must be consistent with pass1Store / pass1Update.
+static bool hasUserStoreTriggers(jrd_rel* relation)
+{
+	if (const auto& triggers = getStoreTriggers(relation))
+	{
+		for (const auto* trigger : triggers)
+		{
+			if (trigger->sysTrigger == fb_sysflag_user)
+				return true;
+		}
+	}
+
+	return false;
+}
+
 // 1. Remove assignments of DEFAULT to computed fields.
 // 2. Remove assignments to identity column when OVERRIDING USER VALUE is specified in INSERT.
 static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
@@ -13810,6 +13834,11 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 					}
 					else if (fieldRelation->isView() && fld->fld_source_rel_field.first.hasData())
 					{
+						// A view with user-defined insert triggers is not updated through its base table,
+						// so its columns are not subject to the base table identity rules.
+						if (insertOverride && hasUserStoreTriggers(fieldRelation))
+							break;
+
 						fieldRelation = MetadataCache::getVersioned<Cached::Relation>(tdbb,
 							fld->fld_source_rel_field.first, CacheFlag::AUTOCREATE);
 
