@@ -10444,6 +10444,8 @@ string RecordKeyNode::internalPrint(NodePrinter& printer) const
 	NODE_PRINT(printer, dsqlQualifier);
 	NODE_PRINT(printer, dsqlRelation);
 	NODE_PRINT(printer, recStream);
+	NODE_PRINT(printer, outerStream);
+	NODE_PRINT(printer, cursorNumber);
 	NODE_PRINT(printer, aggregate);
 
 	return "RecordKeyNode";
@@ -10843,6 +10845,7 @@ ValueExprNode* RecordKeyNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 	dsc desc;
 	getDesc(tdbb, csb, &desc);
 	impureOffset = csb->allocImpure<impure_value>();
+	cursorNumber = csb->csb_rpt[recStream].csb_cursor_number;
 	outerStream = csb->csb_rpt[recStream].csb_outer_stream;
 
 	return this;
@@ -10854,6 +10857,10 @@ dsc* RecordKeyNode::execute(thread_db* /*tdbb*/, Request* request) const
 
 	// Streams of a main routine cursor used in a sub-routine have their records in the main request.
 	const auto rpbRequest = outerStream.has_value() ? request->getMainRequest() : request;
+
+	if (cursorNumber.has_value())
+		checkCursorState(rpbRequest, cursorNumber.value());
+
 	const record_param* rpb = &rpbRequest->req_rpb[outerStream.value_or(recStream)];
 
 	if (blrOp == blr_dbkey)

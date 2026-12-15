@@ -1899,6 +1899,7 @@ public:
 	NestConst<RecordSourceNode> dsqlRelation;
 	StreamType recStream;
 	std::optional<StreamType> outerStream;	// main routine stream, when used in a sub-routine
+	std::optional<USHORT> cursorNumber;
 	const UCHAR blrOp;
 	bool aggregate;
 };
