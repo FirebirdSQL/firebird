@@ -599,8 +599,8 @@ void PASS1_ambiguity_check(DsqlCompilerScratch* dsqlScratch,
 	TEXT* b = buffer;
 	TEXT* p = NULL;
 
-	constexpr USHORT MAX_PREFIX_LENGTH = 30; // Currently it is "derived table ". But play safe and use a little bit larger length
-	constexpr USHORT MAX_MESSAGE_LENGTH = METADATA_IDENTIFIER_CHAR_LEN + MAX_PREFIX_LENGTH;
+	const USHORT MAX_PREFIX_LENGTH = 30; // Currently it is "derived table ". But play safe and use a little bit larger length
+	const USHORT MAX_MESSAGE_LENGTH = METADATA_IDENTIFIER_CHAR_LEN + MAX_PREFIX_LENGTH;
 
 	for (DsqlContextStack::const_iterator stack(ambiguous_contexts); stack.hasData(); ++stack)
 	{
