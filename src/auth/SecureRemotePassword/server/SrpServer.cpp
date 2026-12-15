@@ -352,44 +352,42 @@ int SrpServer::authenticate(CheckStatusWrapper* status, IServerBlock* sb, IWrite
 		}
 
 		unsigned int length;
-		const unsigned char* val = sb->getData(&length);
+		const char* val = reinterpret_cast<const char*>(sb->getData(&length));
 		HANDSHAKE_DEBUG(fprintf(stderr, "Srv: SRP: phase2, data length is %d\n", length));
-		string proof;
-		proof.assign(val, length);
-		BigInteger clientProof(proof.c_str());
-		BigInteger serverProof = server->clientProof(account.c_str(), salt.c_str(), sessionKey);
-		HANDSHAKE_DEBUG(fprintf(stderr, "Client Proof Received, Length = %d\n", clientProof.length()));
+		string serverProof, clientProof(val, length);
+		server->clientProof(account.c_str(), salt.c_str(), sessionKey).getText(serverProof);
+
 		dumpIt("Srv: Client Proof", clientProof);
 		dumpIt("Srv: Server Proof", serverProof);
 
-		if (clientProof == serverProof)
+		if (serverProof != clientProof)
+			return AUTH_FAILED;
+
+		// put the record into authentication block
+		writerInterface->add(status, account.c_str());
+		if (status->getState() & IStatus::STATE_ERRORS)
 		{
-			// put the record into authentication block
-			writerInterface->add(status, account.c_str());
-			if (status->getState() & IStatus::STATE_ERRORS)
-			{
-				return AUTH_FAILED;
-			}
-			writerInterface->setDb(status, secDbName.c_str());
-			if (status->getState() & IStatus::STATE_ERRORS)
-			{
-				return AUTH_FAILED;
-			}
-
-			// output the key
-			ICryptKey* cKey = sb->newKey(status);
-			if (status->getState() & IStatus::STATE_ERRORS)
-			{
-				return AUTH_FAILED;
-			}
-			cKey->setSymmetric(status, "Symmetric", sessionKey.getCount(), sessionKey.begin());
-			if (status->getState() & IStatus::STATE_ERRORS)
-			{
-				return AUTH_FAILED;
-			}
-
-			return AUTH_SUCCESS;
+			return AUTH_FAILED;
 		}
+		writerInterface->setDb(status, secDbName.c_str());
+		if (status->getState() & IStatus::STATE_ERRORS)
+		{
+			return AUTH_FAILED;
+		}
+
+		// output the key
+		ICryptKey* cKey = sb->newKey(status);
+		if (status->getState() & IStatus::STATE_ERRORS)
+		{
+			return AUTH_FAILED;
+		}
+		cKey->setSymmetric(status, "Symmetric", sessionKey.getCount(), sessionKey.begin());
+		if (status->getState() & IStatus::STATE_ERRORS)
+		{
+			return AUTH_FAILED;
+		}
+
+		return AUTH_SUCCESS;
 	}
 	catch (const Exception& ex)
 	{
