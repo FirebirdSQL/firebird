@@ -748,7 +748,7 @@ FB_IMPL_MSG(JRD, 746, wirecrypt_key, -902, "28", "000", "Client attempted to sta
 FB_IMPL_MSG(JRD, 747, wirecrypt_plugin, -902, "28", "000", "Client attempted to start wire encryption using unsupported plugin @1")
 FB_IMPL_MSG(JRD, 748, secdb_name, -902, "28", "000", "Error getting security database name from configuration file")
 FB_IMPL_MSG(JRD, 749, auth_data, -902, "28", "000", "Client authentication plugin is missing required data from server")
-FB_IMPL_MSG(JRD, 750, auth_datalength, -902, "28", "000", "Srp authentication plugin expected @2 bytes of @3, got @1")
+FB_IMPL_MSG(JRD, 750, auth_datalength, -902, "28", "000", "Client authentication plugin expected @2 bytes of @3 from server, got @1")
 FB_IMPL_MSG(JRD, 751, info_unprepared_stmt, -901, "HY", "007", "Attempt to get information about an unprepared dynamic SQL statement.")
 FB_IMPL_MSG(JRD, 752, idx_key_value, -901, "HY", "007", "Problematic key value is @1")
 FB_IMPL_MSG(JRD, 753, forupdate_virtualtbl, -901, "HY", "000", "Cannot select virtual table @1 for update WITH LOCK")
