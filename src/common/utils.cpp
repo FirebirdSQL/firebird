@@ -79,11 +79,11 @@
 
 #ifdef WIN_NT
 #include <intrin.h>
-#include <processthreadsapi.h> // GetCurrentThreadStackLimits
 
 // Support for pre Windows 8 systems
 #if defined(_WIN32_WINNT) && _WIN32_WINNT >= 0x0602
 #define HAS_MODERN_STACK_SIZE_FUN
+#include <processthreadsapi.h> // GetCurrentThreadStackLimits
 #endif
 
 #include <windows.h>
