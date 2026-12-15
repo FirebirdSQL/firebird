@@ -5007,8 +5007,14 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 					return FB_NEW_POOL(pool) NullNode(pool);
 			}
 		}
-		else if (!(tail->csb_flags & csb_used))
+		else if (!(csb->csb_rpt[context].csb_flags & csb_used) && !(tail->csb_flags & csb_used))
+		{
+			// PAR_context sets csb_used in the element of the context, not of the stream.
+			// The test of the stream element stays: DSQL can make a field of a context
+			// that is not declared (a window with a subquery in PARTITION BY inside HAVING),
+			// such a statement worked before this check.
 			PAR_error(csb, Arg::Gds(isc_ctxnotdef));
+		}
 	}
 
 	return PAR_gen_field(tdbb, stream, id, byId);
