@@ -1243,20 +1243,9 @@ ValueExprNode* Retrieval::findDbKey(ValueExprNode* dbkey, SLONG* position) const
 		return nullptr;
 	}
 
-	const auto concatNode = nodeAs<ConcatenateNode>(dbkey);
-
-	if (concatNode)
-	{
-		ValueExprNode* dbkey_temp = findDbKey(concatNode->arg1, position);
-
-		if (dbkey_temp)
-			return dbkey_temp;
-
-		dbkey_temp = findDbKey(concatNode->arg2, position);
-
-		if (dbkey_temp)
-			return dbkey_temp;
-	}
+	// A concatenation isn't looked into: a DB_KEY concatenated with anything else (a literal,
+	// another DB_KEY) can't be told apart from it, and a multi-table view's DB_KEY doesn't
+	// reach here as a plain concatenation.
 
 	return nullptr;
 }
