@@ -1439,9 +1439,6 @@ void BTR_create(thread_db* tdbb,
 	// Now that the index id has been checked out, create the index.
 	idx->idx_root = fast_load<PartitionedSort>(tdbb, creation, selectivity, creation.sort);
 
-	if (creation.isConcurrently())
-		creation.lockWrites(LCK_WAIT);
-
 	// Index is created.  Go back to the index root page and update it to
 	// point to the index.
 
@@ -6000,6 +5997,14 @@ static ULONG fast_load(thread_db* tdbb,
 		}
 		else
 			selectivity[0] = (float) (count ? (1.0 / (float) (count - duplicates)) : 0.0);
+
+		if (creation.isConcurrently())
+		{
+			// Main b-tree just loaded, next step is to merge temp index into it.
+			// Prevent modifications of relation while the merge is in progress.
+			// It must be done before put root of the main tree into index slot (see BTR_create).
+			creation.lockWrites(creation.transaction->getLockWait());	// LCK_WAIT ?
+		}
 	}	// try
 	catch (const Exception& ex)
 	{

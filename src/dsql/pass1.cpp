@@ -648,6 +648,10 @@ dsql_ctx* PASS1_make_context(DsqlCompilerScratch* dsqlScratch, RecordSourceNode*
 		fb_assert(tableValueFunctionContext);
 		tableValueFunctionContext->outputField = tableValueFunctionNode->makeField(dsqlScratch);
 
+		// Default column name is the function name, needed even if the column is not referenced.
+		if (tableValueFunctionContext->outputField->fld_name.isEmpty())
+			tableValueFunctionContext->outputField->fld_name = tableValueFunctionContext->funName;
+
 		context->ctx_proc_inputs = tableValueFunctionNode->inputList;
 	}
 
@@ -1884,6 +1888,8 @@ RecordSourceNode* PASS1_relation(DsqlCompilerScratch* dsqlScratch, RecordSourceN
 static RseNode* pass1_rse(DsqlCompilerScratch* dsqlScratch, RecordSourceNode* input,
 	ValueListNode* order, RowsClause* rows, bool updateLock, bool skipLocked, USHORT flags)
 {
+	fb_utils::checkThreadStackDepth();
+
 	ObjectsArray<QualifiedName> save_alias;
 	RseNode* rseNode = nodeAs<RseNode>(input);
 	const bool isRecursive = rseNode && (rseNode->dsqlFlags & RecordSourceNode::DFLAG_RECURSIVE);

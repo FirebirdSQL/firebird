@@ -750,6 +750,69 @@ int CVT2_compare(const dsc* arg1, const dsc* arg2, Firebird::DecimalStatus decSt
 }
 
 
+bool CVT2_same_strings(const dsc* arg1, const dsc* arg2, DecimalStatus decSt)
+{
+/**************************************
+ *
+ *	C V T 2 _ s a m e _ s t r i n g s
+ *
+ **************************************
+ *
+ * Functional description
+ *	Check if two strings represent exactly the same value.
+ *
+ *	The arguments are converted to the common text type, same way it's done for
+ *	the mixed string comparisons, unless they're compared byte-wise there.
+ *
+ *  Unlike CVT2_compare(), the trailing spaces are significant here,
+ *	as well as collations for the same character set.
+ *
+ **************************************/
+	fb_assert(arg1->isText() && arg2->isText());
+
+	thread_db* tdbb = JRD_get_thread_data();
+
+	// The dynamic text type means the character set of the current attachment
+	// and its default collation (see INTL_texttype_lookup())
+	TTypeId ttype1 = arg1->getTextType();
+	if (ttype1 == ttype_dynamic)
+		ttype1 = tdbb->getCharSet();
+
+	TTypeId ttype2 = arg2->getTextType();
+	if (ttype2 == ttype_dynamic)
+		ttype2 = tdbb->getCharSet();
+
+	// Different collations mean different comparison rules, even for the same string value.
+	// The collations of different character sets can't be compared, as they always differ
+	// in this case.
+	if (CSetId(ttype1) == CSetId(ttype2) && CollId(ttype1) != CollId(ttype2))
+		return false;
+
+	// Determine the common text type, same as for the mixed comparisons (see INTL_compare()),
+	// but skip the conversion when CVT2_compare() compares such strings byte-wise
+	TTypeId ttype = MAX(ttype1, ttype2);
+
+	if (ttype1 == ttype_binary || ttype2 == ttype_binary ||
+		((ttype1 <= ttype_last_internal) && (ttype2 <= ttype_last_internal)))
+	{
+		ttype = ttype_none;
+	}
+
+	MoveBuffer buffer1(*tdbb->getDefaultPool());
+	UCHAR* str1 = nullptr;
+	const ULONG length1 = CVT2_make_string2(arg1, ttype, &str1, buffer1, decSt);
+	fb_assert(str1);
+
+	MoveBuffer buffer2(*tdbb->getDefaultPool());
+	UCHAR* str2 = nullptr;
+	const ULONG length2 = CVT2_make_string2(arg2, ttype, &str2, buffer2, decSt);
+	fb_assert(str2);
+
+	// Note: the strings are compared byte-wise, the trailing spaces matter
+	return (length1 == length2) && !memcmp(str1, str2, length1);
+}
+
+
 int CVT2_blob_compare(const dsc* arg1, const dsc* arg2, DecimalStatus decSt)
 {
 /**************************************

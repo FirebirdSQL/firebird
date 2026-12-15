@@ -3698,7 +3698,11 @@ int JAttachment::getSlice(CheckStatusWrapper* user_status, ITransaction* tra, IS
 				MOVE_CLEAR(slice, slice_length);
 			else
 			{
-				return_length = blb::get_slice(tdbb, transaction, reinterpret_cast<bid*>(array_id),
+				const bid* id = reinterpret_cast<bid*>(array_id);
+				if (array_id->gds_quad_high)
+					transaction->checkBlob(tdbb, id, NULL, true);
+
+				return_length = blb::get_slice(tdbb, transaction, id,
 											  sdl, param_length, param, slice_length, slice);
 			}
 		}
@@ -3884,7 +3888,11 @@ void JAttachment::putSlice(CheckStatusWrapper* user_status, ITransaction* tra, I
 
 		try
 		{
-			blb::put_slice(tdbb, transaction, reinterpret_cast<bid*>(array_id),
+			bid* const id = reinterpret_cast<bid*>(array_id);
+			if (array_id->gds_quad_high)
+				transaction->checkBlob(tdbb, id, NULL, true);
+
+			blb::put_slice(tdbb, transaction, id,
 				sdl, paramLength, param, sliceLength, slice);
 		}
 		catch (const Exception& ex)

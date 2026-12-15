@@ -27,6 +27,7 @@
 #include "fb_blk.h"
 #include "../common/classes/alloc.h"
 #include "../common/classes/locks.h"
+#include "../common/classes/fb_string.h"
 
 #ifndef JRD_EXT_PROTO_H
 #define JRD_EXT_PROTO_H
@@ -43,23 +44,18 @@ class thread_db;
 
 // External file access block
 
-class ExternalFile : public pool_alloc_rpt<SCHAR, type_ext>
+class ExternalFile
 {
 private:
-	ExternalFile()
-		: ext_flags(0), ext_tra_cnt(0), ext_ifi(nullptr)
+	ExternalFile(MemoryPool& p, const Firebird::PathName& name)
+		: ext_flags(0), ext_tra_cnt(0), ext_ifi(nullptr), ext_filename(p, name)
 	{ }
 
 	void open(Database* dbb);
 	void checkOpened();
 
 public:
-	static ExternalFile* create(MemoryPool& pool, const char* name)
-	{
-		ExternalFile* file = FB_NEW_RPT(pool, (strlen(name) + 1)) ExternalFile();
-		strcpy(file->ext_filename, name);
-		return file;
-	}
+	static ExternalFile* create(thread_db* tdbb, MemoryPool& pool, const TEXT* const name);
 
 	~ExternalFile()
 	{
@@ -85,7 +81,7 @@ private:
 	USHORT			ext_flags;		// Misc and cruddy flags
 	USHORT			ext_tra_cnt;	// How many transactions used the file
 	FILE*			ext_ifi;		// Internal file identifier
-	char			ext_filename[1];
+	Firebird::PathName ext_filename;
 };
 
 // ext_flags

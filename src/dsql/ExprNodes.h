@@ -243,6 +243,14 @@ public:
 		parameter->par_name = parameter->par_alias = "BOOL";
 	}
 
+	bool ignoreNulls(const StreamList& /*streams*/) const override
+	{
+		// A boolean value expression can turn NULL operands into a non-NULL
+		// result (e.g. FALSE AND NULL = FALSE), so it cannot be generally
+		// treated as NULL-propagating
+		return false;
+	}
+
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
 	void make(DsqlCompilerScratch* dsqlScratch, dsc* desc) override;
 
@@ -1740,6 +1748,7 @@ public:
 	dsc* execute(thread_db* tdbb, Request* request) const override;
 
 public:
+	MetaName dsqlName;
 	dsql_par* dsqlParameter = nullptr;
 	NestConst<MessageNode> message;
 	NestConst<ParameterNode> argFlag;
@@ -2430,6 +2439,7 @@ public:
 	NestConst<DeclareVariableNode> varDecl;
 	NestConst<ItemInfo> varInfo;
 	USHORT varId = 0;
+	USHORT dsqlNamedParamIndex = 0;
 	bool outerDecl = false;
 };
 
