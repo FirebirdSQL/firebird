@@ -354,6 +354,13 @@ int SrpServer::authenticate(CheckStatusWrapper* status, IServerBlock* sb, IWrite
 		unsigned int length;
 		const unsigned char* val = sb->getData(&length);
 		HANDSHAKE_DEBUG(fprintf(stderr, "Srv: SRP: phase2, data length is %d\n", length));
+
+		// Proof is a hash - its hex representation cannot exceed SRP_KEY_SIZE * 2
+		// Reject oversized input before parsing to avoid wasting CPU/memory in mp_read_radix
+		static constexpr uint32_t MAX_PROOF_LENGTH = RemotePassword::SRP_KEY_SIZE * 2;
+		if (length > MAX_PROOF_LENGTH)
+			(Arg::Gds(isc_auth_datalength) << Arg::Num(length) << Arg::Num(MAX_PROOF_LENGTH) << "proof").raise();
+
 		string proof;
 		proof.assign(val, length);
 		BigInteger clientProof(proof.c_str());
