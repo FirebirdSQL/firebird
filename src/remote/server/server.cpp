@@ -565,6 +565,19 @@ static void getMultiPartConnectParameter(T& putTo, ClumpletReader& id, UCHAR par
 
 // delayed authentication block for auth callback
 
+const FB_SIZE_T MAX_AUTH_HANDSHAKE_BYTES = 8 * MAX_DPB_SIZE;
+
+static void addHandshakeBytes(rem_port* port, FB_SIZE_T length)
+{
+	if (length > MAX_AUTH_HANDSHAKE_BYTES ||
+		port->port_auth_recv_bytes > MAX_AUTH_HANDSHAKE_BYTES - length)
+	{
+		(Arg::Gds(isc_login) << Arg::Gds(isc_auth_handshake_limit)).raise();
+	}
+
+	port->port_auth_recv_bytes += length;
+}
+
 class ServerAuth : public GlobalStorage, public ServerAuthBase
 {
 public:
@@ -579,6 +592,9 @@ public:
 		  hopsCount(0),
 		  authPort(port)
 	{
+		authPort->port_auth_started = time(NULL);
+		authPort->port_auth_recv_bytes = 0;
+
 		if (!authPort->port_srv_auth_block)
 		{
 			authPort->port_srv_auth_block = FB_NEW SrvAuthBlock(authPort);
@@ -624,6 +640,7 @@ public:
 					getMultiPartConnectParameter(u, *aPb, tags->specific_data);
 				else
 					aPb->getData(u);
+				addHandshakeBytes(authPort, u.getCount());
 				authPort->port_srv_auth_block->setDataForPlugin(u);
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: ServerAuth(): plugin data is %u len\n", static_cast<unsigned>(u.getCount())));
 			}
@@ -646,6 +663,7 @@ public:
 				memcpy(u.getBuffer(len), &pwt[2], len);
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: ServerAuth(): CALLED des locally\n"));
 			}
+			addHandshakeBytes(authPort, u.getCount());
 			authPort->port_srv_auth_block->setDataForPlugin(u);
 		}
 #ifdef WIN_NT
@@ -654,6 +672,7 @@ public:
 			authPort->port_srv_auth_block->setPluginName("Win_Sspi");
 			authPort->port_srv_auth_block->setPluginList("Win_Sspi");
 			aPb->getData(u);
+			addHandshakeBytes(authPort, u.getCount());
 			authPort->port_srv_auth_block->setDataForPlugin(u);
 		}
 #endif
@@ -1798,6 +1817,7 @@ void SRVR_multi_thread( rem_port* main_port, USHORT flags)
 							port->setRecvState(recvState);
 							portGuard.leave();
 
+							REMOTE_free_packet(port, &request->req_receive);
 							free_request(request);
 							request = 0;
 							port = 0;
@@ -5426,6 +5446,26 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 }
 
 
+static FB_SIZE_T auth_packet_bytes(const PACKET* receive)
+{
+	switch (receive->p_operation)
+	{
+	case op_trusted_auth:
+		return receive->p_trau.p_trau_data.cstr_length;
+
+	case op_cont_auth:
+		return static_cast<FB_SIZE_T>(receive->p_auth_cont.p_data.cstr_length) +
+			receive->p_auth_cont.p_name.cstr_length +
+			receive->p_auth_cont.p_list.cstr_length +
+			receive->p_auth_cont.p_keys.cstr_length;
+
+	default:
+		fb_assert(false);
+		return 0;
+	}
+}
+
+
 static bool continue_authentication(rem_port* port, PACKET* send, PACKET* receive)
 {
 /**************************************
@@ -5454,6 +5494,8 @@ static bool continue_authentication(rem_port* port, PACKET* send, PACKET* receiv
 	{
 		try
 		{
+			addHandshakeBytes(port, auth_packet_bytes(receive));
+
 			if (receive->p_operation == op_trusted_auth)
 			{
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: trusted_auth\n"));
@@ -5525,13 +5567,22 @@ ISC_STATUS rem_port::put_segment(P_OP op, P_SGMT * segment, PACKET* sendL)
 
 	while (p < end)
 	{
-		length = *p++;
-		length += *p++ << 8;
-		const ULONG max_length = end - p;
-		if (length > max_length)
+		ULONG remaining = end - p;
+		ULONG needed = sizeof(USHORT);
+
+		if (remaining >= needed)
+		{
+			length = *p++;
+			length += *p++ << 8;
+
+			remaining -= needed;
+			needed = length;
+		}
+
+		if (needed > remaining)
 		{
 			return send_error(this, sendL,
-				Arg::Gds(isc_batch_big_seg2) << Arg::Num(length) << Arg::Num(max_length));
+				Arg::Gds(isc_batch_big_seg2) << Arg::Num(needed) << Arg::Num(remaining));
 		}
 
 		blob->rbl_iface->putSegment(&status_vector, length, p);
@@ -7042,6 +7093,7 @@ static THREAD_ENTRY_DECLARE loopThread(THREAD_ENTRY_PARAM)
 
 							if (new_request->req_receive.p_operation == op_partial)
 							{
+								REMOTE_free_packet(port, &new_request->req_receive);
 								free_request(new_request);
 								port->setRecvState(recvState);
 							}

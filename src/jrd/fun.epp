@@ -967,8 +967,7 @@ static ULONG get_scalar_array(thread_db* tdbb,
 
 	// Get first the array descriptor, then the array
 
-	SLONG stuff[IAD_LEN(16) / 4];
-	Ods::InternalArrayDesc* array_desc = (Ods::InternalArrayDesc*) stuff;
+	blb::BufferArrayDesc array_desc;
 	blb* blob = blb::get_array(tdbb, tdbb->getRequest()->req_transaction,
 							   (bid*) value->dsc_address, array_desc);
 

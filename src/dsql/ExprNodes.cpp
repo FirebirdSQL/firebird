@@ -6049,6 +6049,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	MetaName name;
 	SSHORT id;
 	const StreamType stream = csb->csb_rpt[context].csb_stream;
+	const CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
 	bool is_column = false;
 	bool byId = false;
 
@@ -6060,8 +6061,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	}
 	else if (blrOp == blr_field)
 	{
-		CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
-		jrd_prc* procedure = tail->csb_procedure(tdbb);
+		const jrd_prc* procedure = tail->csb_procedure(tdbb);
 
 		if (procedure)
 		{
@@ -6132,7 +6132,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 	if (is_column)
 	{
-		const jrd_rel* const temp_rel = csb->csb_rpt[stream].csb_relation(tdbb);
+		const jrd_rel* const temp_rel = tail->csb_relation(tdbb);
 
 		if (temp_rel)
 		{
@@ -6145,6 +6145,8 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 					return NullNode::instance();
 			}
 		}
+		else if (!(tail->csb_flags & csb_used))
+			PAR_error(csb, Arg::Gds(isc_ctxnotdef));
 	}
 
 	return PAR_gen_field(tdbb, stream, id, byId);
@@ -7783,18 +7785,20 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 // Generate BLR for a negated zero (take care about possible DECFLOAT).
 void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
 {
-	char buf[32];		// 18 bytes for max number of digits + some reserve
+	// prec comes from a SCHAR scale, so at most -MIN_SCHAR (128) zeros: "-0." + 128 digits.
+	fb_assert(prec <= -MIN_SCHAR);
+
+	char buf[3 + -MIN_SCHAR];
 	char* s = buf;
 	*s++ = '-';
 	*s++ = '0';
 
-	if (prec)
+	if (prec > 0)
 	{
 		*s++ = '.';
 		while (prec--)
 			*s++ = '0';
 	}
-	*s = 0;
 
 	dsc desc;
 	desc.dsc_dtype = dtype_double;
@@ -7806,8 +7810,7 @@ void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
 
 	const USHORT len = static_cast<USHORT>(s - buf);
 	dsqlScratch->appendUShort(len);
-	if (len)
-		dsqlScratch->appendBytes(desc.dsc_address, len);
+	dsqlScratch->appendBytes(desc.dsc_address, len);
 }
 
 // Generate BLR for a constant.
@@ -10766,7 +10769,11 @@ DmlNode* ScalarNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* c
 void ScalarNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	FieldNode* fieldNode = nodeAs<FieldNode>(field);
-	fb_assert(fieldNode);
+	if (!fieldNode)
+	{
+		IBERROR(199);	// msg 199 expected field node
+		return;
+	}
 
 	jrd_rel* relation = csb->csb_rpt[fieldNode->fieldStream].csb_relation(tdbb);
 	const jrd_fld* field = MET_get_field(relation, fieldNode->fieldId);
