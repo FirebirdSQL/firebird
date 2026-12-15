@@ -100,6 +100,8 @@ const ULONG MAX_ROWS_PER_BATCH = 1000;
 
 const ULONG MAX_BATCH_CACHE_SIZE = 1024 * 1024; // 1 MB
 
+const SLONG AUTH_HANDSHAKE_TIMEOUT = 10; // seconds to complete authentication
+
 // fwd. decl.
 namespace Firebird {
 	class Exception;
@@ -1071,6 +1073,9 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	SLONG			port_connect_timeout;   // Connection timeout value
 	SLONG			port_dummy_packet_interval; // keep alive dummy packet interval
 	SLONG			port_dummy_timeout;	// time remaining until keepalive packet
+	SLONG			port_auth_timeout;	// authentication handshake timeout
+	SINT64			port_auth_started;	// when the current authentication handshake started
+	FB_SIZE_T		port_auth_recv_bytes;	// auth bytes received during current handshake
 	SOCKET			port_handle;		// handle for INET socket
 	SOCKET			port_channel;		// handle for connection (from by OS)
 	struct linger	port_linger;		// linger value as defined by SO_LINGER
@@ -1148,9 +1153,10 @@ public:
 		port_parent(0), port_async(0), port_async_receive(0),
 		port_server(0), port_server_flags(0), port_protocol(0), port_buff_size(rpt / 2),
 		port_flags(0), port_partial_data(false), port_z_data(false),
-		port_connect_timeout(0), port_dummy_packet_interval(0),
-		port_dummy_timeout(0), port_handle(INVALID_SOCKET), port_channel(INVALID_SOCKET), port_context(0),
-		port_events_thread(0), port_thread_guard(0),
+		port_connect_timeout(0), port_dummy_packet_interval(0), port_dummy_timeout(0),
+		port_auth_timeout(AUTH_HANDSHAKE_TIMEOUT), port_auth_started(0), port_auth_recv_bytes(0),
+		port_handle(INVALID_SOCKET), port_channel(INVALID_SOCKET), port_context(0),
+		port_thread_guard(0),
 #ifdef WIN_NT
 		port_pipe(INVALID_HANDLE_VALUE), port_event(INVALID_HANDLE_VALUE),
 #endif

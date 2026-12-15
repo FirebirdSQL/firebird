@@ -92,6 +92,7 @@ inline void DEBUG_XDR_FREE(RemoteXdr*, const void*, const void*, ULONG)
 
 #define MAP(routine, ptr)	if (!routine (xdrs, &ptr)) return P_FALSE(xdrs, p);
 const ULONG MAX_OPAQUE		= 32768;
+const ULONG MAX_AUTH_CONT_FIELD	= MAX_DPB_SIZE;
 
 enum SQL_STMT_TYPE
 {
@@ -785,10 +786,14 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 	case op_cont_auth:
 		{
 			P_AUTH_CONT* auth = &p->p_auth_cont;
-			MAP(xdr_cstring, auth->p_data);
-			MAP(xdr_cstring, auth->p_name);
-			MAP(xdr_cstring, auth->p_list);
-			MAP(xdr_cstring, auth->p_keys);
+			if (!xdr_cstring_with_limit(xdrs, &auth->p_data, MAX_AUTH_CONT_FIELD))
+				return P_FALSE(xdrs, p);
+			if (!xdr_cstring_with_limit(xdrs, &auth->p_name, MAX_AUTH_CONT_FIELD))
+				return P_FALSE(xdrs, p);
+			if (!xdr_cstring_with_limit(xdrs, &auth->p_list, MAX_AUTH_CONT_FIELD))
+				return P_FALSE(xdrs, p);
+			if (!xdr_cstring_with_limit(xdrs, &auth->p_keys, MAX_AUTH_CONT_FIELD))
+				return P_FALSE(xdrs, p);
 			DEBUG_PRINTSIZE(xdrs, p->p_operation);
 
 			return P_TRUE(xdrs, p);
