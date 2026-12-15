@@ -1124,9 +1124,7 @@ private:
 		bool getForeignUserOptions(const string& name, const string& server,
 			GenericMap<MetaStringOptionPair>*& options)
 		{
-			string key;
-			key.append(name);
-			key.append(server);
+			string key = getUniqueName(name, server);
 
 			UserOptions* userOptions;
 			if (users.get(key, userOptions))
@@ -1391,9 +1389,7 @@ private:
 					options->addOption(optionName, optionValue, optionType);
 				}
 
-				string key;
-				key.append(name.c_str());
-				key.append(server.c_str());
+				string key = getUniqueName(name, server);
 
 				put(key, options);
 			}

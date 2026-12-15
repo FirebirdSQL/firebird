@@ -98,6 +98,20 @@ namespace Jrd
 		return false;
 	}
 
+	string getUniqueName(const MetaName& pUser, const MetaName& pServer)
+	{
+		string s;
+
+		// user length prefix, after that, the rest is definitely the server
+		char buf[32];
+		snprintf(buf, sizeof(buf), "%d", pUser.length());
+		s.append(buf);
+		s.append(pUser.c_str(), pUser.length());
+		s.append(pServer.c_str(), pServer.length());
+
+		return s;
+	};
+
 }
 
 void ForeignServer::addOption(const MetaName& name, const string& value, ExternalValueType type)

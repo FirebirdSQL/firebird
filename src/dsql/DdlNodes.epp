@@ -14266,8 +14266,8 @@ ModifyIndexNode* CreateIndexNode::store(thread_db* tdbb, MemoryPool& p, jrd_tra*
 
 			if (!VREL.RDB$FOREIGN_SERVER_NAME.NULL)
 			{
-				// msg 340: "attempt to index a foreign table"
-				status_exception::raise(Arg::PrivateDyn(340));
+				// msg 341: "attempt to index a foreign table"
+				status_exception::raise(Arg::PrivateDyn(341));
 			}
 		}
 		END_FOR
@@ -17287,6 +17287,27 @@ void UserMappingNode::checkPermission(thread_db* tdbb)
 }
 
 
+bool UserMappingNode::userMappingExist(thread_db* tdbb, const MetaName& user, const MetaName& server)
+{
+	fb_assert(user.hasData() && server.hasData());
+
+	auto* metaTransaction = tdbb->getAttachment()->getMetaTransaction(tdbb);
+	bool rc = false;
+
+	AutoCacheRequest request(tdbb, drq_u_mapping_exist, DYN_REQUESTS);
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+		UM IN RDB$FOREIGN_USER_MAPPINGS
+		WITH UM.RDB$USER EQ user.c_str() AND
+				UM.RDB$FOREIGN_SERVER_NAME EQ server.c_str()
+	{
+		rc = true;
+	}
+	END_FOR
+
+	return rc;
+}
+
+
 void UserMappingNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, jrd_tra* transaction)
 {
 	// run all statements under savepoint control
@@ -17323,10 +17344,13 @@ void UserMappingNode::executeCreate(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 
 	// User mapping to external servers by MED specification does not have a name,
 	// make a unique name from the user and server.
-	const QualifiedName name(getUniqueName());
+	const QualifiedName name(getUniqueName(user, server));
 
 	if (!checkObjectExist(tdbb, QualifiedName(server), obj_foreign_server))
 		status_exception::raise(Arg::Gds(isc_dyn_foreign_server_not_found) << server.c_str());
+
+	if (userMappingExist(tdbb, user, server))
+		status_exception::raise(Arg::Gds(isc_dyn_user_mapping_already_exists) << user.c_str() << server.c_str());
 
 	executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_BEFORE, DDL_TRIGGER_CREATE_USER_MAPPING,
 		name, {});
@@ -17367,7 +17391,7 @@ bool UserMappingNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch* dsqlScr
 
 	// User mapping to external servers by MED specification does not have a name,
 	// make a unique name from the user and server.
-	const QualifiedName name(getUniqueName());
+	const QualifiedName name(getUniqueName(user, server));
 
 	bool found = false;
 	bool modified = false;
@@ -18135,7 +18159,7 @@ void GrantRevokeNode::grantRevoke(thread_db* tdbb, jrd_tra* transaction, const G
 
 		case obj_foreign_server:
 			if (!checkObjectExist(tdbb, objName, objType))
-				status_exception::raise(Arg::PrivateDyn(340) << objName.toQuotedString());	// Foreign server @1 does not exist
+				status_exception::raise(Arg::PrivateDyn(337) << objName.toQuotedString());	// Foreign server @1 not found
 			break;
 
 		case obj_relations:

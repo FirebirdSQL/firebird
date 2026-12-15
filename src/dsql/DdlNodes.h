@@ -3061,6 +3061,7 @@ public:
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	void checkPermission(thread_db* tdbb) override;
 	void execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, jrd_tra* transaction) override;
+	static bool userMappingExist(thread_db* tdbb, const MetaName& user, const MetaName& server);
 
 protected:
 	virtual void putErrorPrefix(Firebird::Arg::StatusVector& statusVector)
@@ -3103,14 +3104,6 @@ private:
 	static bool dropOption(thread_db* tdbb, jrd_tra* transaction, const MetaName& user, const MetaName& server,
  		const MetaName& optionName);
 	void dropOptions(thread_db* tdbb, jrd_tra* transaction, const MetaName& user, const MetaName& server);
-
-	const Firebird::string getUniqueName() const
-	{
-		Firebird::string s;
-		s.append(user.c_str());
-		s.append(server.c_str());
-		return s;
-	};
 };
 
 

@@ -61,6 +61,8 @@ namespace Jrd
 {
 	bool getExternalValue(const Firebird::string& value, const ExternalValueType type, Firebird::string& output);
 
+	Firebird::string getUniqueName(const MetaName& pUser, const MetaName& pServer);
+
 	struct ForeignOption
 	{
 		ForeignOption(MemoryPool& p)
