@@ -1704,6 +1704,12 @@ void get_array(BurpGlobals* tdgbl, burp_rel* relation, UCHAR* record_buffer)
 
 		case att_array_dimensions:
 			field->fld_dimensions = (SSHORT) get_int32(tdgbl);
+			if (field->fld_dimensions > MAX_DIMENSION)
+			{
+				BURP_error(267, true, tdgbl->mvol_old_file);
+				// msg 267 backup file %s might be corrupt
+			}
+
 			end_ranges = fld_ranges + 2 * field->fld_dimensions;
 			for (range = fld_ranges; range < end_ranges; range += 2)
 			{
@@ -2237,7 +2243,7 @@ void get_blob(BurpGlobals* tdgbl, Firebird::IBatch* batch, const burp_fld* field
 	// Create new blob
 	ISC_QUAD* blob_id = (ISC_QUAD*) ((UCHAR*) record_buffer + field->fld_offset);
 	BlobBuffer local_buffer;
-	UCHAR* const buffer = local_buffer.getBuffer(max_segment);
+	UCHAR* buffer = local_buffer.getBuffer(max_segment);
 	bool first = true;
 	FbLocalStatus status_vector;
 	BlobWrapper blob(&status_vector);
@@ -2258,7 +2264,10 @@ void get_blob(BurpGlobals* tdgbl, Firebird::IBatch* batch, const burp_fld* field
 		USHORT length = get(tdgbl);
 		length |= get(tdgbl) << 8;
 		if (length)
+		{
+			buffer = local_buffer.getBuffer(length);
 			get_block(tdgbl, buffer, length);
+		}
 
 		if (blobInline)
 		{
