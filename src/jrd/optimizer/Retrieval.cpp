@@ -2120,7 +2120,7 @@ bool Retrieval::matchBoolean(IndexScratch* indexScratch,
 			case dtype_int128:
 			case dtype_short:
 			case dtype_long:
-				segment->scale = matchDesc.dsc_scale;
+				segment->scale = matchDesc.dsc_scale ? matchDesc.dsc_scale : irb_scale_zero;
 				break;
 
 			case dtype_real:

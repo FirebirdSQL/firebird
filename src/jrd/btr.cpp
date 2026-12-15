@@ -288,6 +288,10 @@ static void generate_jump_nodes(thread_db*, btree_page*, JumpNodeList*, USHORT,
 static ULONG insert_node(thread_db*, WIN*, index_insertion*, temporary_key*,
 						 RecordNumber*, ULONG*, ULONG*);
 static bool key_rounded(thread_db*, const dsc*, const dsc*, int);
+template <typename T>
+static bool key_at_column_scale(thread_db*, const dsc*, SSHORT, SSHORT&, T*);
+static bool whole_number(const dsc*);
+static bool below_int64_key_top(const dsc*);
 
 static INT64_KEY make_int64_key(SINT64, SSHORT);
 #ifdef DEBUG_INDEXKEY
@@ -4309,7 +4313,25 @@ static void compress(thread_db* tdbb,
 	size_t multiKeyLength;
 	UCHAR* ptr;
 	UCHAR* p = key->key_data;
-	SSHORT scale = (matchScale && matchScale != irb_scale_approx) ? matchScale : desc->dsc_scale;
+	// The column's scale when the optimizer gave it (irb_scale_approx: none). An INT64/INT128
+	// key of a scale-0 column is made at the value's own scale while it fits, as it always
+	// was, and at scale 0 when it doesn't (see the overflow cases below).
+	const SSHORT columnScale = (matchScale == irb_scale_zero) ? 0 : matchScale;
+	SSHORT scale = (matchScale && matchScale != irb_scale_approx && matchScale != irb_scale_zero) ?
+		columnScale : desc->dsc_scale;
+
+	// A scale-0 column's key is made at scale 0, as its own values' keys are, for a whole
+	// number, and for an INT64 key make_int64_key() would normalise differently from the
+	// column's: past scale -18 (beyond its powers of 10), or with the value's integer at its
+	// own scale in the top range, where the same value at another scale gets another key
+	// ("v = 922337203685477580.0" missed its row). A value with a fraction otherwise keeps
+	// its own scale, so an equality that can't match reads no key.
+	if (matchScale == irb_scale_zero && scale < 0 &&
+		(desc->dsc_dtype == dtype_int64 || desc->dsc_dtype == dtype_int128) &&
+		((itype == idx_numeric2 && (scale < -18 || !below_int64_key_top(desc))) || whole_number(desc)))
+	{
+		scale = 0;
+	}
 
 	if (itype == idx_string || itype == idx_byte_array || itype == idx_metadata ||
 		itype == idx_decimal || itype == idx_bcd || itype >= idx_first_intl_string)
@@ -4346,9 +4368,17 @@ static void compress(thread_db* tdbb,
 						}
 
 						tdbb->tdbb_status_vector->init();
-						i = MOV_get_dec128(tdbb, desc).sign() < 0 ? MIN_Int128 : MAX_Int128;
-						if (forceInclude)
-							*forceInclude = true;
+
+						if (!key_at_column_scale(tdbb, desc, matchScale, scale, &i))
+						{
+							// Beyond the key at any scale: the end of the range, at the column's
+							if (matchScale == irb_scale_zero)
+								scale = 0;
+
+							i = MOV_get_dec128(tdbb, desc).sign() < 0 ? MIN_Int128 : MAX_Int128;
+							if (forceInclude)
+								*forceInclude = true;
+						}
 					}
 
 					if (roundSign && forceInclude && !*forceInclude &&
@@ -4539,7 +4569,46 @@ static void compress(thread_db* tdbb,
 
 	if (itype == idx_numeric)
 	{
-		temp.temp_double = MOV_get_double(tdbb, desc);
+		// An INT128 value finer than an exact column: its conversion to double rounds twice, so
+		// "v = cast(-0.07 as numeric(38,38))" on NUMERIC(4,2) got a double next to the column's
+		// -0.07. Where that double lands on or past the double of the column value nearest the
+		// value (made the way the column's own keys are), the key is that column double; a
+		// strict bound this rounds into the range is included below. Otherwise it is the
+		// value's own double, which then still orders against every column value.
+		bool keyed = false;
+
+		if (matchScale && matchScale != irb_scale_approx && desc->dsc_dtype == dtype_int128 &&
+			desc->dsc_scale < columnScale)
+		{
+			try
+			{
+				SINT64 columnValue = MOV_get_int64(tdbb, desc, columnScale);
+				dsc columnDesc;
+				columnDesc.makeInt64(static_cast<SCHAR>(columnScale), &columnValue);
+				const double columnDouble = MOV_get_double(tdbb, &columnDesc);
+				const double valueDouble = MOV_get_double(tdbb, desc);
+
+				// Which side of that column value the value is on, compared at the value's scale
+				const int side = ((Int128*) desc->dsc_address)->compare(
+					MOV_get_int128(tdbb, &columnDesc, desc->dsc_scale));
+
+				temp.temp_double = (side == 0 || (side > 0 && valueDouble <= columnDouble) ||
+					(side < 0 && valueDouble >= columnDouble)) ? columnDouble : valueDouble;
+				keyed = true;
+			}
+			catch (const Exception& ex)
+			{
+				// Far outside the column's range: no column value is near enough to matter
+				ex.stuffException(tdbb->tdbb_status_vector);
+				if (!fb_utils::containsErrorCode(tdbb->tdbb_status_vector->getErrors(), isc_arith_except))
+					throw;
+
+				tdbb->tdbb_status_vector->init();
+			}
+		}
+
+		if (!keyed)
+			temp.temp_double = MOV_get_double(tdbb, desc);
 		temp_is_negative = (temp.temp_double < 0);
 
 		// A double key can be a rounded value too. A DOUBLE or FLOAT value is its own key,
@@ -4557,8 +4626,8 @@ static void compress(thread_db* tdbb,
 					*forceInclude = key_rounded(tdbb, desc, &keyDesc, roundSign);
 				}
 			}
-			else if (!(desc->isExact() && desc->dsc_scale >= matchScale))
-				*forceInclude = double_key_rounded(tdbb, desc, temp.temp_double, matchScale, roundSign);
+			else if (!(desc->isExact() && desc->dsc_scale >= columnScale))
+				*forceInclude = double_key_rounded(tdbb, desc, temp.temp_double, columnScale, roundSign);
 		}
 
 #ifdef DEBUG_INDEXKEY
@@ -4585,9 +4654,17 @@ static void compress(thread_db* tdbb,
 			}
 
 			tdbb->tdbb_status_vector->init();
-			v = MOV_get_dec128(tdbb, desc).sign() < 0 ? MIN_SINT64 : MAX_SINT64;
-			if (forceInclude)
-				*forceInclude = true;
+
+			if (!key_at_column_scale(tdbb, desc, matchScale, scale, &v))
+			{
+				// Beyond the key at any scale: the end of the range, at the column's
+				if (matchScale == irb_scale_zero)
+					scale = 0;
+
+				v = MOV_get_dec128(tdbb, desc).sign() < 0 ? MIN_SINT64 : MAX_SINT64;
+				if (forceInclude)
+					*forceInclude = true;
+			}
 		}
 
 		if (roundSign && forceInclude && !*forceInclude &&
@@ -7999,9 +8076,10 @@ static bool key_rounded(thread_db* tdbb, const dsc* desc, const dsc* keyDesc, in
  *	range (roundSign > 0: the value is above its key, < 0: below it). On a
  *	NUMERIC(18,1) column "v < 0.01" looks up 0.0, and a bound excluding that
  *	key would lose v = 0.0. The comparison is the one the boolean makes on
- *	the rows. If it fails where the conversion to the key didn't - comparing at
- *	the value's finer scale can overflow, and the conversion takes text the
- *	comparison refuses ('0x10') - the bound stays as it was.
+ *	the rows. If that comparison overflows (at the value's finer scale), the
+ *	key is included: its rows then raise what the boolean raises, as without
+ *	the index. If it refuses text the conversion took ('0x10'), the bound
+ *	stays as it was.
  *
  **************************************/
 	try
@@ -8023,9 +8101,114 @@ static bool key_rounded(thread_db* tdbb, const dsc* desc, const dsc* keyDesc, in
 			throw;
 		}
 
+		const bool overflow = fb_utils::containsErrorCode(st, isc_arith_except);
+		tdbb->tdbb_status_vector->init();
+		return overflow;
+	}
+}
+
+
+static bool whole_number(const dsc* desc)
+{
+/**************************************
+ *
+ *	w h o l e _ n u m b e r
+ *
+ **************************************
+ *
+ * Functional description
+ *	Whether an INT64 or INT128 value with a negative scale has no fraction.
+ *
+ **************************************/
+	Int128 value;
+
+	if (desc->dsc_dtype == dtype_int64)
+		value.set(*(SINT64*) desc->dsc_address, 0);
+	else
+		value = *(Int128*) desc->dsc_address;
+
+	for (SSHORT i = desc->dsc_scale; i < 0; i++)
+	{
+		int remainder;
+		value.divMod(10, &remainder);
+
+		if (remainder)
+			return false;
+	}
+
+	return true;
+}
+
+
+static bool below_int64_key_top(const dsc* desc)
+{
+/**************************************
+ *
+ *	b e l o w _ i n t 6 4 _ k e y _ t o p
+ *
+ **************************************
+ *
+ * Functional description
+ *	Whether an INT64 or INT128 value's integer at its own scale is below the
+ *	top range make_int64_key() keeps unscaled (int64_scale_control[0]).
+ *
+ **************************************/
+	Int128 limit;
+	limit.set(static_cast<SINT64>(int64_scale_control[0].limit), 0);
+	Int128 value;
+
+	if (desc->dsc_dtype == dtype_int64)
+		value.set(*(SINT64*) desc->dsc_address, 0);
+	else
+		value = *(Int128*) desc->dsc_address;
+
+	// abs() would overflow on MIN_Int128
+	return (value.sign() < 0) ? value > limit.neg() : limit > value;
+}
+
+
+template <typename T>
+static bool key_at_column_scale(thread_db* tdbb, const dsc* desc, SSHORT matchScale, SSHORT& scale, T* key)
+{
+/**************************************
+ *
+ *	k e y _ a t _ c o l u m n _ s c a l e
+ *
+ **************************************
+ *
+ * Functional description
+ *	A value that overflowed an INT64/INT128 key of a scale-0 column at its own
+ *	scale: try the column's scale 0 instead, where "v = cast(1 as numeric(38,38))"
+ *	on BIGINT still fits (it was clamped to MAX_SINT64 and found nothing). The
+ *	caller checks a strict bound this rounds into the range, as for any column.
+ *
+ **************************************/
+	if (matchScale != irb_scale_zero || scale == 0)
+		return false;
+
+	try
+	{
+		if constexpr (std::is_same_v<T, Int128>)
+			*key = MOV_get_int128(tdbb, desc, 0);
+		else
+			*key = MOV_get_int64(tdbb, desc, 0);
+	}
+	catch (const Exception& ex)
+	{
+		ex.stuffException(tdbb->tdbb_status_vector);
+		const ISC_STATUS* st = tdbb->tdbb_status_vector->getErrors();
+		if (!(fb_utils::containsErrorCode(st, isc_arith_except) ||
+			fb_utils::containsErrorCode(st, isc_decfloat_invalid_operation)))
+		{
+			throw;
+		}
+
 		tdbb->tdbb_status_vector->init();
 		return false;
 	}
+
+	scale = 0;
+	return true;
 }
 
 
