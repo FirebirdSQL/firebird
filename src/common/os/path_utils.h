@@ -172,6 +172,15 @@ public:
 		return value is 0 on success or error code on error.
 	**/
 	static int makeDir(const Firebird::PathName& path);
+
+	/** fixupSeparators makes path separators follow OS rules.
+	**/
+	static void fixupSeparators(char* path);
+
+	static void fixupSeparators(Firebird::PathName& path)
+	{
+		fixupSeparators(path.begin());
+	}
 };
 
 #endif // JRD_OS_PATH_UTILS_H

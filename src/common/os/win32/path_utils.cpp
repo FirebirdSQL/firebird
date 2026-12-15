@@ -200,3 +200,12 @@ int PathUtils::makeDir(const Firebird::PathName& path)
 {
 	return _mkdir(path.c_str()) ? errno : 0;
 }
+
+void PathUtils::fixupSeparators(char* path)
+{
+	for (; *path; ++path)
+	{
+		if (*path == '/')
+			*path = '\\';
+	}
+}

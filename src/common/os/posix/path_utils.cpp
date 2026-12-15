@@ -212,3 +212,12 @@ int PathUtils::makeDir(const Firebird::PathName& path)
 
 	return rc;
 }
+
+void PathUtils::fixupSeparators(char* path)
+{
+	for (; *path; ++path)
+	{
+		if (*path == '\\')
+			*path = '/';
+	}
+}
