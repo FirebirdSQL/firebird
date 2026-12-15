@@ -1078,6 +1078,10 @@ namespace Jrd
 		string	dpb_remote_address;
 		string	dpb_remote_host;
 		string	dpb_remote_os_user;
+		string	dpb_tls_subject;	// Tls: the verified client certificate (remote server only)
+		string	dpb_tls_issuer;
+		string	dpb_tls_serial;
+		string	dpb_tls_user;		// its Common Name: the login it stands for
 		string	dpb_client_version;
 		string	dpb_remote_protocol;
 		string	dpb_trusted_login;
@@ -7326,6 +7330,22 @@ void DatabaseOptions::get(const UCHAR* dpb, FB_SIZE_T dpb_length, bool& invalid_
 			}
 			break;
 
+		case isc_dpb_tls_subject:
+			getString(rdr, dpb_tls_subject);
+			break;
+
+		case isc_dpb_tls_issuer:
+			getString(rdr, dpb_tls_issuer);
+			break;
+
+		case isc_dpb_tls_serial:
+			getString(rdr, dpb_tls_serial);
+			break;
+
+		case isc_dpb_tls_user:
+			getString(rdr, dpb_tls_user);
+			break;
+
 		case isc_dpb_process_id:
 			dpb_remote_pid = rdr.getInt();
 			break;
@@ -7693,6 +7713,9 @@ static JAttachment* create_attachment(const PathName& alias_name,
 	attachment->att_remote_process = options.dpb_remote_process;
 	attachment->att_remote_host = options.dpb_remote_host;
 	attachment->att_remote_os_user = options.dpb_remote_os_user;
+	attachment->att_tls_subject = options.dpb_tls_subject;
+	attachment->att_tls_issuer = options.dpb_tls_issuer;
+	attachment->att_tls_serial = options.dpb_tls_serial;
 	attachment->att_client_version = options.dpb_client_version;
 	attachment->att_remote_protocol = options.dpb_remote_protocol;
 	attachment->att_ext_call_depth = options.dpb_ext_call_depth;
@@ -8805,6 +8828,27 @@ static void getUserInfo(UserId& user, const DatabaseOptions& options, const char
 	{
 		status_exception::raise(Arg::Gds(isc_long_login) << Arg::Num(name.length())
 														 << Arg::Num(USERNAME_LENGTH));
+	}
+
+	// Tls, TlsCertificateUser = Match: a network login must come with a client certificate that names this
+	// user (its Common Name), so a password alone -- or another user's certificate -- does not let anyone in
+	if (config && (*config)->getTlsCertificateUserMatch() && options.dpb_network_protocol.hasData() &&
+		!fb_utils::bootBuild())
+	{
+		string certUser(options.dpb_tls_user);
+		certUser.upper();
+		if (options.dpb_tls_user.isEmpty() || (name != options.dpb_tls_user && name != certUser))
+		{
+			string why;
+			if (options.dpb_tls_user.isEmpty())
+				why = "no client certificate";
+			else
+				why.printf("the client certificate is for %s", options.dpb_tls_user.c_str());
+			gds__log("Tls: login refused for %s from %s, database %s: TlsCertificateUser = Match and %s",
+				name.c_str(), options.dpb_remote_address.c_str(), aliasName, why.c_str());
+			(Arg::Gds(isc_login) << Arg::Gds(isc_random) <<
+				"TlsCertificateUser = Match: the login must be the user named in the client certificate").raise();
+		}
 	}
 
 	user.setUserName(name);

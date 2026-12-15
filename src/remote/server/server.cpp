@@ -37,6 +37,7 @@
 #include "../common/file_params.h"
 #endif
 #include "../remote/remote.h"
+#include "../remote/tls.h"
 #include "../common/file_params.h"
 #include "../common/ThreadStart.h"
 #include "../common/classes/timestamp.h"
@@ -2439,6 +2440,9 @@ static void addClumplets(ClumpletWriter* dpb_buffer,
 		address_record.insertString(isc_dpb_addr_crypt, port->port_crypt_name);
 	}
 
+	if (port->port_tls_state == PORT_TLS_ACTIVE)
+		flags |= isc_dpb_addr_flag_conn_tls;
+
 	if (flags)
 		address_record.insertInt(isc_dpb_addr_flags, flags);
 
@@ -2466,6 +2470,30 @@ static void addClumplets(ClumpletWriter* dpb_buffer,
 			dpb_buffer->deleteClumplet();
 		else
 			dpb_buffer->moveNext();
+	}
+
+	// Tls: the verified client certificate. Only this server may say who the certificate names -- remove any
+	// such item a client sent, then add the one from this connection's TLS session (if it carries a certificate).
+	static_assert(isc_dpb_tls_subject == isc_spb_tls_subject && isc_dpb_tls_issuer == isc_spb_tls_issuer &&
+		isc_dpb_tls_serial == isc_spb_tls_serial && isc_dpb_tls_user == isc_spb_tls_user,
+		"the DPB and SPB certificate tags must be the same numbers");
+	const UCHAR tlsTags[] = {isc_dpb_tls_subject, isc_dpb_tls_issuer, isc_dpb_tls_serial, isc_dpb_tls_user};
+	for (const UCHAR tag : tlsTags)
+		dpb_buffer->deleteWithTag(tag);
+
+	if (port->port_tls_state == PORT_TLS_ACTIVE)
+	{
+		string subject, issuer, serial, user;
+		if (Tls::peerIdentity(port->port_tls, subject, issuer, serial, user))
+		{
+			// a clumplet holds at most 255 bytes; a longer name is cut (the user name is far shorter)
+			const string* const values[] = {&subject, &issuer, &serial, &user};
+			for (unsigned i = 0; i < FB_NELEM(tlsTags); ++i)
+			{
+				if (values[i]->hasData())
+					dpb_buffer->insertString(tlsTags[i], values[i]->substr(0, MAX_UCHAR));
+			}
+		}
 	}
 
 	// Append information about the remote protocol

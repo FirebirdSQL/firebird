@@ -40,7 +40,9 @@ AllObjects += $(Common_Objects)
 COT1:= $(call dirObjects,common/tests)
 COT2:= $(call dirObjects,common/classes/tests)
 COT3:= $(call dirObjects,common/ipc/tests)
-Common_Test_Objects:= $(COT1) $(COT2) $(COT3) $(call makeObjects,yvalve,gds.cpp)
+# the wire-protocol TLS layer (remote/tls.cpp) depends on common only, so its tests run in common_test
+COT4:= $(call dirObjects,remote/tests) $(call makeObjects,remote,tls.cpp)
+Common_Test_Objects:= $(COT1) $(COT2) $(COT3) $(COT4) $(call makeObjects,yvalve,gds.cpp)
 
 AllObjects += $(Common_Test_Objects)
 

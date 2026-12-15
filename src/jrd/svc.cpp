@@ -344,6 +344,10 @@ void Service::getOptions(ClumpletReader& spb)
 		case isc_spb_utf8_filename:
 			svc_utf8 = true;
 			break;
+
+		case isc_spb_tls_user:		// Tls: the verified client certificate's Common Name (remote server only)
+			spb.getString(svc_tls_user);
+			break;
 		}
 	}
 }
@@ -628,6 +632,13 @@ void Service::fillDpb(ClumpletWriter& dpb)
 	{
 		dpb.insertInt(isc_dpb_process_id, svc_remote_pid);
 	}
+	// Tls: the service's own attachment (gbak, gfix, ... inside the server) carries the client's address, so
+	// it is checked as a network login: it must carry the certificate's user too -- the one this service verified (only the
+	// server sets this item: a client's own copy is removed before the service starts)
+	if (svc_tls_user.hasData())
+	{
+		dpb.insertString(isc_dpb_tls_user, svc_tls_user);
+	}
 }
 
 bool Service::utf8FileNames()
@@ -700,7 +711,7 @@ Service::Service(const TEXT* service_name, USHORT spb_length, const UCHAR* spb_d
 	svc_expected_db(getPool()), svc_trusted_role(false), svc_utf8(false),
 	svc_switches(getPool()), svc_perm_sw(getPool()), svc_address_path(getPool()),
 	svc_command_line(getPool()), svc_parallel_workers(0),
-	svc_network_protocol(getPool()), svc_remote_address(getPool()), svc_remote_process(getPool()),
+	svc_network_protocol(getPool()), svc_remote_address(getPool()), svc_tls_user(getPool()), svc_remote_process(getPool()),
 	svc_remote_pid(0), svc_trace_manager(NULL), svc_crypt_callback(crypt_callback),
 	svc_existence(FB_NEW_POOL(*getDefaultMemoryPool()) SvcMutex(this)),
 	svc_stdin_size_requested(0), svc_stdin_buffer(NULL), svc_stdin_size_preload(0),
@@ -790,6 +801,26 @@ Service::Service(const TEXT* service_name, USHORT spb_length, const UCHAR* spb_d
 		{
 			status_exception::raise(Arg::Gds(isc_long_login) <<
 				Arg::Num(svc_username.length()) << Arg::Num(USERNAME_LENGTH));
+		}
+
+		// Tls, TlsCertificateUser = Match: as for a database login -- a network login to the services manager
+		// must come with a client certificate that names this user
+		if (svc_network_protocol.hasData() && Config::getDefaultConfig()->getTlsCertificateUserMatch())
+		{
+			string certUser(svc_tls_user);
+			certUser.upper();
+			if (svc_tls_user.isEmpty() || (svc_username != svc_tls_user && svc_username != certUser))
+			{
+				string why;
+				if (svc_tls_user.isEmpty())
+					why = "no client certificate";
+				else
+					why.printf("the client certificate is for %s", svc_tls_user.c_str());
+				gds__log("Tls: services manager login refused for %s from %s: TlsCertificateUser = Match and %s",
+					svc_username.c_str(), svc_remote_address.c_str(), why.c_str());
+				status_exception::raise(Arg::Gds(isc_service_att_err) << Arg::Gds(isc_login) << Arg::Gds(isc_random) <<
+					"TlsCertificateUser = Match: the login must be the user named in the client certificate");
+			}
 		}
 
 		// Check that the validated user has the authority to access this service

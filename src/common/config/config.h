@@ -82,7 +82,11 @@ inline constexpr int WIRE_CRYPT_DISABLED = 0;
 inline constexpr int WIRE_CRYPT_ENABLED = 1;
 inline constexpr int WIRE_CRYPT_REQUIRED = 2;
 
-enum WireCryptMode {WC_CLIENT, WC_SERVER};		// Have different defaults
+enum WireCryptMode {WC_CLIENT, WC_SERVER};
+
+const int TLS_DISABLED = 0;
+const int TLS_ENABLED = 1;		// server: accept TLS and plain connections; client: TLS, plain if the server has no TLS
+const int TLS_REQUIRED = 2;	// TLS or no connection		// Have different defaults
 
 inline constexpr int MODE_SUPER = 0;
 inline constexpr int MODE_SUPERCLASSIC = 1;
@@ -188,6 +192,14 @@ enum ConfigKey
 	KEY_MAX_PARALLEL_WORKERS,
 	KEY_OPTIMIZE_FOR_FIRST_ROWS,
 	KEY_ALLOW_UPDATE_OVERWRITE,
+	KEY_TLS,
+	KEY_TLS_CERTIFICATE_FILE,
+	KEY_TLS_KEY_FILE,
+	KEY_TLS_CA_FILE,
+	KEY_TLS_CLIENT_CERTIFICATE,
+	KEY_TLS_CRL_FILE,
+	KEY_TLS_CERTIFICATE_USER,
+	KEY_TLS_MIN_VERSION,
 	MAX_CONFIG_KEY		// keep it last
 };
 
@@ -302,7 +314,15 @@ inline constexpr ConfigEntry entries[MAX_CONFIG_KEY] =
 	{TYPE_INTEGER,	"ParallelWorkers",			true,	1},
 	{TYPE_INTEGER,	"MaxParallelWorkers",		true,	1},
 	{TYPE_BOOLEAN,	"OptimizeForFirstRows",		false,	false},
-	{TYPE_BOOLEAN,	"AllowUpdateOverwrite",		false,	true}
+	{TYPE_BOOLEAN,	"AllowUpdateOverwrite",		false,	true},
+	{TYPE_STRING,	"Tls",					false,	"Disabled"},	// TLS under the wire protocol: Disabled | Enabled | Required
+	{TYPE_STRING,	"TlsCertificateFile",		false,	nullptr},		// PEM certificate chain (server: required for TLS; client: optional, for mutual TLS)
+	{TYPE_STRING,	"TlsKeyFile",				false,	nullptr},		// PEM private key of TlsCertificateFile
+	{TYPE_STRING,	"TlsCaFile",				false,	nullptr},		// PEM CA bundle: client verifies the server (and its name) against it; server verifies client certificates
+	{TYPE_STRING,	"TlsClientCertificate",		false,	"Optional"},	// server: Optional | Required (a client certificate from TlsCaFile or no connection)
+	{TYPE_STRING,	"TlsCrlFile",				false,	nullptr},		// PEM certificate revocation lists, checked for every certificate in the chain
+	{TYPE_STRING,	"TlsCertificateUser",		false,	"Any"},			// engine: Any | Match (the login must equal the client certificate's CN)
+	{TYPE_STRING,	"TlsMinVersion",			false,	"1.3"}			// the oldest TLS version accepted: 1.3 | 1.2 (1.2 = ECDHE with AES-GCM only)
 };
 
 
@@ -581,6 +601,22 @@ public:
 	CONFIG_GET_PER_DB_STR(getSecurityDatabase, KEY_SECURITY_DATABASE);
 
 	int getWireCrypt(WireCryptMode wcMode) const;
+
+	int getTls() const;		// TLS_DISABLED / ENABLED / REQUIRED
+
+	CONFIG_GET_PER_DB_STR(getTlsCertificateFile, KEY_TLS_CERTIFICATE_FILE);
+
+	CONFIG_GET_PER_DB_STR(getTlsKeyFile, KEY_TLS_KEY_FILE);
+
+	CONFIG_GET_PER_DB_STR(getTlsCaFile, KEY_TLS_CA_FILE);
+
+	bool getTlsClientCertificateRequired() const;	// TlsClientCertificate = Required
+
+	CONFIG_GET_PER_DB_STR(getTlsCrlFile, KEY_TLS_CRL_FILE);
+
+	bool getTlsCertificateUserMatch() const;		// TlsCertificateUser = Match
+
+	bool getTlsAllow12() const;		// TlsMinVersion = 1.2 (default 1.3)
 
 	CONFIG_GET_PER_DB_BOOL(getRemoteAccess, KEY_REMOTE_ACCESS);
 
