@@ -1378,7 +1378,6 @@ private:
 				{
 					MetaString optionName = (const char*) option;
 					string optionValue = (const char*) value;
-					optionValue.trim();
 					ExternalValueType optionType = ExternalValueType::TYPE_STRING;
 					if (!type.null)
 						optionType = ExternalValueType(SSHORT(type));
