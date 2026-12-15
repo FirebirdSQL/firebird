@@ -1459,6 +1459,12 @@ void get_array(BurpGlobals* tdgbl, burp_rel* relation, UCHAR* record_buffer)
 
 		case att_array_dimensions:
 			field->fld_dimensions = (SSHORT) get_int32(tdgbl);
+			if (field->fld_dimensions > MAX_DIMENSION)
+			{
+				BURP_error(267, true, tdgbl->mvol_old_file);
+				// msg 267 backup file %s might be corrupt
+			}
+
 			end_ranges = fld_ranges + 2 * field->fld_dimensions;
 			for (range = fld_ranges; range < end_ranges; range += 2)
 			{
@@ -1971,7 +1977,6 @@ void get_blob(BurpGlobals* tdgbl, const burp_fld* fields, UCHAR* record_buffer)
 	}
 
 	// Create new blob
-
 	ISC_QUAD* blob_id = (ISC_QUAD*) ((UCHAR*) record_buffer + field->fld_offset);
 	ISC_STATUS_ARRAY status_vector;
 	UserBlob blob(status_vector);
@@ -1985,7 +1990,7 @@ void get_blob(BurpGlobals* tdgbl, const burp_fld* fields, UCHAR* record_buffer)
 
 	// Allocate blob buffer if static buffer is too short
 	BlobBuffer static_buffer;
-	UCHAR* const buffer = static_buffer.getBuffer(max_segment);
+	UCHAR* buffer = static_buffer.getBuffer(max_segment);
 
 	// Eat up blob segments
 
@@ -1995,6 +2000,7 @@ void get_blob(BurpGlobals* tdgbl, const burp_fld* fields, UCHAR* record_buffer)
 		length |= get(tdgbl) << 8;
 		if (length)
 		{
+			buffer = static_buffer.getBuffer(length);
 			get_block(tdgbl, buffer, length);
 		}
 		if (!blob.putSegment(length, buffer))
