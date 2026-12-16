@@ -5605,7 +5605,10 @@ ValueExprNode* DerivedExprNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 			const auto outerStream = csb->csb_rpt[i].csb_outer_stream;
 
 			if (!outerStream.has_value())
+			{
+				fb_assert(false);
 				ERR_post(Arg::Gds(isc_random) << "Invalid blr_derived_expr: mixed outer and inner streams");
+			}
 
 			outerStreamList.add(outerStream.value());
 		}
