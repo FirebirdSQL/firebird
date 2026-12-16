@@ -615,6 +615,9 @@ static bool		packet_send(rem_port*, const SCHAR*, SSHORT);
 static rem_port*		receive(rem_port*, PACKET *);
 static rem_port*		select_accept(rem_port*);
 static bool		is_listener(const rem_port*);
+static bool		auth_handshake_active(rem_port*);
+static bool		auth_handshake_expired(rem_port*, SINT64);
+static bool		auth_handshake_time_left(rem_port*, SINT64, SLONG*);
 
 static void		select_port(rem_port*, Select*, RemPortPtr&);
 static bool		select_multi(rem_port*, UCHAR* buffer, SSHORT bufsize, SSHORT* length, RemPortPtr&);
@@ -2543,11 +2546,39 @@ static rem_port* receive( rem_port* main_port, PACKET * packet)
 	return main_port;
 }
 
+
 static bool is_listener(const rem_port* port)
 {
 	return port && (port->port_server_flags & SRVR_multi_client) &&
 		!(port->port_flags & (PORT_server | PORT_async));
 }
+
+
+static bool auth_handshake_active(rem_port* port)
+{
+	return port->port_srv_auth;
+}
+
+
+static bool auth_handshake_expired(rem_port* port, SINT64 now)
+{
+	if (!auth_handshake_active(port) || !port->port_auth_started)
+		return false;
+
+	return now - port->port_auth_started >= port->port_auth_timeout;
+}
+
+
+static bool auth_handshake_time_left(rem_port* port, SINT64 now, SLONG* seconds)
+{
+	if (!auth_handshake_active(port) || !port->port_auth_started)
+		return false;
+
+	const SINT64 elapsed = now - port->port_auth_started;
+	*seconds = elapsed < port->port_auth_timeout ? port->port_auth_timeout - elapsed : 0;
+	return true;
+}
+
 
 static bool select_multi(rem_port* main_port, UCHAR* buffer, SSHORT bufsize, SSHORT* length,
 						 RemPortPtr& port)
@@ -2779,6 +2810,12 @@ static bool select_wait( rem_port* main_port, Select* selct)
 					// don't wait on still listening (not connected) async port
 					!(port->port_handle == INVALID_SOCKET && (port->port_flags & PORT_async)))
  				{
+					if (auth_handshake_expired(port, selct->slct_time))
+					{
+						port->port_state = rem_port::BROKEN;
+						port->port_dummy_timeout = -1;
+					}
+
 					// Adjust down the port's keepalive timer.
 
 					if (port->port_dummy_packet_interval)
@@ -3463,7 +3500,19 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 	timeval timeout{};
 	timeval* time_ptr = NULL;
 
-	if (port->port_protocol == 0)
+	SLONG authTimeLeft = 0;
+	if (auth_handshake_time_left(port, time(NULL), &authTimeLeft))
+	{
+		if (authTimeLeft <= 0)
+		{
+			port->port_state = rem_port::BROKEN;
+			return false;
+		}
+
+		timeout.tv_sec = authTimeLeft;
+		time_ptr = &timeout;
+	}
+	else if (port->port_protocol == 0)
 	{
 		// If the protocol is 0 we are still in the process of establishing
 		// a connection. Add a time out to the wait.
@@ -3550,7 +3599,7 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 
 			if (!slct_count)
 			{
-				if (port->port_protocol == 0)
+				if (port->port_protocol == 0 || auth_handshake_active(port))
 					return false;
 
 #ifdef DEBUG
