@@ -3386,6 +3386,15 @@ ISC_STATUS rem_port::end_statement(P_SQLFREE* free_stmt, PACKET* sendL)
 	LocalStatus ls;
 	CheckStatusWrapper status_vector(&ls);
 
+	// Reject packets without a valid free option: they would skip cursor
+	// cleanup but still hit the reset branch below, leaving rsr_rtr NULL
+	// while the cursor stays registered in rtr_cursors
+	if (!(free_stmt->p_sqlfree_option & (DSQL_drop | DSQL_unprepare | DSQL_close)))
+	{
+		Arg::Gds(isc_dsql_command_err).copyTo(&status_vector);
+		return this->send_response(sendL, 0, 0, &status_vector, true);
+	}
+
 	getHandle(statement, free_stmt->p_sqlfree_statement);
 
 	if (free_stmt->p_sqlfree_option & (DSQL_drop | DSQL_unprepare | DSQL_close))
