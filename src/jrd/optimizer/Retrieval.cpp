@@ -2540,7 +2540,9 @@ bool Retrieval::validateStarts(IndexScratch* indexScratch,
 		// STARTING WITH compares the prefix with the text of the value.
 		// Thus the index is usable only if its key is a string,
 		// the same rule as for the regular indices below.
-		const auto itype = idx->idx_rpt[segment].idx_itype;
+		// Expression indices are always single-segment
+		fb_assert(idx->idx_count == 1);
+		const auto itype = idx->idx_rpt[0].idx_itype;
 
 		if (!(itype == idx_string ||
 				itype == idx_byte_array ||
