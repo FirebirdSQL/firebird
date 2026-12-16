@@ -828,7 +828,7 @@ const string ForeignTableAdapter::getOriginalTableName() const
 	else
 		schemaQualifiedName += m_relation->getName().object.toQuotedString();
 
-	return schemaQualifiedName;
+	return QualifiedName(schemaQualifiedName).toQuotedString();
 }
 
 const string ForeignTableAdapter::getOriginalFieldName(const MetaName& name) const
@@ -847,7 +847,7 @@ const string ForeignTableAdapter::getOriginalFieldName(const MetaName& name) con
 		}
 	}
 
-	return origName;
+	return QualifiedName(origName).toQuotedString();
 }
 
 // In the case of a new record, read-only field indexes are saved
