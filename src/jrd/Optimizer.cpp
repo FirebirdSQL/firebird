@@ -2511,8 +2511,22 @@ bool OptimizerRetrieval::validateStarts(IndexScratch* indexScratch, ComparativeB
 
 	if (indexScratch->idx->idx_flags & idx_expressn)
 	{
-		// AB: What if the expression contains a number/float etc.. and
-		// we use starting with against it? Is that allowed?
+		// STARTING WITH compares the prefix with the text of the value.
+		// Thus the index is usable only if its key is a string,
+		// the same rule as for the regular indices below.
+
+		// Expression indices are always single-segment
+		fb_assert(indexScratch->idx->idx_count == 1);
+		const USHORT itype = indexScratch->idx->idx_rpt[0].idx_itype;
+
+		if (!(itype == idx_string ||
+			itype == idx_byte_array ||
+			itype == idx_metadata ||
+			itype >= idx_first_intl_string))
+		{
+			return false;
+		}
+
 		fb_assert(indexScratch->idx->idx_expression != NULL);
 
 		if (!(checkExpressionIndex(csb, indexScratch->idx, field, stream) ||
