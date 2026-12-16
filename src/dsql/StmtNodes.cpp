@@ -3328,8 +3328,8 @@ DmlNode* EraseNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 	EraseNode* node = FB_NEW_POOL(pool) EraseNode(pool);
 	node->stream = csb->csb_rpt[n].csb_stream;
-	node->localTableNumber = csb->csb_rpt[n].csb_local_table_number;
-	node->localTableOuterDecl = csb->csb_rpt[n].csb_outer_local_table;
+	node->localTableNumber = csb->csb_rpt[node->stream].csb_local_table_number;
+	node->localTableOuterDecl = csb->csb_rpt[node->stream].csb_outer_local_table;
 
 	if (csb->csb_blr_reader.peekByte() == blr_marks)
 		node->marks |= PAR_marks(csb);
