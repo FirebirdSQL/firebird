@@ -38,6 +38,8 @@
 #include "../common/os/mod_loader.h"
 #include "../jrd/license.h"
 #include "../common/classes/ImplementHelper.h"
+#include "../common/utils_proto.h"
+#include "../common/sha2/sha2.h"
 
 #ifdef DEV_BUILD
 Firebird::AtomicCounter rem_port::portCounter;
@@ -951,7 +953,7 @@ static void addMultiPartConnectParameter(const T& dataToAdd,
 	}
 }
 
-void ClntAuthBlock::extractDataFromPluginTo(Firebird::ClumpletWriter& user_id)
+bool ClntAuthBlock::extractDataFromPluginTo(Firebird::ClumpletWriter& user_id)
 {
 	// Add user login name
 	if (cliOrigUserName.hasData())
@@ -982,7 +984,17 @@ void ClntAuthBlock::extractDataFromPluginTo(Firebird::ClumpletWriter& user_id)
 	addMultiPartConnectParameter(dataFromPlugin, user_id, CNCT_specific_data);
 
 	// Client's wirecrypt requested level
-	user_id.insertInt(CNCT_client_crypt, clntConfig->getWireCrypt(Firebird::WC_CLIENT));
+	bool asymmCryptRequired = true;
+	auto wireCrypt = clntConfig->getWireCrypt(Firebird::WC_CLIENT);
+	if (wireCrypt == Firebird::WIRE_CRYPT_ASYMMETRIC)
+		wireCrypt = Firebird::WIRE_CRYPT_REQUIRED;
+	else
+		asymmCryptRequired = false;
+
+	user_id.insertInt(CNCT_client_crypt, wireCrypt);
+	user_id.insertInt(CNCT_asymm_crypt, 1);
+
+	return asymmCryptRequired;
 }
 
 void ClntAuthBlock::resetClnt(const CSTRING* listStr)
@@ -1062,7 +1074,7 @@ Firebird::RefPtr<const Firebird::Config> REMOTE_get_config(const Firebird::PathN
 	return config;
 }
 
-void REMOTE_check_response(Firebird::IStatus* warning, Rdb* rdb, PACKET* packet, bool checkKeys)
+void REMOTE_check_response(Firebird::IStatus* warning, Rdb* rdb, PACKET* packet, bool checkKeys, ClntAuthBlock* cBlock)
 {
 /**************************************
  *
@@ -1075,10 +1087,10 @@ void REMOTE_check_response(Firebird::IStatus* warning, Rdb* rdb, PACKET* packet,
  *
  **************************************/
 
-	rdb->rdb_port->checkResponse(warning, packet, checkKeys);
+	rdb->rdb_port->checkResponse(warning, packet, checkKeys, cBlock);
 }
 
-void rem_port::checkResponse(Firebird::IStatus* warning, PACKET* packet, bool checkKeys)
+void rem_port::checkResponse(Firebird::IStatus* warning, PACKET* packet, bool checkKeys, ClntAuthBlock* cBlock)
 {
 /**************************************
  *
@@ -1147,7 +1159,19 @@ void rem_port::checkResponse(Firebird::IStatus* warning, PACKET* packet, bool ch
 		return;
 	}
 
-	HANDSHAKE_DEBUG(fprintf(stderr, "Raising exception %d in checkResponse\n", vector[1] ? vector[1] : isc_net_read_err));
+	if (pktErr == isc_miss_wirecrypt && cBlock && cBlock->getConfig() &&
+		(*cBlock->getConfig())->getWireCrypt(Firebird::WC_CLIENT) >= Firebird::WIRE_CRYPT_REQUIRED)
+	{
+		if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
+		{
+			(Firebird::Arg::Gds(isc_random) << 
+				"Server does not support required asymmetric wire encryption").raise();
+		}
+
+		(Firebird::Arg::Gds(isc_random) << "Server does not support required wire encryption").raise();
+	}
+
+	HANDSHAKE_DEBUG(fprintf(stderr, "Raising exception %d in checkResponse\n", pktErr ? pktErr : isc_net_read_err));
 
 	if (!vector[1])
 	{
@@ -1198,6 +1222,9 @@ void rem_port::addServerKeys(const CSTRING* passedStr)
 				currentKey->addSpecificData(plugin, len, data);
 			}
 			break;
+		case TAG_ASYMMETRIC:
+			port_crypt_asymmetric = WIRECRYPT_ASYMMETRIC;
+			break;
 		}
 	}
 }
@@ -1225,6 +1252,11 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 	}
 
 	if (srvKey.type != cryptKey->keyName)
+	{
+		return false;
+	}
+
+	if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED && !cryptKey->isAsymmetric())
 	{
 		return false;
 	}
@@ -1262,6 +1294,10 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 						specificData->getCount(), specificData->begin());
 					check(&st, isc_wish_list);
 				}
+
+				// Check asymmetric support
+				if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC)
+					cryptKey->makeAsymmetric(false);
 
 				// Pass key to plugin
 				cp.plugin()->setKey(&statusWrapper, cryptKey);
@@ -1662,6 +1698,34 @@ const void* InternalCryptKey::getDecryptKey(unsigned* length)
 	return decrypt.getCount() > 0 ? decrypt.get(length) : encrypt.get(length);
 }
 
+namespace
+{
+	const char* const SALT_TO_SERVER = "ServerDirection";
+	const char* const SALT_TO_CLIENT = "ClientDirection";
+}
+
+void InternalCryptKey::makeAsymmetric(bool onServer)
+{
+	if (isAsymmetric())
+		return;
+
+	HANDSHAKE_DEBUG(fprintf(stderr, "makeAsymmetric on %s\n", onServer ? "server" : "client"));
+
+	// order is important - we use old encrypt key to build decrypt one
+	decrypt.rehash(onServer ? SALT_TO_SERVER : SALT_TO_CLIENT, encrypt);
+	encrypt.rehash(onServer ? SALT_TO_CLIENT : SALT_TO_SERVER, encrypt);
+}
+
+void InternalCryptKey::Key::rehash(const char* salt, const Key& key)
+{
+	Firebird::sha256 sha;
+
+	sha.process(salt);
+	sha.process(key.getCount(), key.begin());
+
+	clear();
+	sha.getHash(*this);
+}
 
 signed char wcCompatible[3][3] = {
 /*				 DISABLED				ENABLED					REQUIRED */
