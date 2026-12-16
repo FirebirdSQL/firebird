@@ -120,6 +120,7 @@ static void restartRequest(const Request* request, jrd_tra* transaction);
 static void copyOuterStream(thread_db* tdbb, CompilerScratch* csb, StreamType innerStream,
 	StreamType outerStream, bool expandViews);
 static void markOuterStreamUpdate(CompilerScratch* csb, StreamType stream);
+static void setOuterStreamLocalTable(CompilerScratch* csb, StreamType innerStream);
 static void revertParametersOrder(Array<dsql_par*>& parameters);
 static void validateExpressions(thread_db* tdbb, const Array<ValidateInfo>& validations);
 
@@ -9966,6 +9967,14 @@ DmlNode* OuterMapNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch*
 
 				csb->csb_localTables[innerNumber] = csb->mainCsb->csb_localTables[outerNumber];
 				csb->outerLocalTablesMap.put(innerNumber, outerNumber);
+
+				// Streams of main routine cursors already mapped may be of this local table.
+				for (StreamType stream = 0; stream < csb->csb_n_stream; ++stream)
+				{
+					if (csb->csb_rpt[stream].csb_outer_stream.has_value())
+						setOuterStreamLocalTable(csb, stream);
+				}
+
 				break;
 			}
 
@@ -13097,6 +13106,9 @@ static void copyOuterStream(thread_db* tdbb, CompilerScratch* csb, StreamType in
 	inner->csb_format = outer->csb_format;
 	inner->csb_internal_format = outer->csb_internal_format;
 	inner->csb_cursor_number = outer->csb_cursor_number;
+	inner->csb_alias = outer->csb_alias;
+
+	setOuterStreamLocalTable(csb, innerStream);
 
 	if (!expandViews)
 		return;
@@ -13150,6 +13162,31 @@ static void markOuterStreamUpdate(CompilerScratch* csb, StreamType stream)
 {
 	if (const auto outerStream = csb->csb_rpt[stream].csb_outer_stream; outerStream.has_value())
 		csb->mainCsb->csb_rpt[outerStream.value()].csb_flags |= csb_update;
+}
+
+// Set the local table of an inner stream representing a main routine stream of a declared local table.
+// The inner local table number is the one mapped by blr_outer_map_local_table, which may be parsed
+// before or after the stream map (blr_outer_map_context), so this is called in both cases.
+static void setOuterStreamLocalTable(CompilerScratch* csb, StreamType innerStream)
+{
+	auto inner = &csb->csb_rpt[innerStream];
+	const auto outer = &csb->mainCsb->csb_rpt[inner->csb_outer_stream.value()];
+
+	if (!outer->csb_local_table_number.has_value())
+		return;
+
+	// Sub-routines are not nested, so local tables of the main routine are not outer there.
+	fb_assert(!outer->csb_outer_local_table);
+
+	for (const auto& [innerNumber, outerNumber] : csb->outerLocalTablesMap)
+	{
+		if (outerNumber == outer->csb_local_table_number.value())
+		{
+			inner->csb_local_table_number = innerNumber;
+			inner->csb_outer_local_table = true;
+			break;
+		}
+	}
 }
 
 // Turn a cursor reference into a record selection expression.
@@ -13230,6 +13267,15 @@ static dsql_ctx* dsqlPassCursorContext(DsqlCompilerScratch* dsqlScratch, const M
 		*innerContext = *context;
 		innerContext->ctx_context = *dsqlScratch->outerContextsMap.get(context->ctx_context);
 		innerContext->ctx_scope_level = dsqlScratch->scopeLevel;
+
+		// A declared local table of the main routine is also mapped (blr_outer_map_local_table),
+		// as positioned UPDATE/DELETE need the local table in the sub-routine.
+		if (const auto relation = context->ctx_relation; relation && (relation->rel_flags & REL_ltt_declared))
+		{
+			fb_assert(!context->ctx_local_table_outer);
+			dsqlScratch->getOuterLocalTableNumber(relation->rel_local_table_number.value());
+			innerContext->ctx_local_table_outer = true;
+		}
 
 		context = innerContext;
 	}
