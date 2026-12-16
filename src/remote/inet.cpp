@@ -762,7 +762,7 @@ static string makeAuxUnixSocketPath(const string& mainSocketPath)
 #endif // HAVE_AF_UNIX_SUPPORT
 
 
-rem_port* INET_analyze(ClntAuthBlock* cBlock,
+rem_port* INET_analyze(ClntAuthBlock& cBlock,
 					   const PathName& file_name,
 					   const TEXT* node_name,
 					   bool uv_flag,
@@ -796,10 +796,7 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 
 	// Pick up some user identification information
 	ClumpletWriter user_id(ClumpletReader::UnTagged, 64000);
-	if (cBlock)
-	{
-		cBlock->extractDataFromPluginTo(user_id);
-	}
+	bool asymmCryptRequired = cBlock.extractDataFromPluginTo(user_id);
 
 	string buffer;
 	int eff_gid;
@@ -871,6 +868,9 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 	}
 
 	rem_port* port = inet_try_connect(packet, rdb, file_name, node_name, dpb, config, ref_db_name, af);
+	if (!asymmCryptRequired)
+		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;	// Set here to NO auto ASYMM support
+
 	P_ACPT* accept;
 
 	for (;;)
@@ -881,21 +881,15 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 		case op_accept_data:
 		case op_cond_accept:
 			accept = &packet->p_acpd;
-			if (cBlock)
-			{
-				cBlock->storeDataForPlugin(packet->p_acpd.p_acpt_data.cstr_length,
-										   packet->p_acpd.p_acpt_data.cstr_address);
-				cBlock->authComplete = packet->p_acpd.p_acpt_authenticated;
-				port->addServerKeys(&packet->p_acpd.p_acpt_keys);
-				cBlock->resetClnt(&packet->p_acpd.p_acpt_keys);
-			}
+			cBlock.storeDataForPlugin(packet->p_acpd.p_acpt_data.cstr_length,
+									   packet->p_acpd.p_acpt_data.cstr_address);
+			cBlock.authComplete = packet->p_acpd.p_acpt_authenticated;
+			port->addServerKeys(&packet->p_acpd.p_acpt_keys);
+			cBlock.resetClnt(&packet->p_acpd.p_acpt_keys);
 			break;
 
 		case op_accept:
-			if (cBlock)
-			{
-				cBlock->resetClnt();
-			}
+			cBlock.resetClnt();
 			accept = &packet->p_acpt;
 			break;
 
