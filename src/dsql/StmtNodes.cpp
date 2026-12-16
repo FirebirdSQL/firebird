@@ -3468,7 +3468,7 @@ StmtNode* EraseNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	if (relation->dsqlName.schema.hasData() ||
 		relation->dsqlName.package.hasData() ||
-		dsqlCursorName.hasData())
+		(dsqlCursorName.hasData() && !dsqlScratch->getLocalTable(relation->dsqlName.object)))
 	{
 		dsqlScratch->qualifyExistingName(relation->dsqlName, obj_relation);
 	}
@@ -9102,7 +9102,7 @@ StmtNode* ModifyNode::internalDsqlPass(DsqlCompilerScratch* dsqlScratch, bool up
 
 	if (relation->dsqlName.schema.hasData() ||
 		relation->dsqlName.package.hasData() ||
-		dsqlCursorName.hasData())
+		(dsqlCursorName.hasData() && !dsqlScratch->getLocalTable(relation->dsqlName.object)))
 	{
 		dsqlScratch->qualifyExistingName(relation->dsqlName, obj_relation);
 	}
@@ -13182,9 +13182,9 @@ static dsql_ctx* dsqlPassCursorContext(DsqlCompilerScratch* dsqlScratch, const M
 
 	for (auto& recSource : temp->items)
 	{
-		if (auto relNode = nodeAs<RelationSourceNode>(recSource))
+		if (nodeIs<RelationSourceNode>(recSource) || nodeIs<LocalTableSourceNode>(recSource))
 		{
-			dsql_ctx* candidate = relNode->dsqlContext;
+			dsql_ctx* candidate = recSource->dsqlContext;
 			DEV_BLKCHK(candidate, dsql_type_ctx);
 			const dsql_rel* relation = candidate->ctx_relation;
 
@@ -13202,7 +13202,6 @@ static dsql_ctx* dsqlPassCursorContext(DsqlCompilerScratch* dsqlScratch, const M
 					context = candidate;
 			}
 		}
-		//// TODO: LocalTableSourceNode
 		else if (nodeIs<AggregateSourceNode>(recSource))
 		{
 			// cursor with aggregation is not updatable
