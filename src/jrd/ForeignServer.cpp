@@ -819,16 +819,20 @@ const string ForeignTableAdapter::getOriginalTableName() const
 
 	if (m_tableOptions.exist(MetaName(FOREIGN_TABLE_SCHEMA_NAME)))
 	{
-		schemaQualifiedName += m_tableOptions.get(MetaName(FOREIGN_TABLE_SCHEMA_NAME))->m_value;
+		schemaQualifiedName += QualifiedName(m_tableOptions.get(MetaName(FOREIGN_TABLE_SCHEMA_NAME))->m_value).
+			toQuotedString();
 		schemaQualifiedName += ".";
 	}
 
 	if (m_tableOptions.exist(MetaName(FOREIGN_TABLE_NAME)))
-		schemaQualifiedName += m_tableOptions.get(MetaName(FOREIGN_TABLE_NAME))->m_value;
+	{
+		schemaQualifiedName += QualifiedName(m_tableOptions.get(MetaName(FOREIGN_TABLE_NAME))->m_value)
+			.toQuotedString();
+	}
 	else
 		schemaQualifiedName += m_relation->getName().object.toQuotedString();
 
-	return QualifiedName(schemaQualifiedName).toQuotedString();
+	return schemaQualifiedName;
 }
 
 const string ForeignTableAdapter::getOriginalFieldName(const MetaName& name) const
