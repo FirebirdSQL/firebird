@@ -11397,6 +11397,8 @@ non_reserved_word
 	| CONCURRENTLY
 	| VALIDATE
 	| WRAPPER
+	| SERVER
+	| OPTIONS
 	;
 
 %%
