@@ -3,6 +3,10 @@
 #include "firebird.h"
 #include "../utils_proto.h"
 
+#if defined(LINUX) && !defined(ANDROID)
+#include <sys/resource.h>
+#endif
+
 
 BOOST_AUTO_TEST_SUITE(UtilsSuite)
 BOOST_AUTO_TEST_SUITE(RecursionChecks)
@@ -42,6 +46,21 @@ BOOST_AUTO_TEST_CASE(StackSizeTest)
 
 	BOOST_TEST_CHECK(counter > 100); // Check error is not instant
 }
+
+#if defined(LINUX) && !defined(ANDROID)
+BOOST_AUTO_TEST_CASE(MainStackGrowthTest)
+{
+	// Exercise more than the initial stack mapping on musl
+	struct rlimit lim{};
+	BOOST_REQUIRE(getrlimit(RLIMIT_STACK, &lim) == 0);
+	if (lim.rlim_cur < 2 * 1024 * 1024)
+		return;
+
+	counter = 0;
+	BOOST_CHECK_NO_THROW(recursionTest(1024));
+	BOOST_TEST_CHECK(counter == 1024);
+}
+#endif
 
 BOOST_AUTO_TEST_CASE(StackValidSizeTest)
 {

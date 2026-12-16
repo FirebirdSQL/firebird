@@ -3446,8 +3446,8 @@ DmlNode* EraseNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 	EraseNode* node = FB_NEW_POOL(pool) EraseNode(pool);
 	node->stream = csb->csb_rpt[n].csb_stream;
-	node->localTableNumber = csb->csb_rpt[n].csb_local_table_number;
-	node->localTableOuterDecl = csb->csb_rpt[n].csb_outer_local_table;
+	node->localTableNumber = csb->csb_rpt[node->stream].csb_local_table_number;
+	node->localTableOuterDecl = csb->csb_rpt[node->stream].csb_outer_local_table;
 
 	if (csb->csb_blr_reader.peekByte() == blr_marks)
 		node->marks |= PAR_marks(csb);
@@ -11330,7 +11330,7 @@ SetGeneratorNode* SetGeneratorNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	CMP_post_access(tdbb, csb, generator.secName.schema, 0, SCL_usage, obj_schemas,
 		QualifiedName(generator.name.schema));
 
-	CMP_post_access(tdbb, csb, generator.secName.object, 0, SCL_usage, obj_generators, generator.name);
+	CMP_post_access(tdbb, csb, generator.secName.object, 0, SCL_alter, obj_generators, generator.name);
 
 	return this;
 }
@@ -14136,7 +14136,9 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 	if (!relation)
 		return;
 
-	std::optional<IdentityType> identityType;
+	// A table may have more than one identity column, so track what was found in all assignments.
+	bool hasIdentity = false;
+	bool hasAlwaysIdentity = false;
 
 	for (FB_SIZE_T i = compoundNode->statements.getCount(); i--; )
 	{
@@ -14150,18 +14152,25 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 
 		if (assignToField)
 		{
+			// Walk from the target relation down to the base table field for each assignment.
+			jrd_rel* fieldRelation = relation;
 			int fieldId = assignToField->fieldId;
 			jrd_fld* fld;
 
 			while (true)
 			{
 				if (assignToField->fieldStream == stream &&
-					(fld = MET_get_field(relation, fieldId)))
+					(fld = MET_get_field(fieldRelation, fieldId)))
 				{
 					if (insertOverride && fld->fld_identity_type.has_value())
 					{
 						if (insertOverride->has_value() || !nodeIs<DefaultNode>(assignFrom))
-							identityType = fld->fld_identity_type;
+						{
+							hasIdentity = true;
+
+							if (fld->fld_identity_type == IDENT_TYPE_ALWAYS)
+								hasAlwaysIdentity = true;
+						}
 
 						if (*insertOverride == OverrideClause::USER_VALUE)
 						{
@@ -14175,15 +14184,16 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 						if (nodeIs<DefaultNode>(assignFrom))
 							compoundNode->statements.remove(i);
 					}
-					else if (relation->isView() && fld->fld_source_rel_field.first.hasData())
+					else if (fieldRelation->isView() && fld->fld_source_rel_field.first.hasData())
 					{
-						relation = MetadataCache::getVersioned<Cached::Relation>(tdbb, fld->fld_source_rel_field.first, CacheFlag::AUTOCREATE);
+						fieldRelation = MetadataCache::getVersioned<Cached::Relation>(tdbb,
+							fld->fld_source_rel_field.first, CacheFlag::AUTOCREATE);
 
-						fb_assert(relation);
-						if (!relation)
-							return;
+						fb_assert(fieldRelation);
+						if (!fieldRelation)
+							break;
 
-						if ((fieldId = MET_lookup_field(tdbb, relation, fld->fld_source_rel_field.second)) >= 0)
+						if ((fieldId = MET_lookup_field(tdbb, fieldRelation, fld->fld_source_rel_field.second)) >= 0)
 							continue;
 					}
 				}
@@ -14198,15 +14208,15 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 
 	if (insertOverride->has_value())
 	{
-		if (!identityType.has_value())
+		if (!hasIdentity)
 			ERR_post(Arg::Gds(isc_overriding_without_identity) << relation->getName().toQuotedString());
 
-		if (identityType == IDENT_TYPE_BY_DEFAULT && *insertOverride == OverrideClause::SYSTEM_VALUE)
+		if (!hasAlwaysIdentity && *insertOverride == OverrideClause::SYSTEM_VALUE)
 			ERR_post(Arg::Gds(isc_overriding_system_invalid) << relation->getName().toQuotedString());
 	}
 	else
 	{
-		if (identityType == IDENT_TYPE_ALWAYS)
+		if (hasAlwaysIdentity)
 			ERR_post(Arg::Gds(isc_overriding_missing) << relation->getName().toQuotedString());
 	}
 }

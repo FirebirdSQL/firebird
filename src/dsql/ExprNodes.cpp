@@ -3561,6 +3561,9 @@ string CastNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* CastNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
+	if (format.length() > MAX_UCHAR)
+		Arg::Gds(isc_too_long_format_string).raise();
+
 	CastNode* node = FB_NEW_POOL(dsqlScratch->getPool()) CastNode(dsqlScratch->getPool());
 	node->dsqlAlias = dsqlAlias;
 	node->source = doDsqlPass(dsqlScratch, source);
@@ -6226,6 +6229,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	MetaName name;
 	SSHORT id;
 	const StreamType stream = csb->csb_rpt[context].csb_stream;
+	const CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
 	bool is_column = false;
 	bool byId = false;
 
@@ -6237,8 +6241,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	}
 	else if (blrOp == blr_field)
 	{
-		CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
-		jrd_prc* procedure = tail->csb_procedure(tdbb);
+		const jrd_prc* procedure = tail->csb_procedure(tdbb);
 
 		if (procedure)
 		{
@@ -6309,7 +6312,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 	if (is_column)
 	{
-		const jrd_rel* const temp_rel = csb->csb_rpt[stream].csb_relation(tdbb);
+		const jrd_rel* const temp_rel = tail->csb_relation(tdbb);
 
 		if (temp_rel)
 		{
@@ -6321,6 +6324,14 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 				if (temp_rel->isSystem())
 					return NullNode::instance();
 			}
+		}
+		else if (!(csb->csb_rpt[context].csb_flags & csb_used) && !(tail->csb_flags & csb_used))
+		{
+			// PAR_context sets csb_used in the element of the context, not of the stream.
+			// The test of the stream element stays: DSQL can make a field of a context
+			// that is not declared (a window with a subquery in PARTITION BY inside HAVING),
+			// such a statement worked before this check.
+			PAR_error(csb, Arg::Gds(isc_ctxnotdef));
 		}
 	}
 
@@ -11005,7 +11016,11 @@ DmlNode* ScalarNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* c
 void ScalarNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	FieldNode* fieldNode = nodeAs<FieldNode>(field);
-	fb_assert(fieldNode);
+	if (!fieldNode)
+	{
+		IBERROR(199);	// msg 199 expected field node
+		return;
+	}
 
 	jrd_rel* relation = csb->csb_rpt[fieldNode->fieldStream].csb_relation(tdbb);
 	const jrd_fld* field = MET_get_field(relation, fieldNode->fieldId);
