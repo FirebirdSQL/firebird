@@ -618,10 +618,13 @@
 
 #
 # Should connection over the wire be encrypted?
-# Has 3 different values: Required, Enabled or Disabled. Enabled behavior
-# depends on the other side's requirements. If both sides are set to Enabled,
-# the connection is encrypted when possible. Note that Wirecrypt should be set 
-# to Enabled when running a Firebird server with legacy authentication.
+# Has 4 different values: Asymmetric, Required, Enabled or Disabled. Enabled
+# behavior depends on the other side's requirements. If both sides are set
+# to Enabled, the connection is encrypted when possible. Note that Wirecrypt
+# should be set to Enabled when running a Firebird server with legacy
+# authentication. Asymmetric is like Required but makes connection impossible
+# when symmetric key is tried and other side does not support adding
+# asymmetric salt to such symmetric key.
 #
 # Attention: default depends upon connection type: incoming (server)
 #            or outgoing (client).

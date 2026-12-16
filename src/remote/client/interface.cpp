@@ -5528,7 +5528,7 @@ static rem_port* analyze(ClntAuthBlock& cBlock, PathName& attach_name, unsigned 
 			ISC_utf8ToSystem(node_name);
 		}
 
-		port = INET_analyze(&cBlock, attach_name, node_name.c_str(), flags & ANALYZE_UV, pb,
+		port = INET_analyze(cBlock, attach_name, node_name.c_str(), flags & ANALYZE_UV, pb,
 			cBlock.getConfig(), ref_db_name, cryptCb, inet_af);
 	}
 
@@ -5562,7 +5562,7 @@ static rem_port* analyze(ClntAuthBlock& cBlock, PathName& attach_name, unsigned 
 				ISC_unescape(node_name);
 				ISC_utf8ToSystem(node_name);
 
-				port = INET_analyze(&cBlock, expanded_name, node_name.c_str(), flags & ANALYZE_UV, pb,
+				port = INET_analyze(cBlock, expanded_name, node_name.c_str(), flags & ANALYZE_UV, pb,
 					cBlock.getConfig(), ref_db_name, cryptCb);
 			}
 		}
@@ -5591,7 +5591,7 @@ static rem_port* analyze(ClntAuthBlock& cBlock, PathName& attach_name, unsigned 
 #endif
 			if (!port)
 			{
-				port = INET_analyze(&cBlock, attach_name, INET_LOCALHOST, flags & ANALYZE_UV, pb,
+				port = INET_analyze(cBlock, attach_name, INET_LOCALHOST, flags & ANALYZE_UV, pb,
 					cBlock.getConfig(), ref_db_name, cryptCb);
 			}
 		}
@@ -6384,7 +6384,7 @@ static void authReceiveResponse(bool havePacket, ClntAuthBlock& cBlock, rem_port
 
 		default:
 			HANDSHAKE_DEBUG(fprintf(stderr, "Cli: authReceiveResponse: Default answer\n"));
-			REMOTE_check_response(status, rdb, packet, checkKeys);
+			REMOTE_check_response(status, rdb, packet, checkKeys, &cBlock);
 			// successfully attached
 			HANDSHAKE_DEBUG(fprintf(stderr, "Cli: authReceiveResponse: OK!\n"));
 			cBlock.authComplete = true;
@@ -6498,6 +6498,18 @@ static void init(CheckStatusWrapper* status, ClntAuthBlock& cBlock, rem_port* po
 		UseStandardBuffer guard(packet->p_resp.p_resp_data);
 		send_packet(port, packet);
 		authReceiveResponse(false, cBlock, port, rdb, status, packet, true);
+
+		if (cBlock.getConfig() && (*cBlock.getConfig())->getWireCrypt(WC_CLIENT) >= WIRE_CRYPT_REQUIRED &&
+			!port->port_crypt_plugin)
+		{
+			if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
+			{
+				(Arg::Gds(isc_random) << 
+					"Server does not support required asymmetric wire encryption").raise();
+			}
+
+			(Arg::Gds(isc_random) << "Server does not support required wire encryption").raise();
+		}
 	}
 	catch (const Exception&)
 	{

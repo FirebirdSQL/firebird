@@ -54,6 +54,7 @@ typedef struct RemoteXdr XDR;
 
 struct rem_fmt;
 struct Rdb;
+class ClntAuthBlock;
 typedef bool PacketReceive(rem_port*, UCHAR*, SSHORT, SSHORT*);
 typedef bool PacketSend(rem_port*, const SCHAR*, SSHORT);
 typedef bool ProtoWrite(XDR*);
@@ -73,7 +74,8 @@ bool_t		REMOTE_getbytes (XDR*, SCHAR*, unsigned);
 LegacyPlugin REMOTE_legacy_auth(const char* nm, int protocol);
 Firebird::RefPtr<const Config> REMOTE_get_config(const Firebird::PathName* dbName,
 	const Firebird::string* dpb_config = NULL);
-void		REMOTE_check_response(Firebird::IStatus* warning, Rdb* rdb, PACKET* packet, bool checkKeys = false);
+void		REMOTE_check_response(Firebird::IStatus* warning, Rdb* rdb, PACKET* packet,
+	bool checkKeys = false, ClntAuthBlock* cBlock = NULL);
 bool		REMOTE_inflate(rem_port*, PacketReceive*, UCHAR*, SSHORT, SSHORT*);
 bool		REMOTE_deflate(XDR*, ProtoWrite*, PacketSend*, bool flash);
 

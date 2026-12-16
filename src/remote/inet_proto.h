@@ -33,7 +33,7 @@ namespace Firebird
 	class ClumpletReader;
 }
 
-rem_port*	INET_analyze(ClntAuthBlock*, const Firebird::PathName&, const TEXT*,
+rem_port*	INET_analyze(ClntAuthBlock&, const Firebird::PathName&, const TEXT*,
 						 bool, Firebird::ClumpletReader&, Firebird::RefPtr<const Config>*,
 						 const Firebird::PathName*, Firebird::ICryptKeyCallback*, int af = AF_UNSPEC);
 rem_port*	INET_connect(const TEXT*, struct packet*, USHORT, Firebird::ClumpletReader*,

@@ -1797,6 +1797,15 @@ bool wireEncryption(rem_port* port, ClumpletReader& id)
 	}
 
 	int serverCrypt = port->getPortConfig()->getWireCrypt(WC_SERVER);
+	if (serverCrypt == WIRE_CRYPT_ASYMMETRIC)
+		serverCrypt = WIRE_CRYPT_REQUIRED;
+	else
+		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;
+
+	bool clientAsymmSupport = id.find(CNCT_asymm_crypt);
+	if (clientAsymmSupport)
+		port->port_crypt_asymmetric = WIRECRYPT_ASYMMETRIC;
+
 	if (wcCompatible[clientCrypt][serverCrypt] == WIRECRYPT_BROKEN)
 	{
 		Arg::Gds(isc_wirecrypt_incompatible).raise();
@@ -2362,6 +2371,11 @@ static void attach_database(rem_port* port, P_OP operation, P_ATCH* attach, PACK
 	WIRECRYPT_DEBUG(fprintf(stderr, "Line encryption %sabled on attach\n", port->port_crypt_complete ? "en" : "dis"));
 	if (port->port_crypt_level == WIRECRYPT_REQUIRED && !port->port_crypt_complete)
 	{
+		if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
+		{
+			(Arg::Gds(isc_random) <<
+				"Client attempted to attach unencrypted but asymmetric wire encryption is required").raise();
+		}
 		Arg::Gds(isc_miss_wirecrypt).raise();
 	}
 
@@ -5575,6 +5589,11 @@ static void attach_service(rem_port* port, P_ATCH* attach, PACKET* sendL)
 	WIRECRYPT_DEBUG(fprintf(stderr, "Line encryption %sabled on attach svc\n", port->port_crypt_complete ? "en" : "dis"));
 	if (port->port_crypt_level == WIRECRYPT_REQUIRED && !port->port_crypt_complete)
 	{
+		if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
+		{
+			(Arg::Gds(isc_random) <<
+				"Client attempted to attach unencrypted but asymmetric wire encryption is required").raise();
+		}
 		Arg::Gds(isc_miss_wirecrypt).raise();
 	}
 
@@ -5797,7 +5816,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 {
 	try
 	{
-		ICryptKey* key = NULL;
+		InternalCryptKey* key = NULL;
 		PathName keyName(crypt->p_key.cstr_address, crypt->p_key.cstr_length);
 		if (getPortConfig()->getWireCrypt(WC_SERVER) != WIRE_CRYPT_DISABLED)
 		{
@@ -5841,6 +5860,12 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 		{
 			(Arg::Gds(isc_wirecrypt_plugin) << plugName).raise();
 		}
+
+		// Check asymmetric support
+		if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC)
+			key->makeAsymmetric(true);
+		if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED && !key->isAsymmetric())
+			(Arg::Gds(isc_random) << "Asymmetric wire encryption required").raise();
 
 		// Initialize crypt key
 		LocalStatus ls;
@@ -6820,12 +6845,17 @@ bool SrvAuthBlock::extractNewKeys(CSTRING* to, ULONG flags)
 	{
 		for (unsigned n = 0; n < newKeys.getCount(); ++n)
 		{
+			// Skip incompatible keys
+			if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED && !newKeys[n]->isAsymmetric())
+				continue;
+
 			const PathName& t = newKeys[n]->keyName;
 			PathName plugins = knownCryptKeyTypes()[t];
 			if (plugins.hasData())
 			{
 				lastExtractedKeys.insertString(TAG_KEY_TYPE, t);
 				lastExtractedKeys.insertString(TAG_KEY_PLUGINS, plugins);
+				lastExtractedKeys.insertInt(TAG_ASYMMETRIC, 1);
 			}
 		}
 

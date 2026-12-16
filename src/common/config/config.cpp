@@ -801,9 +801,11 @@ int Config::getWireCrypt(WireCryptMode wcMode) const
 		return WIRE_CRYPT_DISABLED;
 	if (wireCrypt == "ENABLED")
 		return WIRE_CRYPT_ENABLED;
+	if (wireCrypt == "REQUIRED")
+		return WIRE_CRYPT_REQUIRED;
 
 	// the safest choice
-	return WIRE_CRYPT_REQUIRED;
+	return WIRE_CRYPT_ASYMMETRIC;
 }
 
 bool Config::getRemoteAccess() const
