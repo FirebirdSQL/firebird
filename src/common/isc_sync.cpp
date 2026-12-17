@@ -2531,7 +2531,15 @@ bool SharedMemoryBase::remapFile(CheckStatusWrapper* statusVector, ULONG new_len
 
 	if (flag)
 	{
-		new_length = FB_ALIGN(new_length, getSystemPageSize(statusVector));
+		const auto sysPage = getSystemPageSize(statusVector);
+		if (new_length > MAX_ULONG - sysPage)
+		{
+			(Arg::Gds(isc_imp_exc) <<
+				Arg::Gds(isc_random) << Arg::Str("Shared memory remap length is too big")).copyTo(statusVector);
+			return NULL;
+		}
+
+		new_length = FB_ALIGN(new_length, sysPage);
 
 		FB_UNUSED(os_utils::ftruncate(mainLock->getFd(), new_length));
 
@@ -2589,7 +2597,15 @@ bool SharedMemoryBase::remapFile(CheckStatusWrapper* statusVector,
 
 	if (flag)
 	{
-		new_length = FB_ALIGN(new_length, getSystemPageSize(statusVector));
+		const auto sysPage = getSystemPageSize(statusVector);
+		if (new_length > MAX_ULONG - sysPage)
+		{
+			(Arg::Gds(isc_imp_exc) <<
+				Arg::Gds(isc_random) << Arg::Str("Shared memory remap length is too big")).copyTo(statusVector);
+			return NULL;
+		}
+
+		new_length = FB_ALIGN(new_length, sysPage);
 
 		LARGE_INTEGER offset;
 		offset.QuadPart = new_length;
