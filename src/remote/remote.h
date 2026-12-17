@@ -1400,6 +1400,7 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	Firebird::HalfStaticArray<InternalCryptKey*, 2>	port_crypt_keys;	// available wire crypt keys
 	bool			port_crypt_complete;	// wire crypt init is complete one way or another,
 											// up to being turned off in firebird.conf
+	bool			port_asymmetric_wire;	// asymmetric key is used for wire encryption
 	signed char		port_crypt_asymmetric;	// port should use asymmetric extension
 	signed char		port_crypt_level;		// encryption level for port
 	Firebird::ObjectsArray<KnownServerKey>	port_known_server_keys;	// Server sends to client
@@ -1543,7 +1544,7 @@ public:
 		port_requests_queued(0), port_xcc(0), port_deferred_packets(0), port_last_object_id(0),
 		port_queue(getPool()), port_qoffset(0),
 		port_srv_auth(NULL), port_srv_auth_block(NULL), port_crypt_keys(getPool()),
-		port_crypt_complete(false), port_crypt_asymmetric(WIRECRYPT_ASYMMETRIC_REQUIRED),
+		port_crypt_complete(false), port_asymmetric_wire(false), port_crypt_asymmetric(WIRECRYPT_ASYMMETRIC_REQUIRED),
 		port_crypt_level(WIRECRYPT_REQUIRED), port_known_server_keys(getPool()), port_crypt_plugin(NULL),
 		port_client_crypt_callback(NULL), port_server_crypt_callback(NULL), port_crypt_name(getPool()),
 		port_replicator(NULL), port_buffer(FB_NEW_POOL(getPool()) UCHAR[rpt]),

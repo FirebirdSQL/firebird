@@ -6792,6 +6792,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 		port_crypt_plugin = cp.plugin();
 		port_crypt_plugin->addRef();
 		port_crypt_complete = true;
+		port_asymmetric_wire = key->isAsymmetric();
 		port_crypt_name = cp.name();
 
 		send_response(sendL, 0, 0, &st, false);
@@ -7817,7 +7818,8 @@ bool SrvAuthBlock::extractNewKeys(CSTRING* to, ULONG flags)
 			{
 				lastExtractedKeys.insertString(TAG_KEY_TYPE, t);
 				lastExtractedKeys.insertString(TAG_KEY_PLUGINS, plugins);
-				lastExtractedKeys.insertInt(TAG_ASYMMETRIC, 1);
+				if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC)	// i.e. client ready for asymmetric mode
+					lastExtractedKeys.insertInt(TAG_ASYMMETRIC, 1);
 
 				if (port->port_protocol < PROTOCOL_VERSION16)
 					continue;
