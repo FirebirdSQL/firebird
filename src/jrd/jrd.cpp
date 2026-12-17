@@ -2711,6 +2711,7 @@ JRequest* JAttachment::compileRequest(CheckStatusWrapper* user_status,
  *
  **************************************/
 	Statement* stmt = NULL;
+	JRequest* jr = NULL;
 
 	try
 	{
@@ -2738,6 +2739,9 @@ JRequest* JAttachment::compileRequest(CheckStatusWrapper* user_status,
 
 			return NULL;
 		}
+
+		jr = FB_NEW JRequest(stmt, getStable());
+		jr->addRef();
 	}
 	catch (const Exception& ex)
 	{
@@ -2746,9 +2750,6 @@ JRequest* JAttachment::compileRequest(CheckStatusWrapper* user_status,
 	}
 
 	successful_completion(user_status);
-
-	JRequest* jr = FB_NEW JRequest(stmt, getStable());
-	jr->addRef();
 	return jr;
 }
 
@@ -2767,6 +2768,7 @@ JBlob* JAttachment::createBlob(CheckStatusWrapper* user_status, ITransaction* tr
  *
  **************************************/
 	blb* blob = NULL;
+	JBlob* jb = NULL;
 
 	try
 	{
@@ -2786,6 +2788,10 @@ JBlob* JAttachment::createBlob(CheckStatusWrapper* user_status, ITransaction* tr
 			transliterateException(tdbb, ex, user_status, "JAttachment::createBlob");
 			return NULL;
 		}
+
+		jb = FB_NEW JBlob(blob, getStable());
+		jb->addRef();
+		blob->blb_interface = jb;
 	}
 	catch (const Exception& ex)
 	{
@@ -2794,10 +2800,6 @@ JBlob* JAttachment::createBlob(CheckStatusWrapper* user_status, ITransaction* tr
 	}
 
 	successful_completion(user_status);
-
-	JBlob* jb = FB_NEW JBlob(blob, getStable());
-	jb->addRef();
-	blob->blb_interface = jb;
 	return jb;
 }
 
@@ -3694,7 +3696,7 @@ JBlob* JAttachment::openBlob(CheckStatusWrapper* user_status, ITransaction* tra,
  *
  **************************************/
 	blb* blob = NULL;
-
+	JBlob* jb =	NULL;
 	try
 	{
 		JTransaction* const jt = getTransactionInterface(user_status, tra);
@@ -3718,6 +3720,10 @@ JBlob* JAttachment::openBlob(CheckStatusWrapper* user_status, ITransaction* tra,
 			transliterateException(tdbb, ex, user_status, "JAttachment::openBlob");
 			return NULL;
 		}
+
+		jb = FB_NEW JBlob(blob, getStable());
+		jb->addRef();
+		blob->blb_interface = jb;
 	}
 	catch (const Exception& ex)
 	{
@@ -3726,10 +3732,6 @@ JBlob* JAttachment::openBlob(CheckStatusWrapper* user_status, ITransaction* tra,
 	}
 
 	successful_completion(user_status);
-
-	JBlob* jb = FB_NEW JBlob(blob, getStable());
-	jb->addRef();
-	blob->blb_interface = jb;
 	return jb;
 }
 
@@ -3971,6 +3973,7 @@ JTransaction* JAttachment::reconnectTransaction(CheckStatusWrapper* user_status,
  *
  **************************************/
 	jrd_tra* tra = NULL;
+	JTransaction* jt = NULL;
 
 	try
 	{
@@ -3986,6 +3989,10 @@ JTransaction* JAttachment::reconnectTransaction(CheckStatusWrapper* user_status,
 			transliterateException(tdbb, ex, user_status, "JAttachment::reconnectTransaction");
 			return NULL;
 		}
+
+		jt = FB_NEW JTransaction(tra, getStable());
+		tra->setInterface(jt);
+		jt->addRef();
 	}
 	catch (const Exception& ex)
 	{
@@ -3994,10 +4001,6 @@ JTransaction* JAttachment::reconnectTransaction(CheckStatusWrapper* user_status,
 	}
 
 	successful_completion(user_status);
-
-	JTransaction* jt = FB_NEW JTransaction(tra, getStable());
-	tra->setInterface(jt);
-	jt->addRef();
 	return jt;
 }
 
@@ -4724,6 +4727,7 @@ JTransaction* JAttachment::startTransaction(CheckStatusWrapper* user_status,
  *
  **************************************/
 	jrd_tra* tra = NULL;
+	JTransaction* jt = NULL;
 
 	try
 	{
@@ -4731,6 +4735,17 @@ JTransaction* JAttachment::startTransaction(CheckStatusWrapper* user_status,
 		check_database(tdbb);
 
 		start_transaction(tdbb, true, &tra, getHandle(), tpbLength, tpb);
+
+		jt = tra->getInterface(false);
+
+		if (jt)
+			tra->tra_flags &= ~TRA_own_interface;
+		else
+		{
+			jt = FB_NEW JTransaction(tra, getStable());
+			tra->setInterface(jt);
+			jt->addRef();
+		}
 	}
 	catch (const Exception& ex)
 	{
@@ -4739,18 +4754,6 @@ JTransaction* JAttachment::startTransaction(CheckStatusWrapper* user_status,
 	}
 
 	successful_completion(user_status);
-
-	JTransaction* jt = tra->getInterface(false);
-
-	if (jt)
-		tra->tra_flags &= ~TRA_own_interface;
-	else
-	{
-		jt = FB_NEW JTransaction(tra, getStable());
-		tra->setInterface(jt);
-		jt->addRef();
-	}
-
 	return jt;
 }
 
