@@ -189,8 +189,11 @@ void TraceManager::update_sessions()
 		ConfigStorage* storage = getStorage();
 
 		// don't attach going attachment to the new trace sessions, it allows
-		// to avoid problems later - when mapping uses this going attachment
-		const bool noNewSessions = attachment && (attachment->att_purge_tid);
+		// to avoid problems later - when mapping uses this going attachment.
+		// The same for any attachment of a database being shut down: it is
+		// not reusable since dbb_init_fini was destroyed
+		const bool noNewSessions = attachment && (attachment->att_purge_tid ||
+			!attachment->att_database->dbb_init_fini->doesExist());
 
 		StorageGuard guard(storage);
 		ConfigStorage::Accessor acc(&guard);
