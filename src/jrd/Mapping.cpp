@@ -1323,15 +1323,20 @@ bool Mapping::ensureCachePresence(RefPtr<Mapping::Cache>& cache, const char* ali
 	// Std safe check for data presence in cache
 	if (cache->dataFlag)
 		return false;
-	MutexLockGuard g2(cache->populateMutex, FB_FUNCTION);
-	if (cache->dataFlag)
-		return false;
 
-	// Create db attachment if missing it and populate cache from it
-	bool down = hdb.attach(alias, cryptCb) || cache->populate(hdb);
-	if (down)
-		cache = nullptr;
-	return down;
+	if (!hdb.attach(alias, cryptCb))
+	{
+		MutexLockGuard g2(cache->populateMutex, FB_FUNCTION);
+		if (cache->dataFlag)
+			return false;
+
+		// Create db attachment if missing it and populate cache from it
+		if (!cache->populate(hdb))
+			return false;
+	}
+
+	cache = nullptr;
+	return true;
 }
 
 
@@ -1634,13 +1639,17 @@ ULONG Mapping::mapUser(string& name, string& trustedRole)
 			if (!spCache().getPrivileges(mainDb, name, sqlRole, trustedRole, *systemPrivileges))
 			{
 				sync.unlock();
-				sync.lock(SYNC_EXCLUSIVE);
 
-				if (!spCache().getPrivileges(mainDb, name, sqlRole, trustedRole, *systemPrivileges))
+				// Attach with no lock: a rejected attachment can be the last one and
+				// close the database, which waits for the garbage collector, and the
+				// collector can need this lock in its last commit.
+				mainHandle.attach(mainAlias, cryptCallback);
+
+				if (mainHandle)
 				{
-					mainHandle.attach(mainAlias, cryptCallback);
+					sync.lock(SYNC_EXCLUSIVE);
 
-					if (mainHandle)
+					if (!spCache().getPrivileges(mainDb, name, sqlRole, trustedRole, *systemPrivileges))
 					{
 						spCache().populate(mainDb, mainHandle, name, sqlRole, trustedRole);
 						spCache().getPrivileges(mainDb, name, sqlRole, trustedRole, *systemPrivileges);
