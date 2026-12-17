@@ -8248,16 +8248,19 @@ static bool init(CheckStatusWrapper* status, ClntAuthBlock& cBlock, rem_port* po
 		send_packet(port, packet);
 		authReceiveResponse(false, cBlock, port, rdb, status, packet, true);
 
-		if (cBlock.getConfig() && (*cBlock.getConfig())->getWireCrypt(WC_CLIENT) >= WIRE_CRYPT_REQUIRED &&
-			!port->port_crypt_plugin)
+		if (cBlock.getConfig() && port->port_type != rem_port::XNET && !port->port_crypt_plugin)
 		{
-			if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
+			int wcLevel = (*cBlock.getConfig())->getWireCrypt(WC_CLIENT);
+			if (wcLevel >= WIRE_CRYPT_REQUIRED)
 			{
-				(Arg::Gds(isc_random) << 
-					"Server does not support required asymmetric wire encryption").raise();
-			}
+				if (wcLevel == WIRE_CRYPT_ASYMMETRIC)
+				{
+					(Arg::Gds(isc_random) <<
+						"Server does not support required asymmetric wire encryption").raise();
+				}
 
-			(Arg::Gds(isc_random) << "Server does not support required wire encryption").raise();
+				(Arg::Gds(isc_random) << "Server does not support required wire encryption").raise();
+			}
 		}
 
 		return true;
