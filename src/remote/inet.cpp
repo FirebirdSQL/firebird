@@ -733,7 +733,7 @@ rem_port* INET_analyze(ClntAuthBlock& cBlock,
 
 	rem_port* port = inet_try_connect(packet, rdb, file_name, node_name, dpb, config, ref_db_name, af);
 	if (!asymmCryptRequired)
-		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;	// Set here to NO auto ASYMM support
+		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;	// Set here to NO auto asymmetric support
 
 	P_ACPT* accept;
 
@@ -801,7 +801,7 @@ rem_port* INET_analyze(ClntAuthBlock& cBlock,
 			{
 				LocalStatus warning;		// Ignore connect warnings for a while
 				CheckStatusWrapper statusWrapper(&warning);
-				REMOTE_check_response(&statusWrapper, rdb, packet, false);
+				REMOTE_check_response(&statusWrapper, rdb, packet, false, &cBlock);
 			}
 			catch (const Exception&)
 			{

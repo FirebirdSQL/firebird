@@ -1149,7 +1149,8 @@ bool ClntAuthBlock::extractDataFromPluginTo(ClumpletWriter& user_id)
 		asymmCryptRequired = false;
 
 	user_id.insertInt(CNCT_client_crypt, wireCrypt);
-	user_id.insertInt(CNCT_asymm_crypt, 1);
+	if (wireCrypt != WIRE_CRYPT_DISABLED)
+		user_id.insertInt(CNCT_asymm_crypt, 1);
 
 	return asymmCryptRequired;
 }
@@ -1316,16 +1317,19 @@ void rem_port::checkResponse(IStatus* warning, PACKET* packet, bool checkKeys, C
 		return;
 	}
 
-	if (pktErr == isc_miss_wirecrypt && cBlock && cBlock->getConfig() &&
-		(*cBlock->getConfig())->getWireCrypt(WC_CLIENT) >= WIRE_CRYPT_REQUIRED)
+	if ((pktErr == isc_miss_wirecrypt || pktErr == isc_wirecrypt_incompatible) && cBlock && cBlock->getConfig())
 	{
-		if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
+		int wcLevel = (*cBlock->getConfig())->getWireCrypt(WC_CLIENT);
+		if (wcLevel >= WIRE_CRYPT_REQUIRED)
 		{
-			(Arg::Gds(isc_random) << 
-				"Server does not support required asymmetric wire encryption").raise();
-		}
+			if (wcLevel == WIRE_CRYPT_ASYMMETRIC)
+			{
+				(Arg::Gds(isc_random) <<
+					"Server does not support required asymmetric wire encryption").raise();
+			}
 
-		(Arg::Gds(isc_random) << "Server does not support required wire encryption").raise();
+			(Arg::Gds(isc_random) << "Server does not support required wire encryption").raise();
+		}
 	}
 
 	HANDSHAKE_DEBUG(fprintf(stderr, "Raising exception %d in checkResponse\n", pktErr ? pktErr : isc_net_read_err));
@@ -1483,6 +1487,7 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 
 				// Complete port-crypt init
 				port_crypt_complete = true;
+				port_asymmetric_wire = cryptKey->isAsymmetric();
 
 				REMOTE_free_packet(this, &crypt, true);
 
@@ -1548,12 +1553,20 @@ void rem_port::versionInfo(string& version) const
 	version.printf("%s/%s", FB_VERSION, port_version->str_data);
 #ifndef WIRE_COMPRESS_SUPPORT
 	if (port_crypt_plugin)
+	{
 		version += ":C";
+		if (port_asymmetric_wire)
+			version += 'a';
+	}
 #else
 	if (port_crypt_plugin || port_compressed)
 		version += ':';
 	if (port_crypt_plugin)
+	{
 		version += 'C';
+		if (port_asymmetric_wire)
+			version += 'a';
+	}
 	if (port_compressed)
 		version += 'Z';
 #endif
