@@ -3104,19 +3104,19 @@ static void gen_request( gpre_req* request)
 			case REQ_create_database:
 			case REQ_ready:
 				string_type = "DPB";
-				if (PRETTY_print_cdb(request->req_blr, gen_blr, 0, 0))
+				if (PRETTY_print_cdb(request->req_blr, request->req_length, gen_blr, 0, 0))
 					CPR_error("internal error during parameter generation");
 				break;
 
 
 			case REQ_ddl:
 				string_type = "DYN";
-				if (PRETTY_print_dyn(request->req_blr, gen_blr, 0, 0))
+				if (PRETTY_print_dyn(request->req_blr, request->req_length, gen_blr, 0, 0))
 					CPR_error("internal error during dynamic DDL generation");
 				break;
 			case REQ_slice:
 				string_type = "SDL";
-				if (PRETTY_print_sdl(request->req_blr, gen_blr, 0, 0))
+				if (PRETTY_print_sdl(request->req_blr, request->req_length, gen_blr, 0, 0))
 					CPR_error("internal error during SDL generation");
 				break;
 

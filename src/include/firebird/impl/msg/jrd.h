@@ -1029,3 +1029,4 @@ FB_IMPL_MSG(JRD, 1026, ts_file_not_exists, -902, "08", "001", "Tablespace file \
 FB_IMPL_MSG(JRD, 1027, ts_file_dup, -902, "08", "001", "Tablespace file \"@1\" is already used by tablespace @2")
 FB_IMPL_MSG(JRD, 1028, stack_size_limit, -901, "54", "001", "The statement is too deeply nested")
 FB_IMPL_MSG(JRD, 1029, too_long_format_string, -901, "54", "000", "FORMAT string is too long")
+FB_IMPL_MSG(JRD, 1030, blr_eof, -104, "HY", "000", "Unexpected end of BLR at offset @1")

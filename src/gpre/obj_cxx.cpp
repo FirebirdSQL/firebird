@@ -2885,7 +2885,7 @@ static void gen_request(const gpre_req* request)
 			case REQ_create_database:
 			case REQ_ready:
 				string_type = "dpb";
-				if (PRETTY_print_cdb(request->req_blr, gen_blr, 0, 0))
+				if (PRETTY_print_cdb(request->req_blr, request->req_length, gen_blr, 0, 0))
 				{
 					CPR_error("internal error during parameter generation");
 				}
@@ -2893,14 +2893,14 @@ static void gen_request(const gpre_req* request)
 
 			case REQ_ddl:
 				string_type = "dyn";
-				if (PRETTY_print_dyn(request->req_blr, gen_blr, 0, 0))
+				if (PRETTY_print_dyn(request->req_blr, request->req_length, gen_blr, 0, 0))
 				{
 					CPR_error("internal error during dynamic DDL generation");
 				}
 				break;
 			case REQ_slice:
 				string_type = "sdl";
-				if (PRETTY_print_sdl(request->req_blr, gen_blr, 0, 0))
+				if (PRETTY_print_sdl(request->req_blr, request->req_length, gen_blr, 0, 0))
 				{
 					CPR_error("internal error during SDL generation");
 				}
@@ -2928,7 +2928,7 @@ static void gen_request(const gpre_req* request)
 				printa(0, "static %sunsigned char\n   fb_%d [] = {", CONST_STR, reference->ref_sdl_ident);
 				if (gpreGlob.sw_raw)
 					gen_raw(reference->ref_sdl, reference->ref_sdl_length);
-				else if (PRETTY_print_sdl(reference->ref_sdl, gen_blr, 0, 0))
+				else if (PRETTY_print_sdl(reference->ref_sdl, reference->ref_sdl_length, gen_blr, 0, 0))
 					CPR_error("internal error during SDL generation");
 
 				printa(INDENT, "};\t/* end of sdl string for request fb_%d */\n",

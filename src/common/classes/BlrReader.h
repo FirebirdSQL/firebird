@@ -97,7 +97,7 @@ public:
 		fb_assert(pos);
 
 		if (pos >= end)
-			(Arg::Gds(isc_invalid_blr) << Arg::Num(getOffset())).raise();
+			(Arg::Gds(isc_blr_eof) << Arg::Num(getOffset())).raise();
 
 		return *pos;
 	}
