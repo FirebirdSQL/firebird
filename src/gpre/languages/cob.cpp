@@ -3162,7 +3162,7 @@ static void gen_request( gpre_req* request)
 				gen_raw(reference->ref_sdl, REQ_slice, reference->ref_sdl_length,
 					    reference->ref_sdl_ident);
 				if (!gpreGlob.sw_raw)
-					if (PRETTY_print_sdl(reference->ref_sdl, gen_blr, 0, 0))
+					if (PRETTY_print_sdl(reference->ref_sdl, reference->ref_sdl_length, gen_blr, 0, 0))
 						CPR_error("internal error during SDL generation");
 
 				printa(names[COMMENT], false, " ");

@@ -2856,7 +2856,7 @@ static void gen_request_data( const gpre_req* request)
 				if (!gpreGlob.sw_raw)
 				{
 					printa(COMMENT, " ");
-					if (PRETTY_print_sdl(reference->ref_sdl, gen_blr, 0, 0))
+					if (PRETTY_print_sdl(reference->ref_sdl, reference->ref_sdl_length, gen_blr, 0, 0))
 						CPR_error("internal error during SDL generation");
 					printa(COMMENT, " ");
 					printa(COMMENT, "END OF SDL STRING FOR REQUEST isc_%d\n", reference->ref_sdl_ident);

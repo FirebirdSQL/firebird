@@ -2515,7 +2515,7 @@ static void gen_request( const gpre_req* request, int column)
 
 			case REQ_ddl:
 				string_type = "DYN";
-				if (PRETTY_print_dyn(request->req_blr, request->req_length, request->req_length, gen_blr, 0, 1))
+				if (PRETTY_print_dyn(request->req_blr, request->req_length, gen_blr, 0, 1))
 					CPR_error("internal error during dynamic DDL generation");
 				break;
 			case REQ_slice:
@@ -2546,7 +2546,7 @@ static void gen_request( const gpre_req* request, int column)
 					   reference->ref_sdl_length, OPEN_BRACKET);
 				if (gpreGlob.sw_raw)
 					gen_raw(reference->ref_sdl, reference->ref_sdl_length); //, column);
-				else if (PRETTY_print_sdl(reference->ref_sdl, gen_blr, 0, 1))
+				else if (PRETTY_print_sdl(reference->ref_sdl, reference->ref_sdl_length, gen_blr, 0, 1))
 					CPR_error("internal error during SDL generation");
 				printa(column, "%s; \t(* end of SDL string for gds__%d *)\n",
 					   CLOSE_BRACKET, reference->ref_sdl_ident);

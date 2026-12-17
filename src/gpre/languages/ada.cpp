@@ -2589,7 +2589,7 @@ static void gen_request( gpre_req* request, int column)
 					printa(column, "---");
 					printa(column, "--- FORMATTED REQUEST SDL FOR GDS_%d = \n",
 						   reference->ref_sdl_ident);
-					if (PRETTY_print_sdl(reference->ref_sdl, gen_blr, 0, 1))
+					if (PRETTY_print_sdl(reference->ref_sdl, reference->ref_sdl_length, gen_blr, 0, 1))
 						CPR_error("internal error during SDL generation");
 				}
 			}
