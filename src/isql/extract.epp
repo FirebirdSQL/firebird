@@ -1015,8 +1015,21 @@ static void print_foreign_option(ExternalValueType type, const MetaString& optio
 		break;
 	}
 
+	Firebird::string escapedValue;
+
+    const char* p = optionValue.c_str();
+    const char* end = p + optionValue.length();
+
+    for (; p != end; ++p)
+    {
+        if (*p == '\'')
+            escapedValue.append("''", 2);
+        else
+            escapedValue.append(p, 1);
+    }
+
 	isqlGlob.printf("%s%s \'%s\'", IUTILS_name_to_string(optionName).c_str(), stringType ? stringType : " =",
-		optionValue.c_str());
+		escapedValue.c_str());
 }
 
 
