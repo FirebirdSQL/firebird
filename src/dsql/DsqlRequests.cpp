@@ -974,6 +974,10 @@ void DsqlDdlRequest::execute(thread_db* tdbb, jrd_tra** traHandle,
 			AutoSetRestoreFlag<ULONG> execDdl(&tdbb->tdbb_flags, TDBB_repl_in_progress, true);
 			internalScratch->flags &= ~DsqlCompilerScratch::FLAG_ACTUAL_LTT_DDL;
 
+			// The relation saved by a previous execution is stale (or gone with its transaction)
+			internalScratch->flags &= ~DsqlCompilerScratch::FLAG_METADATA_SAVED;
+			internalScratch->relation = nullptr;
+
 			//// Doing it in DFW_perform_work to avoid problems with DDL+DML in the same transaction.
 			/// req_dbb->dbb_attachment->att_dsql_instance->dbb_statement_cache->purgeAllAttachments(tdbb);
 
