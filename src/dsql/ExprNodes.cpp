@@ -8241,7 +8241,7 @@ dsc* ParameterNode::execute(thread_db* tdbb, jrd_req* request) const
 				EngineCallbacks::instance->validateData(charSet, len, p);
 				EngineCallbacks::instance->validateLength(charSet, len, p, maxLen);
 			}
-			else if (desc->isBlob())
+			else if (DTYPE_IS_BLOB_OR_QUAD(desc->dsc_dtype))
 			{
 				const bid* const blobId = reinterpret_cast<bid*>(desc->dsc_address);
 
