@@ -188,6 +188,7 @@ inline constexpr USHORT RPB_CLEAR_FLAGS	= (RPB_UNDO_FLAGS | RPB_just_deleted | R
 // List of active blobs controlled by request
 
 typedef Firebird::BePlusTree<ULONG, ULONG> TempBlobIdTree;
+typedef Firebird::BePlusTree<bid, bid> FetchedBlobIdTree;
 
 // Affected rows counter class
 
@@ -434,6 +435,7 @@ public:
 	Request*	req_caller;				// Caller of this request
 										// This field may be used to reconstruct the whole call stack
 	TempBlobIdTree req_blobs;			// Temporary BLOBs owned by this request
+	FetchedBlobIdTree req_fetched_blobs; // List of fetched blobs
 	const StmtNode*	req_message;		// Current message for send/receive
 
 	ULONG		req_records_selected;	// count of records selected by request (meeting selection criteria)
