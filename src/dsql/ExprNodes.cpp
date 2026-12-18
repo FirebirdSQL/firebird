@@ -10370,7 +10370,7 @@ dsc* ParameterNode::execute(thread_db* tdbb, Request* request) const
 				// Validation of length for user-provided data against user-provided metadata makes a little sense here. Leave it to the real assignment.
 				// Besides in some cases overlong values are valid. For example `field like ?`
 			}
-			else if (retDesc->isBlob())
+			else if (DTYPE_IS_BLOB_OR_QUAD(retDesc->dsc_dtype))
 			{
 				const bid* const blobId = reinterpret_cast<bid*>(retDesc->dsc_address);
 
