@@ -368,7 +368,7 @@ void MonitoringData::cleanup(AttNumber att_id)
 
 void MonitoringData::ensureSpace(ULONG length)
 {
-	FB_UINT64 newSize = m_sharedMemory->getHeader()->used + length;
+	FB_UINT64 newSize = m_sharedMemory->getHeader()->used + (FB_UINT64) length;
 
 	if (newSize > m_sharedMemory->getHeader()->allocated)
 	{
