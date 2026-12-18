@@ -1,4 +1,165 @@
   **************************
+  * v3.0.15
+  **************************
+
+    * Bugfix #9449
+        Incorrect calculation of pip_bits end in usedPages()  
+      Contributor(s): Artyom Ivanov
+
+    * Bugfix #9390
+        Expression index on numeric or date expression is used for STARTING WITH, dropping rows or raising conversion error  
+      Contributor(s): Alexey Kovyazin
+
+    * Bugfix #9302
+        Rollback of a limbo transaction commits it: gfix -rollback on EOF/empty answer and Services API rollback_limbo_transaction  
+      Contributor(s): Vlad Khorsun
+
+    * Bugfix #9244
+        Handle case where big record cannot be stored on single page with RHDE header, but with RHD it can be stored  
+      Contributor(s): Artyom Ivanov
+
+    * Bugfix #9169
+        SuperServer: no attachment to ANY database can proceed while two or more attachments wait for a database under exclusive validation  
+      Contributor(s): Vlad Khorsun
+
+    * Bugfix #9166
+        A failed COMMIT of a transaction containing ALTER TABLE ... ADD leaves the RDB$FORMATS record of the next format number (N+1) of an existing table, while RDB$RELATIONS.RDB$FORMAT stays N  
+      Contributor(s): Alexander Peshkov
+
+    * Bugfix #9160
+        Failed COMMIT of a DDL transaction leaves orphan RDB$FORMATS records; new tables reuse the relation ID and get a wrong record format (bugcheck 179, "Record N is wrong length")  
+      Contributor(s): Alexander Peshkov
+
+    * Bugfix #9146
+        Make it possible to process next ATTACH packet on same port after failure in previous packet  
+      Contributor(s): Alexander Peshkov
+
+    * Bugfix #9139
+        Reject embedded NUL characters in DSQL statements  
+      Contributor(s): Alexey Mochalov
+
+    * Bugfix #9136
+        Deadlock in Classic Server with self-security database and ON CONNECT trigger that access some MON$ table(s) is possible  
+      Contributor(s): Vlad Khorsun
+
+    * Bugfix #9107
+        Databases alias fix  
+      Contributor(s): Ev3nt
+
+    * Bugfix #9059
+        Weird violation of FOREIGN KEY for [VAR]BINARY datatype when PK and FK indices have opposite direction  
+      Contributor(s): Vlad Khorsun
+
+    * Bugfix #9014
+        Client side memory leak on connect/disconnect cycles in fbclient.dll  
+      Contributor(s): Alexander Peshkov
+
+    * Bugfix #8993
+        Japanese translation is corrupted (mojibake) in Windows installers  
+      Contributor(s): Paul Reeves
+
+    * Bugfix #8992
+        fix(udr): Add cleanup of UDR objects from Engine on attachment disconnect  
+      Contributor(s): Vlad Khorsun
+
+    * Bugfix #8991
+        Fix a possible use-after-free in EDS transaction rollback  
+      Contributor(s): Vlad Khorsun
+
+    * Bugfix #8806
+        Missing privilege checks for the COMMENT ON PARAMETER statement on functions in packages  
+      Contributor(s): Alexander Peshkov
+
+    * Bugfix #8012
+        SELECT crashes the server  
+      Contributor(s): Dmitry Yemanov
+
+    * Bugfix #3540
+        Incorrect record size when using computed fields  
+      Contributor(s): Andre van Zuydam
+
+    * Bugfix for vulnerability GHSA-f8g7-7r55-34vw
+        OOB read via integer underflow in op_batch_segments  
+      Contributor(s): Ev3nt
+
+    * Bugfix for vulnerability GHSA-h5c7-97q2-g4vg
+        Stack-based buffer overflow leading to remote code execution  
+      Contributor(s): Ev3nt
+
+    * Bugfix for vulnerability GHSA-r9xr-5qr5-jqcf
+        Authenticated DoS via raw BLR blr_index with non-field operand  
+      Contributor(s): Alexey Mochalov
+
+    * Bugfix for vulnerability GHSA-jfm2-8cjx-hvgv
+        DoS: NULL dereference due to missing context validation for blr_fid in FieldNode::parse() via raw BLR  
+      Contributor(s): Ev3nt
+
+    * Bugfix for vulnerability GHSA-7j97-vwhw-jpgg
+        blr_set_generator bypasses ALTER privilege check on sequences  
+      Contributor(s): Ev3nt
+
+    * Bugfix for vulnerability GHSA-rg4w-gq4p-j473
+        DoS via CREATE COLLATION ... FROM EXTERNAL with a long external name (CVE-2026-63200)  
+      Contributor(s): Vasiliy
+
+    * Bugfix for vulnerability GHSA-xr2r-qrwg-46c4
+        DoS via out-of-boundary read on execution of SDL from client (CVE-2026-65836)  
+      Contributor(s): Artyom Ivanov
+
+    * Bugfix for vulnerability GHSA-g956-q2vr-6hrc
+        Authorization bypass in ARRAY API allows reading private column data via isc_array_get_slice()  
+      Contributor(s): Alexey Mochalov
+
+    * Bugfix for vulnerability GHSA-gx7p-qv7f-8cr6
+        DoS via out-of-boundary write on parsing SDL from client (CVE-2026-63195)  
+      Contributor(s): Artyom Ivanov
+
+    * Bugfix for vulnerability GHSA-p4qw-fhc2-9v5v
+        DoS via LPAD()/RPAD() heap buffer overflow in firebird (CVE-2026-63114)  
+      Contributor(s): Alexey Chudaykin
+
+    * Bugfix for vulnerability GHSA-pq25-v3jr-5j67
+        DoS using mod(MIN_VALUE,  -1) (CVE-2026-62338)  
+      Contributor(s): Alexander Skatkov
+
+    * Bugfix for vulnerability GHSA-cjrv-x97f-5pjr
+        Unauthenticated DoS via oversized partial op_cont_auth authentication payloads  
+      Contributor(s): Alexey Mochalov
+
+    * Bugfix for vulnerability GHSA-mhph-hhq3-664r
+        Out of boundary read on malicious op_batch_segments packet (CVE-2026-63196)  
+      Contributor(s): Artyom Ivanov
+
+    * Bugfix for vulnerability GHSA-2r25-q3qf-97qf
+        Heap OOB read using blr_double (CVE-2026-67536)  
+      Contributor(s): Ev3nt
+
+    * Bugfix for vulnerability GHSA-qcf7-5gp5-jfvw
+        Unauthorized DoS via SRP proof  
+      Contributor(s): Ev3nt
+
+    * Bugfix for vulnerability GHSA-xvc2-pcx2-f465
+        DoS via incorrect length of blr_varying2 in blr code (CVE-2026-63212)  
+      Contributor(s): Artyom Ivanov
+
+    * Bugfix for vulnerability GHSA-52xv-g8pc-v7p8
+        DoS via op_transact packet from client (CVE-2026-63211)  
+      Contributor(s): Artyom Ivanov
+
+    * Bugfix for vulnerability GHSA-3xjp-vq5v-445h
+        DoS via malicious p_slc_length in slice packet (CVE-2026-63210)  
+      Contributor(s): Artyom Ivanov
+
+    * Bugfix for vulnerability GHSA-665q-vr8w-j4rf
+        DoS via service_mgr action_restore (CVE-2026-63392)  
+      Contributor(s): Artyom Abakumov
+
+    * Bugfix for vulnerability GHSA-8gjm-r9xw-2c4x
+        Symlink-hijack of /tmp/firebird (CVE-2026-63326)  
+      Contributor(s): Artyom Ivanov
+
+
+  **************************
   * v3.0.14
   **************************
 
