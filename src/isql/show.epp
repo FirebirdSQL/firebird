@@ -4281,6 +4281,10 @@ static processing_state show_foreign_servers(const std::optional<MetaString>& na
  *	Show foreign servers in general or for the named filters
  *
  **************************************/
+
+	if (isqlGlob.major_ods < ODS_VERSION14)
+		return OBJECT_NOT_FOUND;
+
 	bool first = true;
 
 	// Show all servers
@@ -4382,6 +4386,10 @@ static processing_state show_foreign_user_mappings(const std::optional<MetaStrin
  *	Show foreign user mappings in general or for the named filters
  *
  **************************************/
+
+	if (isqlGlob.major_ods < ODS_VERSION14)
+		return OBJECT_NOT_FOUND;
+
 	bool first = true;
 
 	// Show all foreing user mappings
