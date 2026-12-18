@@ -1402,7 +1402,7 @@ static void cmp_array( gpre_nod* node, gpre_req* request)
 	reference->ref_sdl = reference->ref_sdl_base;
 
 	if (debug_on)
-		PRETTY_print_sdl(reference->ref_sdl, 0, 0, 0);
+		PRETTY_print_sdl(reference->ref_sdl, reference->ref_sdl_length, 0, 0, 0);
 
 	//return node;
 }

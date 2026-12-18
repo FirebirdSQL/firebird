@@ -35,6 +35,7 @@
 #include "../jrd/constants.h"
 #include "../common/prett_proto.h"
 #include "../yvalve/gds_proto.h"
+#include "../common/classes/BlrReader.h"
 
 static inline void ADVANCE_PTR(TEXT*& ptr) noexcept
 {
@@ -45,15 +46,14 @@ static inline void ADVANCE_PTR(TEXT*& ptr) noexcept
 //#define PRINT_VERB 	if (print_verb (control, level)) return -1
 #define PRINT_DYN_VERB 	if (print_dyn_verb (control, level)) return -1
 #define PRINT_SDL_VERB 	if (print_sdl_verb (control, level)) return -1
-#define BLR_BYTE	*(control->ctl_blr)++
+#define BLR_BYTE	control->ctl_blr_reader.getByte()
 #define PUT_BYTE(byte)	*(control->ctl_ptr)++ = byte
-#define NEXT_BYTE	*(control->ctl_blr)
+#define NEXT_BYTE	control->ctl_blr_reader.peekByte()
 
 
 struct ctl
 {
-	const UCHAR* ctl_blr;				// Running blr string
-	const UCHAR* ctl_blr_start;			// Original start of blr string
+	Firebird::BlrReader ctl_blr_reader; // Safer than running blr string
 	FPTR_PRINT_CALLBACK ctl_routine;	// Call back
 	void* ctl_user_arg;					// User argument
 	TEXT* ctl_ptr;
@@ -120,7 +120,7 @@ constexpr const char *sdl_table[] =
 //		Pretty print create database parameter buffer thru callback routine.
 //
 
-int PRETTY_print_cdb(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void* user_arg, SSHORT language)
+int PRETTY_print_cdb(const UCHAR* blr, ULONG blr_length, FPTR_PRINT_CALLBACK routine, void* user_arg, SSHORT language)
 {
 
 	ctl ctl_buffer;
@@ -134,7 +134,7 @@ int PRETTY_print_cdb(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void* user_a
 
 	control->ctl_routine = routine;
 	control->ctl_user_arg = user_arg;
-	control->ctl_blr = control->ctl_blr_start = blr;
+	control->ctl_blr_reader = Firebird::BlrReader(blr, blr_length);
 	control->ctl_language = language;
 	control->reset();
 
@@ -143,7 +143,7 @@ int PRETTY_print_cdb(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void* user_a
 	const SSHORT i = BLR_BYTE;
 
 	SCHAR temp[32];
-	if (*control->ctl_blr)
+	if (control->ctl_blr_reader.peekByte())
 		snprintf(temp, sizeof(temp), "gds__dpb_version%d, ", i);
 	else
 		snprintf(temp, sizeof(temp), "gds__dpb_version%d", i);
@@ -177,7 +177,7 @@ int PRETTY_print_cdb(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void* user_a
 }
 
 
-int PRETTY_print_dyn(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void* user_arg, SSHORT language)
+int PRETTY_print_dyn(const UCHAR* blr, ULONG blr_length, FPTR_PRINT_CALLBACK routine, void* user_arg, SSHORT language)
 //____________________________________________________________
 //
 //		Pretty print dynamic DDL thru callback routine.
@@ -195,7 +195,7 @@ int PRETTY_print_dyn(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void* user_a
 
 	control->ctl_routine = routine;
 	control->ctl_user_arg = user_arg;
-	control->ctl_blr = control->ctl_blr_start = blr;
+	control->ctl_blr_reader = Firebird::BlrReader(blr, blr_length);
 	control->ctl_language = language;
 	control->reset();
 
@@ -220,7 +220,7 @@ int PRETTY_print_dyn(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void* user_a
 }
 
 
-int PRETTY_print_sdl(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void *user_arg, SSHORT language)
+int PRETTY_print_sdl(const UCHAR* blr, ULONG blr_length, FPTR_PRINT_CALLBACK routine, void *user_arg, SSHORT language)
 //____________________________________________________________
 //
 //		Pretty print slice description language.
@@ -237,7 +237,7 @@ int PRETTY_print_sdl(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void *user_a
 
 	control->ctl_routine = routine;
 	control->ctl_user_arg = user_arg;
-	control->ctl_blr = control->ctl_blr_start = blr;
+	control->ctl_blr_reader = Firebird::BlrReader(blr, blr_length);
 	control->ctl_language = language;
 	control->reset();
 
@@ -254,7 +254,7 @@ int PRETTY_print_sdl(const UCHAR* blr, FPTR_PRINT_CALLBACK routine, void *user_a
 	while (NEXT_BYTE != isc_sdl_eoc)
 		PRINT_SDL_VERB;
 
-	offset = control->ctl_blr - control->ctl_blr_start;
+	offset = control->ctl_blr_reader.getOffset();
 	blr_format(control, "gds__sdl_eoc");
 	print_line(control, offset);
 
@@ -546,7 +546,7 @@ static int print_char( ctl* control, SSHORT offset)
 
 static int print_dyn_verb( ctl* control, SSHORT level)
 {
-	const SSHORT offset = control->ctl_blr - control->ctl_blr_start;
+	const SSHORT offset = control->ctl_blr_reader.getOffset();
 	const UCHAR dyn_operator = BLR_BYTE;
 
     const char* p;
@@ -589,8 +589,8 @@ static int print_dyn_verb( ctl* control, SSHORT level)
 		if (length)
 		{
 			control->ctl_level = level;
-			fb_print_blr(control->ctl_blr, length, print_blr_line, control, control->ctl_language);
-			control->ctl_blr += length;
+			fb_print_blr(control->ctl_blr_reader.getPos(), length, print_blr_line, control, control->ctl_language);
+			control->ctl_blr_reader.seekForward(length);
 		}
 		return 0;
 
@@ -766,7 +766,7 @@ static int print_sdl_verb( ctl* control, SSHORT level)
 {
 	const char* p;
 
-	SSHORT offset = control->ctl_blr - control->ctl_blr_start;
+	SSHORT offset = control->ctl_blr_reader.getOffset();
 	const UCHAR sdl_operator = BLR_BYTE;
 
 	if (sdl_operator > FB_NELEM(sdl_table) || sdl_operator <= 0 || !(p = sdl_table[sdl_operator]))
@@ -796,7 +796,7 @@ static int print_sdl_verb( ctl* control, SSHORT level)
 		{
 			print_line(control, offset);
 			indent(control, level + 1);
-			offset = control->ctl_blr - control->ctl_blr_start;
+			offset = control->ctl_blr_reader.getOffset();
 			print_blr_dtype(control, true);
 		}
 		break;
