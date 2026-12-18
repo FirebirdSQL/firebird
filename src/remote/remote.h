@@ -1061,6 +1061,7 @@ public:
 		port_type(t), port_state(PENDING), port_clients(0), port_next(0),
 		port_parent(0), port_async(0), port_async_receive(0),
 		port_server(0), port_server_flags(0), port_protocol(0), port_buff_size(rpt / 2),
+		port_flags(0), port_partial_data(0), port_z_data(0),
 		port_connect_timeout(0), port_dummy_packet_interval(0), port_dummy_timeout(0),
 		port_auth_timeout(AUTH_HANDSHAKE_TIMEOUT), port_auth_started(0), port_auth_recv_bytes(0),
 		port_handle(INVALID_SOCKET), port_channel(INVALID_SOCKET), port_context(0),
