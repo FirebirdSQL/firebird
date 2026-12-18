@@ -10568,6 +10568,10 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 
 			// Generate in the view the values of the identity fields not assigned in it, so the
 			// check option is verified with the same values passed to the underlying relation.
+			// When the view exposes the same identity field more than once, a single value is
+			// generated for it, and its non-assigned view fields receive the value of the one
+			// that is assigned (the last one, as it's what the underlying relation receives)
+			// or generated.
 			if (assignedFields)
 			{
 				const auto compoundNode = nodeAs<CompoundStmtNode>(node->statement);
@@ -10577,12 +10581,49 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 				jrd_rel* const newRelation = csb->csb_rpt[newStream].csb_relation(tdbb);
 				SortedArray<USHORT> newAssignedFields;
 
+				// Identity fields and the view fields from which they receive their values.
+				struct ValueSource
+				{
+					const jrd_fld* identityField;
+					USHORT viewFieldId;
+				};
+
+				HalfStaticArray<ValueSource, 16> valueSources;
+
+				const auto findValueSource = [&](const jrd_fld* identityField) -> ValueSource* {
+					for (auto& valueSource : valueSources)
+					{
+						if (valueSource.identityField == identityField)
+							return &valueSource;
+					}
+
+					return nullptr;
+				};
+
 				for (const auto& statement : viewCompoundNode->statements)
 				{
 					const auto assign = nodeAs<AssignmentNode>(statement);
 					const auto assignFromField = nodeAs<FieldNode>(assign->asgnFrom);
 					const auto assignToField = nodeAs<FieldNode>(assign->asgnTo);
 					fb_assert(assignFromField && assignFromField->fieldStream == stream && assignToField);
+
+					if (assignedFields->exist(assignFromField->fieldId))
+					{
+						if (const auto identityField = getIdentityField(tdbb, newRelation, assignToField->fieldId))
+						{
+							if (const auto valueSource = findValueSource(identityField))
+								valueSource->viewFieldId = assignFromField->fieldId;
+							else
+								valueSources.add({identityField, assignFromField->fieldId});
+						}
+					}
+				}
+
+				for (const auto& statement : viewCompoundNode->statements)
+				{
+					const auto assign = nodeAs<AssignmentNode>(statement);
+					const auto assignFromField = nodeAs<FieldNode>(assign->asgnFrom);
+					const auto assignToField = nodeAs<FieldNode>(assign->asgnTo);
 
 					if (!assignedFields->exist(assignFromField->fieldId))
 					{
@@ -10591,7 +10632,15 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 							const auto identityAssign = FB_NEW_POOL(*tdbb->getDefaultPool()) AssignmentNode(
 								*tdbb->getDefaultPool());
 							identityAssign->asgnTo = PAR_gen_field(tdbb, stream, assignFromField->fieldId);
-							identityAssign->asgnFrom = DefaultNode::createFromField(tdbb, csb, nullptr, identityField);
+
+							if (const auto valueSource = findValueSource(identityField))
+								identityAssign->asgnFrom = PAR_gen_field(tdbb, stream, valueSource->viewFieldId);
+							else
+							{
+								identityAssign->asgnFrom = DefaultNode::createFromField(
+									tdbb, csb, nullptr, identityField);
+								valueSources.add({identityField, assignFromField->fieldId});
+							}
 
 							compoundNode->statements.add(identityAssign);
 						}
