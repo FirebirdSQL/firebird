@@ -1,3 +1,233 @@
+# v4.0.8
+
+## Bugfixes
+
+* [#9449](https://github.com/FirebirdSQL/firebird/pull/9449): fix(pag): Fix incorrect calculation of `pip_bits` end in `usedPages()`  
+  Contributor(s): Artyom Ivanov
+
+* [#9428](https://github.com/FirebirdSQL/firebird/issues/9428): Crash when negating a zero exact numeric literal with many fractional digits  
+  Contributor(s): Adriano dos Santos Fernandes
+
+* [#9424](https://github.com/FirebirdSQL/firebird/issues/9424): Memory leak in `RSA_SIGN_HASH / RSA_VERIFY_HASH`  
+  Contributor(s): Alexander Peshkov
+
+* [#9395](https://github.com/FirebirdSQL/firebird/issues/9395): `nbackup -I -R` without backup filenames deletes the existing database file when "." or EOF is entered  
+  Contributor(s): Vlad Khorsun
+
+* [#9390](https://github.com/FirebirdSQL/firebird/issues/9390): Expression index on numeric or date expression is used for `STARTING WITH`, dropping rows or raising conversion error  
+  Contributor(s): Alexey Kovyazin
+
+* [#9379](https://github.com/FirebirdSQL/firebird/issues/9379): `TIME WITH TIME ZONE` sorting treats equal region-zone and offset-zone values as unequal (`DISTINCT`, `GROUP BY`, `ORDER BY`, `WINDOW`) in Firebird 5.0 (`SKD_sql_time_tz` omits clearing padding bytes `p[6..7]`)  
+  Contributor(s): Adriano dos Santos Fernandes
+
+* [#9319](https://github.com/FirebirdSQL/firebird/issues/9319): `READ COMMITTED READ CONSISTENCY`: transaction memory grows by about 200 bytes per executed DML statement until `COMMIT`  
+  Contributor(s): Vlad Khorsun
+
+* [#9310](https://github.com/FirebirdSQL/firebird/issues/9310): SNAPSHOT transaction returns a value that no committed version had: stale back version address is reused by intermediate GC  
+  Contributor(s): Vlad Khorsun
+
+* [#9307](https://github.com/FirebirdSQL/firebird/pull/9307): Fix stale `p_sqldata_timeout` value in reused server request packets  
+  Contributor(s): Vlad Khorsun, Ev3nt
+
+* [#9306](https://github.com/FirebirdSQL/firebird/issues/9306): Bugcheck "TPC: Attempt to mark inactive transaction to be in limbo" when a limbo transaction is resolved while its data is read (4.0, 5.0, 6.0)  
+  Contributor(s): Vlad Khorsun
+
+* [#9302](https://github.com/FirebirdSQL/firebird/issues/9302): Rollback of a limbo transaction commits it: `gfix -rollback` on EOF/empty answer and Services API `rollback_limbo_transaction`  
+  Contributor(s): Vlad Khorsun
+
+* [#9301](https://github.com/FirebirdSQL/firebird/issues/9301): SNAPSHOT transaction may miss rows or see later commits if another transaction commits while it is starting  
+  Contributor(s): Vlad Khorsun
+
+* [#9244](https://github.com/FirebirdSQL/firebird/pull/9244): fix(dpm): Handle case where big record cannot be stored on single page with RHDE header, but with RHD it can be stored  
+  Contributor(s): Artyom Ivanov
+
+* [#9227](https://github.com/FirebirdSQL/firebird/issues/9227): Transaction started with `SNAPSHOT AT NUMBER` sees changes committed after that snapshot; parallel gbak backup is inconsistent (FK violation on restore)  
+  Contributor(s): Vlad Khorsun
+
+* [#9196](https://github.com/FirebirdSQL/firebird/pull/9196): Fix crash after ping of an attachment deleted via mon$attachments  
+  Contributor(s): Alexey Mochalov
+
+* [#9169](https://github.com/FirebirdSQL/firebird/issues/9169): SuperServer: no attachment to ANY database can proceed while two or more attachments wait for a database under exclusive validation  
+  Contributor(s): Vlad Khorsun
+
+* [#9166](https://github.com/FirebirdSQL/firebird/issues/9166): A failed `COMMIT` of a transaction containing `ALTER TABLE ... ADD` leaves the `RDB$FORMATS` record of the next format number (N+1) of an existing table, while `RDB$RELATIONS.RDB$FORMAT` stays `N`  
+  Contributor(s): Alexander Peshkov
+
+* [#9160](https://github.com/FirebirdSQL/firebird/issues/9160): Failed `COMMIT` of a DDL transaction leaves orphan `RDB$FORMATS` records; new tables reuse the relation ID and get a wrong record format (bugcheck 179, "Record N is wrong length")  
+  Contributor(s): Alexander Peshkov
+
+* [#9148](https://github.com/FirebirdSQL/firebird/issues/9148): Wrong interface version may cause segfault with old plugin  
+  Contributor(s): Alexander Peshkov
+
+* [#9146](https://github.com/FirebirdSQL/firebird/issues/9146): Make it possible to process next _ATTACH_ packet on same port after failure in previous packet.  
+  Contributor(s): Alexander Peshkov
+
+* [#9139](https://github.com/FirebirdSQL/firebird/pull/9139): Reject embedded NUL characters in DSQL statements  
+  Contributor(s): Alexey Mochalov
+
+* [#9136](https://github.com/FirebirdSQL/firebird/issues/9136): Deadlock in Classic Server with self-security database and `ON CONNECT` trigger that access some MON$ table(s) is possible  
+  Contributor(s): Vlad Khorsun
+
+* [#9107](https://github.com/FirebirdSQL/firebird/pull/9107): Databases alias fix  
+  Contributor(s): Ev3nt
+
+* [#9094](https://github.com/FirebirdSQL/firebird/issues/9094): FB4 XNET/local attach stack-overflows in fbclient (`gds__log` recursion) when the calling thread impersonates another user's token  
+  Contributor(s): Vlad Khorsun
+
+* [#9076](https://github.com/FirebirdSQL/firebird/issues/9076): firebird.conf must have note that _ReadConsistency_ is per-database  
+  Contributor(s): Mark Rotteveel
+
+* [#9064](https://github.com/FirebirdSQL/firebird/pull/9064): Use correct SQL types for `FB_DATE` and `FB_TIME`  
+  Contributor(s): Artyom Ivanov
+
+* [#9059](https://github.com/FirebirdSQL/firebird/issues/9059): Weird violation of `FOREIGN KEY` for [var]binary datatype when PK and FK indices have opposite direction  
+  Contributor(s): Vlad Khorsun
+
+* [#9057](https://github.com/FirebirdSQL/firebird/issues/9057): Executing `RDB$RESET_CONTEXT()` without parameters kills the connection  
+  Contributor(s): Vlad Khorsun
+
+* [#9017](https://github.com/FirebirdSQL/firebird/issues/9017): Hard-committed transaction causes false "update conflicts" on SuperClassic  
+  Contributor(s): Vlad Khorsun
+
+* [#9014](https://github.com/FirebirdSQL/firebird/issues/9014): Client side memory leak on connect/disconnect cycles in fbclient.dll  
+  Contributor(s): Alexander Peshkov
+
+* [#8993](https://github.com/FirebirdSQL/firebird/issues/8993): Japanese translation is corrupted (mojibake) in Windows installers  
+  Contributor(s): Paul Reeves
+
+* [#8992](https://github.com/FirebirdSQL/firebird/pull/8992): fix(udr): Add cleanup of UDR objects from `Engine` on attachment disconnect  
+  Contributor(s): Vlad Khorsun
+
+* [#8991](https://github.com/FirebirdSQL/firebird/pull/8991): Fix a possible use-after-free in EDS transaction rollback  
+  Contributor(s): Vlad Khorsun
+
+* [#8806](https://github.com/FirebirdSQL/firebird/issues/8806): Missing privilege checks for the `COMMENT ON PARAMETER` statement on functions in packages  
+  Contributor(s): Alexander Peshkov
+
+* [#8168](https://github.com/FirebirdSQL/firebird/issues/8168): `MAKE_DBKEY` bug after backup/restore  
+  Contributor(s): Vlad Khorsun
+
+* [#8012](https://github.com/FirebirdSQL/firebird/issues/8012): `SELECT crashes` the server  
+  Contributor(s): Dmitry Yemanov
+
+* [#7684](https://github.com/FirebirdSQL/firebird/issues/7684): Firebird 4 - Memory leak when replication failure  
+  Contributor(s): Vlad Khorsun
+
+* [#3540](https://github.com/FirebirdSQL/firebird/issues/3540): Incorrect record size when using computed fields [CORE3165]  
+  Contributor(s): Andre van Zuydam
+
+* [GHSA-f8g7-7r55-34vw](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-f8g7-7r55-34vw): OOB read via integer underflow in `op_batch_segments`  
+  Contributor(s): Ev3nt
+
+* [GHSA-q877-c4c6-4wp2](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-q877-c4c6-4wp2): Denial of Service via malicious SQL  
+  Contributor(s): Artyom Abakumov
+
+* [GHSA-9r59-x6f6-986c](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-9r59-x6f6-986c): Denial of Service and potential RCE via service_mgr action_restore  
+  Contributor(s): Artyom Abakumov
+
+* [GHSA-rvhp-hg3j-7gf7](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-rvhp-hg3j-7gf7): NULL pointer dereference crash and out-of-bounds array read in `evlEncryptDecrypt()`  
+  Contributor(s): Tomasz Dubiel
+
+* [GHSA-r3wq-q3m7-2v3j](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-r3wq-q3m7-2v3j): `ExternalFileAccess = None` bypass in `EXT_file()` allows arbitrary directory creation by users with `CREATE TABLE` privilege (Firebird 5.0)  
+  Contributor(s): Tomasz Dubiel
+
+* [GHSA-ccpr-67c8-4mp2](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-ccpr-67c8-4mp2): Denial of Service via Stack Overflow Triggered by a Low-Privileged User  
+  Contributor(s): Artyom Abakumov
+
+* [GHSA-h5c7-97q2-g4vg](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-h5c7-97q2-g4vg): Stack-based buffer overflow leading to remote code execution  
+  Contributor(s): Ev3nt
+
+* [GHSA-r9xr-5qr5-jqcf](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-r9xr-5qr5-jqcf): Authenticated DoS via raw BLR `blr_index` with non-field operand  
+  Contributor(s): Alexey Mochalov
+
+* [GHSA-jfm2-8cjx-hvgv](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-jfm2-8cjx-hvgv): DoS: NULL dereference due to missing context validation for `blr_fid` in `FieldNode::parse()` via raw BLR  
+  Contributor(s): Ev3nt
+
+* [GHSA-hcm3-3q4x-6c8r](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-hcm3-3q4x-6c8r): DoS: NULL dereference in `SetGeneratorNode::execute()` via raw BLR  
+  Contributor(s): Ev3nt
+
+* [GHSA-7j97-vwhw-jpgg](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-7j97-vwhw-jpgg): `blr_set_generator` bypasses `ALTER` privilege check on sequences  
+  Contributor(s): Ev3nt
+
+* [GHSA-wv54-2g39-x258](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-wv54-2g39-x258): `SQL SECURITY DEFINER` identity swap is applied to procedures/triggers but never to functions, letting a function's `EXECUTE STATEMENT` inherit the ambient (potentially more privileged) caller identity instead of the function owner's  
+  Contributor(s): kta1kri
+
+* [GHSA-xrjw-2gxf-v5rr](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-xrjw-2gxf-v5rr): Event manager malformed EPB handling  
+  Contributor(s): Adriano dos Santos Fernandes
+
+* [GHSA-rg4w-gq4p-j473](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-rg4w-gq4p-j473): DoS via `CREATE COLLATION ... FROM EXTERNAL` with a long external name (CVE-2026-63200)  
+  Contributor(s): Vasiliy Yashkov
+
+* [GHSA-xr2r-qrwg-46c4](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-xr2r-qrwg-46c4): DoS via out-of-boundary read on execution of SDL from client (CVE-2026-65836)  
+  Contributor(s): Artyom Ivanov
+
+* [GHSA-g956-q2vr-6hrc](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-g956-q2vr-6hrc): Authorization bypass in ARRAY API allows reading private column data via `isc_array_get_slice()`  
+  Contributor(s): Alexey Mochalov
+
+* [GHSA-x382-p7w7-wwpp](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-x382-p7w7-wwpp): Heap buffer overflow in `xdr_datum` via `blr_cstring` with zero-length field (pre-auth DoS)  
+  Contributor(s): Alexey Chudaykin
+
+* [GHSA-gx7p-qv7f-8cr6](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-gx7p-qv7f-8cr6): DoS via out-of-boundary write on parsing SDL from client (CVE-2026-63195)  
+  Contributor(s): Artyom Ivanov
+
+* [GHSA-p4qw-fhc2-9v5v](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-p4qw-fhc2-9v5v): DoS via `LPAD()/RPAD(`)` heap buffer overflow in firebird (CVE-2026-63114)  
+  Contributor(s): Alexey Chudaykin
+
+* [GHSA-9cwg-hrvf-rm4j](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-9cwg-hrvf-rm4j): Srp authentication bypass (CVE-2026-61580)  
+  Contributor(s): Artyom Abakumov
+
+* [GHSA-77gw-h2q7-j2mr](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-77gw-h2q7-j2mr): DoS via `op_batch_cs` packet from client (CVE-2026-63394)  
+  Contributor(s): Artyom Ivanov
+
+* [GHSA-45h8-2cf4-3qr4](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-45h8-2cf4-3qr4): Vulnerability in the `op_batch_msg` handler: Integer Overflow leading to Heap Buffer Overflow  
+  Contributor(s): Alexey Chudaykin
+
+* [GHSA-pq25-v3jr-5j67](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-pq25-v3jr-5j67): DoS using `mod(MIN_VALUE,  -1)` (CVE-2026-62338)  
+  Contributor(s): Alexander Skatkov
+
+* [GHSA-cjrv-x97f-5pjr](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-cjrv-x97f-5pjr): Unauthenticated DoS via oversized partial `op_cont_auth` authentication payloads  
+  Contributor(s): Alexey Mochalov
+
+* [GHSA-mhph-hhq3-664r](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-mhph-hhq3-664r): Out of boundary read on malicious `op_batch_segments` packet (CVE-2026-63196)  
+  Contributor(s): Artyom Ivanov
+
+* [GHSA-69qj-c9fr-jm57](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-69qj-c9fr-jm57): Incomplete fix for CVE-2026-40342: backslash bypass in plugin/engine lookup name validation  
+  Contributor(s): Alexander Rybakov
+
+* [GHSA-2r25-q3qf-97qf](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-2r25-q3qf-97qf): Heap OOB read using `blr_double` (CVE-2026-67536)  
+  Contributor(s): Ev3nt
+
+* [GHSA-qcf7-5gp5-jfvw](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-qcf7-5gp5-jfvw): Unauthorized DoS via SRP `proof`  
+  Contributor(s): Ev3nt
+
+* [GHSA-vfr2-ff6c-7mxw](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-vfr2-ff6c-7mxw): DoS via `REPLACE()` heap buffer overflow in firebird (CVE-2026-47681)  
+  Contributor(s): Alexey Chudaykin
+
+* [GHSA-ph3g-gc8r-mjh5](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-ph3g-gc8r-mjh5): The `USE_NBACKUP_UTILITY` system privilege allows full `ALTER DATABASE` privileges (privilege escalation) (CVE-2026-67539)  
+  Contributor(s): Alexey Chudaykin
+
+* [GHSA-xvc2-pcx2-f465](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-xvc2-pcx2-f465): DoS via incorrect length of `blr_varying2` in blr code (CVE-2026-63212)  
+  Contributor(s): Artyom Ivanov
+
+* [GHSA-52xv-g8pc-v7p8](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-52xv-g8pc-v7p8): DoS via `op_transact` packet from client (CVE-2026-63211)  
+  Contributor(s): Artyom Ivanov
+
+* [GHSA-4w7q-fg43-f627](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-4w7q-fg43-f627): Protocol vulnerability in Batch API (`op_batch_msg`) (CVE-2026-67538)  
+  Contributor(s): Ev3nt
+
+* [GHSA-3xjp-vq5v-445h](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-3xjp-vq5v-445h): DoS via malicious `p_slc_length` in slice packet (CVE-2026-63210)  
+  Contributor(s): Artyom Ivanov
+
+* [GHSA-665q-vr8w-j4rf](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-665q-vr8w-j4rf): DoS via service_mgr `action_restore` (CVE-2026-63392)  
+  Contributor(s): Artyom Abakumov
+
+* [GHSA-8gjm-r9xw-2c4x](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-8gjm-r9xw-2c4x): Symlink-hijack of `/tmp/firebird` (CVE-2026-63326)  
+  Contributor(s): Artyom Ivanov
+
+* [GHSA-6m8r-5wm4-wxh5](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-6m8r-5wm4-wxh5): `op_batch` DOS (CVE-2026-67537)  
+  Contributor(s): Ev3nt
+
+
 # v4.0.7
 
 ## New features
@@ -104,6 +334,7 @@
 
 * [GHSA-mfpr-9886-xjhg](https://github.com/FirebirdSQL/firebird/security/advisories/GHSA-mfpr-9886-xjhg): Information leak vulnerability in firebird3 client when used with newer (>= 4) server (CVE-2025-65104)  
   Contributor(s): Alexander Peshkov
+
 
 # v4.0.6
 
