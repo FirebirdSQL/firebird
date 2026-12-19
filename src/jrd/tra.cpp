@@ -4249,89 +4249,96 @@ void jrd_tra::checkBlob(thread_db* tdbb, const bid* blob_id, jrd_fld* fld, bool 
 		return;
 	}
 
-	if (!tra_blobs->locate(blob_id->bid_temp_id()) &&
-		!tra_fetched_blobs.locate(*blob_id))
+	if (tra_blobs->locate(blob_id->bid_temp_id()) || tra_fetched_blobs.locate(*blob_id))
+		return;
+
+	Request* request = tdbb->getRequest();
+	for (auto req = request; req; req = req->req_caller)
+		if (req->req_fetched_blobs.locate(*blob_id))
+			return;
+
+	auto* blobRelation = MetadataCache::getPerm<Cached::Relation>(tdbb, rel_id, CacheFlag::AUTOCREATE);
+	if (blobRelation)
 	{
-		auto* blobRelation = MetadataCache::getPerm<Cached::Relation>(tdbb, rel_id, CacheFlag::AUTOCREATE);
-		if (blobRelation)
+		auto security_name = (fld && fld->fld_security_name.hasData()) ?
+			fld->fld_security_name : blobRelation->getSecurityName().object;
+		fb_assert(security_name.hasData());
+
+		SecurityClass* s_class = SCL_get_class(tdbb, security_name);
+		if (!s_class)
+			return;
+
+		Jrd::FetchedBlobIdTree* fetchedBlobs = request ? &request->req_fetched_blobs : &tra_fetched_blobs;
+
+		switch (s_class->scl_blb_access)
 		{
-			auto security_name = (fld && fld->fld_security_name.hasData()) ?
-				fld->fld_security_name : blobRelation->getSecurityName().object;
-			fb_assert(security_name.hasData());
-
-			SecurityClass* s_class = SCL_get_class(tdbb, security_name);
-			if (!s_class)
-				return;
-
-			switch (s_class->scl_blb_access)
+		case SecurityClass::BA_UNKNOWN:
+			// Relation (or field) has not been checked for access rights
+			try
 			{
-			case SecurityClass::BA_UNKNOWN:
-				// Relation (or field) has not been checked for access rights
-				try
+				ThreadStatusGuard status_vector(tdbb);
+
+				SCL_check_schema(tdbb, blobRelation->getName().schema, SCL_usage);
+
+				if (fld)
 				{
-					ThreadStatusGuard status_vector(tdbb);
-
-					SCL_check_schema(tdbb, blobRelation->getName().schema, SCL_usage);
-
-					if (fld)
-					{
-						SCL_check_access(tdbb, s_class, 0, {}, SCL_select, obj_column,
-							false, blobRelation->getName(), fld->fld_name);
-					}
-					else
-					{
-						SCL_check_access(tdbb, s_class, 0, {}, SCL_select, obj_relations,
-							false, blobRelation->getName());
-					}
-
-					s_class->scl_blb_access = SecurityClass::BA_SUCCESS;
-				}
-				catch (const Exception& ex)
-				{
-					StaticStatusVector status;
-					ex.stuffException(status);
-					if (status[1] != isc_no_priv)
-						throw;
-
-					// We don't have access to this relation
-					s_class->scl_blb_access = SecurityClass::BA_FAILURE;
-
-					if (punt)
-						throw;
-
-					// but someone else has (SP, view)
-					// store Blob ID as allowed in this transaction
-					tra_fetched_blobs.add(*blob_id);
-				}
-				break;
-
-			case SecurityClass::BA_FAILURE:
-				// Relation has been checked earlier and check was failed
-				if (punt)
-				{
-					ERR_post(Arg::Gds(isc_no_priv) << Arg::Str("SELECT") <<
-						(fld ? Arg::Str("COLUMN") : Arg::Str("TABLE")) <<
-						(Arg::Str(fld ?
-							fld->fld_name.toQuotedString().c_str() :
-							blobRelation->getName().toQuotedString().c_str())));
+					SCL_check_access(tdbb, s_class, 0, {}, SCL_select, obj_column,
+						false, blobRelation->getName(), fld->fld_name);
 				}
 				else
-					tra_fetched_blobs.add(*blob_id);
-				break;
+				{
+					SCL_check_access(tdbb, s_class, 0, {}, SCL_select, obj_relations,
+						false, blobRelation->getName());
+				}
 
-			case SecurityClass::BA_SUCCESS:
-				// do nothing
-				break;
-
-			default:
-				fb_assert(false);
+				s_class->scl_blb_access = SecurityClass::BA_SUCCESS;
 			}
+			catch (const Exception& ex)
+			{
+				StaticStatusVector status;
+				ex.stuffException(status);
+				if (status[1] != isc_no_priv)
+					throw;
+
+				// We don't have access to this relation
+				s_class->scl_blb_access = SecurityClass::BA_FAILURE;
+
+				if (punt)
+					throw;
+
+				// but someone else has (SP, view)
+				// store Blob ID as allowed in this transaction or request (for functions, procedures and etc)
+				fetchedBlobs->add(*blob_id);
+			}
+			break;
+
+		case SecurityClass::BA_FAILURE:
+			// Relation has been checked earlier and check was failed
+			if (punt)
+			{
+				ERR_post(Arg::Gds(isc_no_priv) << Arg::Str("SELECT") <<
+					(fld ? Arg::Str("COLUMN") : Arg::Str("TABLE")) <<
+					(Arg::Str(fld ?
+						fld->fld_name.toQuotedString().c_str() :
+						blobRelation->getName().toQuotedString().c_str())) <<
+					Arg::Gds(isc_effective_user) << s_class->sclClassUser.second);
+			}
+			else
+				fetchedBlobs->add(*blob_id);
+			break;
+
+		case SecurityClass::BA_SUCCESS:
+			// do nothing
+			break;
+
+		default:
+			fb_assert(false);
 		}
-		else if (punt)
-		{
-			fatal_exception::raiseFmt("Invalid blob ID %x:%x",
-				blob_id->bid_quad.bid_quad_high, blob_id->bid_quad.bid_quad_low);
-		}
+	}
+	else if (punt)
+	{
+		fatal_exception::raiseFmt("Invalid blob ID %x:%x",
+			blob_id->bid_quad.bid_quad_high, blob_id->bid_quad.bid_quad_low);
 	}
 }
 
