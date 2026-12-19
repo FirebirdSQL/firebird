@@ -4486,9 +4486,6 @@ dsc* RegrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 		const Decimal128 covarPop = sxy.div(decSt, cnt);
 		const Decimal128 avgX = impure2->dec.x.div(decSt, cnt);
 		const Decimal128 avgY = impure2->dec.y.div(decSt, cnt);
-		const Decimal128 slope = covarPop.div(safeDivide, varPopX);
-		const Decimal128 sq = varPopX.sqrt(decSt).mul(decSt, varPopY.sqrt(decSt));
-		const Decimal128 corr = covarPop.div(safeDivide, sq);
 
 		switch (type)
 		{
@@ -4501,28 +4498,38 @@ dsc* RegrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 				break;
 
 			case TYPE_REGR_INTERCEPT:
+			{
 				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
 					return NULL;
-				else
-					decimal128Val = avgY.sub(decSt, slope.mul(decSt, avgX));
+
+				const Decimal128 slope = covarPop.div(safeDivide, varPopX);
+				decimal128Val = avgY.sub(decSt, slope.mul(decSt, avgX));
 				break;
+			}
 
 			case TYPE_REGR_R2:
+			{
 				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
 					return NULL;
 				else if (varPopY.compare(decSt, CDecimal128(0)) == 0)
 					decimal128Val.set(1, decSt, 0);
-				else if (sq.compare(decSt, CDecimal128(0)) == 0)
-					return NULL;
 				else
+				{
+					const Decimal128 sq = varPopX.sqrt(decSt).mul(decSt, varPopY.sqrt(decSt));
+					if (sq.compare(decSt, CDecimal128(0)) == 0)
+						return NULL;
+
+					const Decimal128 corr = covarPop.div(safeDivide, sq);
 					decimal128Val = corr.mul(decSt, corr);
+				}
 				break;
+			}
 
 			case TYPE_REGR_SLOPE:
 				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
 					return NULL;
-				else
-					decimal128Val = slope;
+
+				decimal128Val = covarPop.div(safeDivide, varPopX);
 				break;
 
 			case TYPE_REGR_SXX:

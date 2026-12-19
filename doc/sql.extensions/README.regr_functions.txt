@@ -35,4 +35,23 @@ Author:
 
 Note:
 
-    Function return NULL if N = 0 except of REGR_COUNT().
+    Functions return NULL if N = 0, except of REGR_COUNT() that returns 0.
+
+    NULL is also returned when the result is not defined, that is:
+
+    - N = 1, for REGR_SLOPE(), REGR_INTERCEPT() and REGR_R2(), as the slope of a
+      single point is undefined;
+    - VAR_POP(X) = 0 (all values of X are the same), for the same functions.
+
+    The other degenerate results are defined and returned as is:
+
+    - REGR_SXX() and REGR_SXY() are 0 when X is constant;
+    - REGR_SXY() and REGR_SYY() are 0 when Y is constant;
+    - REGR_SLOPE() is 0 and REGR_INTERCEPT() is REGR_AVGY() when Y is constant;
+    - REGR_R2() is 1 when VAR_POP(Y) = 0 and VAR_POP(X) is not zero, as the
+      fitted line goes through all the points - note that the formula above
+      (POWER(CORR(Y, X), 2)) gives NULL here, because CORR() returns NULL when
+      any of the variances is 0.
+
+    A degenerate set of values never raises an exception. This is also true for
+    DECFLOAT arguments, whatever is the current SET DECFLOAT TRAPS setting.
