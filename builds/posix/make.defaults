@@ -332,7 +332,6 @@ LIBCDS_DEF=CDS_BUILD_STATIC_LIB
 # Own re2 support
 RE2=$(SRCDIR)/extern/re2
 RE2_BUILD_DIR=$(ROOT)/temp/extern/re2/$(TARGET)
-RE2_BUILD_FLAGS = -O3 -g -fPIC
 
 # LINKER OPTIONS
 #

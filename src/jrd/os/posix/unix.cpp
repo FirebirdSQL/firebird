@@ -208,15 +208,13 @@ jrd_file* PIO_create(thread_db* tdbb, const PathName& file_name,
 
 	if (forceWrite)
 		flag |= SYNC;
+#ifdef NO_DIRECT_IO
 	if (notUseFSCache)
-	{
-#ifdef O_DIRECT
-		flag |= O_DIRECT;
-#else
 		ERR_post(Arg::Gds(isc_io_error) << Arg::Str("direct I/O") << Arg::Str(file_name) <<
 			Arg::Gds(isc_io_create_err) << Arg::Unix(ENOTSUP));
 #endif
-	}
+	if (notUseFSCache)
+		flag |= O_DIRECT;
 	if (!onRawDevice)
 		flag |= O_CREAT;
 #endif
@@ -914,15 +912,15 @@ static int openFile(const PathName& name, const bool forceWrite,
 #else
 	if (forceWrite)
 		flag |= SYNC;
+#ifdef NO_DIRECT_IO
 	if (notUseFSCache)
 	{
-#ifdef O_DIRECT
-		flag |= O_DIRECT;
-#else
 		errno = ENOTSUP;
 		return -1;
-#endif
 	}
+#endif
+	if (notUseFSCache)
+		flag |= O_DIRECT;
 #endif
 
 	return os_utils::open(name.c_str(), flag);

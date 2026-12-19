@@ -336,7 +336,8 @@
 
 #define FB_OS OsOpenBsd
 #define FB_CC CcGcc
-#define ASYMMETRIC_PROTOCOLS_ONLY
+#define NO_DIRECT_IO
+#define O_DIRECT 0
 #define UNIX
 #define IEEE
 #define QUADFORMAT "ll"

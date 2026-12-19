@@ -240,7 +240,7 @@ endif
 ifeq ($(CLIENT_ONLY_FLG),N)
 ifeq ($(RE2_BUILD_FLG),Y)
 	@mkdir -p $(RE2_BUILD_DIR)
-	CXX="$(CXX)" CXXFLAGS="$(CXXFLAGS) $(RE2_BUILD_FLAGS)" AR="$(AR)" $(MAKE) -C $(SRCDIR)/extern/re2 OBJ_DIR=$(RE2_BUILD_DIR) $(RE2_BUILD_TARGET)
+	CXX="$(CXX)" CXXFLAGS="$(CXXFLAGS) -O3 -g -fPIC" AR="$(AR)" $(MAKE) -C $(SRCDIR)/extern/re2 OBJ_DIR=$(RE2_BUILD_DIR)
 	ln -sf $(RE2_BUILD_DIR)/libre2.a $(STATIC_LIB)
 endif
 
@@ -363,7 +363,7 @@ libcds_process:
 	mkdir -p $(LIBCDS_BUILD_DIR)
 	cd $(LIBCDS_BUILD_DIR); \
 	cmake -DCMAKE_BUILD_TYPE=$(FB_CMAKE_BUILD_TYPE) -DCMAKE_CXX_COMPILER="$(CXX)" -DCMAKE_CXX_FLAGS=-fPIC $(LIBCDS)
-	AR="$(AR)" $(MAKE) -C $(LIBCDS_BUILD_DIR) $(LIBCDS_BUILD_TARGET)
+	AR="$(AR)" $(MAKE) -C $(LIBCDS_BUILD_DIR)
 
 ifeq ($(TARGET),Debug)
 	ln -sf $(LIBCDS_BUILD_DIR)/bin/libcds-s_d.a $(STATIC_LIB)/libcds.a
@@ -387,12 +387,12 @@ ifeq ($(CLOOP_GENERATION_FLG),Y)
 	$(MAKE) updateCloopInterfaces
 endif
 	$(MAKE) rest
-	$(MAKE) include_generic
 	$(MAKE) yvalve
 ifeq ($(CLIENT_ONLY_FLG),Y)
 ifeq ($(WITH_TOMCRYPT),Y)
 	$(MAKE) chacha
 endif
+	$(MAKE) include_generic
 endif
 ifeq ($(CLIENT_ONLY_FLG),N)
 	$(MAKE) boot
@@ -863,15 +863,20 @@ gbak_files: $(GBAK_FILES)
 
 INCLUDE_DEST=   $(FB_BUILD)/include
 
+# ib_util.h actually is a marker for a number of headers
+
+# Copy all the other headers to the distribution directory. We use
+# ib_util.h as the marker for all the files.
+
 OtherDistribHeaders = include/ib_util.h \
 					  include/iberror.h \
 					  include/ibase.h
 
-DEST_OtherDistribHeaders = $(addprefix $(FB_BUILD)/, $(OtherDistribHeaders))
+SRC_OtherDistribHeaders = $(addprefix $(SRC_ROOT)/, $(OtherDistribHeaders))
 
-$(DEST_OtherDistribHeaders): $(INCLUDE_DEST)/%: $(SRC_ROOT)/include/%
+$(INCLUDE_DEST)/ib_util.h : $(SRC_OtherDistribHeaders)
 	mkdir -p $(INCLUDE_DEST)
-	$(CP) $< $@
+	$(CP) $^ $(INCLUDE_DEST)/
 
 NEW_INCLUDES_SRC = $(shell find $(SRC_ROOT)/include/firebird -type f)
 ifeq ($(SYSTEM_BOOST_FLG),Y)
@@ -879,8 +884,7 @@ NEW_INCLUDES_SRC := $(filter-out $(SRC_ROOT)/include/firebird/impl/boost/%,$(NEW
 endif
 NEW_INCLUDES_DEST = $(patsubst $(SRC_ROOT)/include/firebird/%, $(INCLUDE_DEST)/firebird/%, $(NEW_INCLUDES_SRC))
 
-.PHONY: include_generic
-include_generic: $(NEW_INCLUDES_DEST) $(DEST_OtherDistribHeaders)
+include_generic: $(NEW_INCLUDES_DEST) $(INCLUDE_DEST)/ib_util.h
 
 ifeq ($(SYSTEM_BOOST_FLG),Y)
 $(INCLUDE_DEST)/firebird/Message.h : $(SRC_ROOT)/include/firebird/Message.h

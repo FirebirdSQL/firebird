@@ -1417,14 +1417,13 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 
 	int n;
 #ifndef OPENBSD
-	if (pai->ai_family == AF_INET6)
-	{
-		const int ipv6_v6only = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
-		n = setsockopt(port->port_handle, IPPROTO_IPV6, IPV6_V6ONLY,
-			(SCHAR*) &ipv6_v6only, sizeof(ipv6_v6only));
-		if (n == -1)
-			gds__log("setsockopt: error setting IPV6_V6ONLY to %d", ipv6_v6only);
-	}
+	const int ipv6_v6only = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
+
+	n = setsockopt(port->port_handle, IPPROTO_IPV6, IPV6_V6ONLY,
+				   (SCHAR*) &ipv6_v6only, sizeof(ipv6_v6only));
+
+	if (n == -1)
+		gds__log("setsockopt: error setting IPV6_V6ONLY to %d", ipv6_v6only);
 #endif
 
 #ifndef WIN_NT
@@ -2103,12 +2102,9 @@ static rem_port* aux_request( rem_port* port, PACKET* packet)
 #endif
 
 #ifndef OPENBSD
-	if (our_address.family() == AF_INET6)
-	{
-		optval = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
-		// Ignore failure; the main listener already logs it.
-		setsockopt(n, IPPROTO_IPV6, IPV6_V6ONLY, (SCHAR*) &optval, sizeof(optval));
-	}
+	optval = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
+	// ignore failure, we already have it logged from the main listening port
+	setsockopt(n, IPPROTO_IPV6, IPV6_V6ONLY, (SCHAR*) &optval, sizeof(optval));
 #endif
 
 	if (bind(n, our_address.ptr(), our_address.length()) < 0)
@@ -2144,33 +2140,34 @@ static rem_port* aux_request( rem_port* port, PACKET* packet)
 
 	port_address.setPort(our_address.port());
 
-	// CORE-5902: BSD systems have sockaddr layouts different from POSIX/Windows.
-	// Match the peer's layout for clients that decode the whole sockaddr.
+	// CORE-5902: MacOS has sockaddr struct layout different than one found in POSIX/Windows.
+	// This prevent usage of events when client or server is MacOS but the other end is not.
 	// Here we try to make this case work. However it's not bullet-proof for others platforms and architectures.
 	// A proper solution would be to just send the port number in a protocol friendly way.
 
-	const bool bsdClient =
-		port->port_client_arch == arch_freebsd ||
-		port->port_client_arch == arch_netbsd ||
+	const bool macOsClient =
 		port->port_client_arch == arch_darwin_ppc ||
 		port->port_client_arch == arch_darwin_x64 ||
 		port->port_client_arch == arch_darwin_ppc64;
 
-	const bool bsdServer =
 #ifdef OPENBSD
-		true;
+	const bool bsdClient = macOsClient ||
+		port->port_client_arch == arch_freebsd ||
+		port->port_client_arch == arch_netbsd;
+	if (!bsdClient)
+		port_address.convertFromMacOsToPosixWindows();
 #else
-		ARCHITECTURE == arch_freebsd ||
-		ARCHITECTURE == arch_netbsd ||
+	if constexpr (
 		ARCHITECTURE == arch_darwin_ppc ||
 		ARCHITECTURE == arch_darwin_x64 ||
-		ARCHITECTURE == arch_darwin_ppc64;
-#endif
-
-	if (bsdServer && !bsdClient)
-		port_address.convertFromMacOsToPosixWindows();
-	else if (!bsdServer && bsdClient)
+		ARCHITECTURE == arch_darwin_ppc64)
+	{
+		if (!macOsClient)
+			port_address.convertFromMacOsToPosixWindows();
+	}
+	else if (macOsClient)
 		port_address.convertFromPosixWindowsToMacOs();
+#endif
 
 	response->p_resp_data.cstr_length = (ULONG) port_address.length();
 	memcpy(response->p_resp_data.cstr_address, port_address.ptr(), port_address.length());

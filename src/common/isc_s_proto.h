@@ -139,11 +139,7 @@ struct event_t
 class MemoryHeader
 {
 public:
-#ifdef OPENBSD
-	static constexpr USHORT HEADER_VERSION = 3;
-#else
 	static constexpr USHORT HEADER_VERSION = 2;
-#endif
 
 	// Values for mhb_flags
 	static constexpr USHORT FLAG_DELETED = 1;	// Shared file has been deleted

@@ -777,14 +777,13 @@ int SharedMemoryBase::eventWait(event_t* event, const SLONG value, const SLONG m
 
 #elif defined(OPENBSD)
 
-	constexpr SINT64 billion = 1000000000;
 	SINT64 deadline = 0;
 	if (micro_seconds > 0)
 	{
 		timespec now;
 		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
 			return FB_FAILURE;
-		deadline = now.tv_sec * billion + now.tv_nsec + SINT64(micro_seconds) * 1000;
+		deadline = now.tv_sec * fb_utils::BILLION + now.tv_nsec + SINT64(micro_seconds) * 1000;
 	}
 
 	for (;;)
@@ -799,11 +798,11 @@ int SharedMemoryBase::eventWait(event_t* event, const SLONG value, const SLONG m
 			timespec now;
 			if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
 				return FB_FAILURE;
-			const SINT64 nanos = deadline - (now.tv_sec * billion + now.tv_nsec);
+			const SINT64 nanos = deadline - (now.tv_sec * fb_utils::BILLION + now.tv_nsec);
 			if (nanos <= 0)
 				return event_blocked(event, value) ? FB_FAILURE : FB_SUCCESS;
-			remaining.tv_sec = nanos / billion;
-			remaining.tv_nsec = nanos % billion;
+			remaining.tv_sec = nanos / fb_utils::BILLION;
+			remaining.tv_nsec = nanos % fb_utils::BILLION;
 		}
 
 		// Do not use FUTEX_PRIVATE_FLAG: another process may map this file elsewhere.
