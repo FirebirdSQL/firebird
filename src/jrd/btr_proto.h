@@ -51,7 +51,7 @@ bool	BTR_lookup(Jrd::thread_db*, Jrd::jrd_rel*, MetaId, Jrd::index_desc*);
 bool	BTR_make_bounds(Jrd::thread_db*, const Jrd::IndexRetrieval*, Jrd::IndexScanListIterator*,
 						Jrd::temporary_key*, Jrd::temporary_key*, USHORT&);
 Jrd::idx_e	BTR_make_key(Jrd::thread_db*, USHORT, const Jrd::ValueExprNode* const*, const SSHORT*,
-						 const Jrd::index_desc*, Jrd::temporary_key*, USHORT, bool*);
+						 const Jrd::index_desc*, Jrd::temporary_key*, USHORT, bool*, int = 0);
 void	BTR_make_null_key(Jrd::thread_db*, const Jrd::index_desc*, Jrd::temporary_key*);
 void	BTR_mark_index_for_delete(Jrd::thread_db*, Jrd::RelationPermanent*, MetaId, Jrd::win*, Ods::index_root_page*,
 								  TraNumber tran);
