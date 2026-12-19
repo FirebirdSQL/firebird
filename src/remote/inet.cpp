@@ -627,6 +627,9 @@ static TlsStep		tls_server_step(rem_port*);
 static rem_port*		receive(rem_port*, PACKET *);
 static rem_port*		select_accept(rem_port*);
 static bool		is_listener(const rem_port*);
+static bool		auth_handshake_active(rem_port*);
+static bool		auth_handshake_expired(rem_port*, SINT64);
+static bool		auth_handshake_time_left(rem_port*, SINT64, SLONG*);
 
 static void		select_port(rem_port*, Select*, RemPortPtr&);
 static bool		select_multi(rem_port*, UCHAR* buffer, SSHORT bufsize, SSHORT* length, RemPortPtr&);
@@ -771,7 +774,7 @@ static string makeAuxUnixSocketPath(const string& mainSocketPath)
 #endif // HAVE_AF_UNIX_SUPPORT
 
 
-rem_port* INET_analyze(ClntAuthBlock* cBlock,
+rem_port* INET_analyze(ClntAuthBlock& cBlock,
 					   const PathName& file_name,
 					   const TEXT* node_name,
 					   bool uv_flag,
@@ -805,10 +808,7 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 
 	// Pick up some user identification information
 	ClumpletWriter user_id(ClumpletReader::UnTagged, 64000);
-	if (cBlock)
-	{
-		cBlock->extractDataFromPluginTo(user_id);
-	}
+	bool asymmCryptRequired = cBlock.extractDataFromPluginTo(user_id);
 
 	string buffer;
 	int eff_gid;
@@ -880,6 +880,9 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 	}
 
 	rem_port* port = inet_try_connect(packet, rdb, file_name, node_name, dpb, config, ref_db_name, af);
+	if (!asymmCryptRequired)
+		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;	// Set here to NO auto asymmetric support
+
 	P_ACPT* accept;
 
 	for (;;)
@@ -890,21 +893,15 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 		case op_accept_data:
 		case op_cond_accept:
 			accept = &packet->p_acpd;
-			if (cBlock)
-			{
-				cBlock->storeDataForPlugin(packet->p_acpd.p_acpt_data.cstr_length,
-										   packet->p_acpd.p_acpt_data.cstr_address);
-				cBlock->authComplete = packet->p_acpd.p_acpt_authenticated;
-				port->addServerKeys(&packet->p_acpd.p_acpt_keys);
-				cBlock->resetClnt(&packet->p_acpd.p_acpt_keys);
-			}
+			cBlock.storeDataForPlugin(packet->p_acpd.p_acpt_data.cstr_length,
+									   packet->p_acpd.p_acpt_data.cstr_address);
+			cBlock.authComplete = packet->p_acpd.p_acpt_authenticated;
+			port->addServerKeys(&packet->p_acpd.p_acpt_keys);
+			cBlock.resetClnt(&packet->p_acpd.p_acpt_keys);
 			break;
 
 		case op_accept:
-			if (cBlock)
-			{
-				cBlock->resetClnt();
-			}
+			cBlock.resetClnt();
 			accept = &packet->p_acpt;
 			break;
 
@@ -952,7 +949,7 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 			{
 				LocalStatus warning;		// Ignore connect warnings for a while
 				CheckStatusWrapper statusWrapper(&warning);
-				REMOTE_check_response(&statusWrapper, rdb, packet, false);
+				REMOTE_check_response(&statusWrapper, rdb, packet, false, &cBlock);
 			}
 			catch (const Exception&)
 			{
@@ -2020,8 +2017,9 @@ static rem_port* aux_connect(rem_port* port, PACKET* packet)
 	if (port->port_tls)
 	{
 		string err;
+		bool notTls;	// unused: the event channel is TLS when the main connection is, or no channel
 		new_port->port_tls = Tls::clientStart(n, port->port_peer_name.c_str(), port->getPortConfig(),
-			port->port_connect_timeout, err, port->port_tls_user.c_str());
+			port->port_connect_timeout, err, notTls, port->port_tls_user.c_str());
 		if (!new_port->port_tls)
 		{
 			gds__log("INET/aux_connect: event channel %s (server %s)", err.c_str(), port->port_peer_name.c_str());
@@ -2565,11 +2563,39 @@ static rem_port* receive( rem_port* main_port, PACKET * packet)
 	return main_port;
 }
 
+
 static bool is_listener(const rem_port* port)
 {
 	return port && (port->port_server_flags & SRVR_multi_client) &&
 		!(port->port_flags & (PORT_server | PORT_async));
 }
+
+
+static bool auth_handshake_active(rem_port* port)
+{
+	return port->port_srv_auth;
+}
+
+
+static bool auth_handshake_expired(rem_port* port, SINT64 now)
+{
+	if (!auth_handshake_active(port) || !port->port_auth_started)
+		return false;
+
+	return now - port->port_auth_started >= port->port_auth_timeout;
+}
+
+
+static bool auth_handshake_time_left(rem_port* port, SINT64 now, SLONG* seconds)
+{
+	if (!auth_handshake_active(port) || !port->port_auth_started)
+		return false;
+
+	const SINT64 elapsed = now - port->port_auth_started;
+	*seconds = elapsed < port->port_auth_timeout ? port->port_auth_timeout - elapsed : 0;
+	return true;
+}
+
 
 static bool select_multi(rem_port* main_port, UCHAR* buffer, SSHORT bufsize, SSHORT* length,
 						 RemPortPtr& port)
@@ -2654,6 +2680,14 @@ static bool select_multi(rem_port* main_port, UCHAR* buffer, SSHORT bufsize, SSH
 					continue;
 				*length = 0;
 				return true;
+			}
+
+			// TLS: a socket is readable as soon as part of a record arrives, but a record decrypts only whole. Only part
+			// of one here = nothing to deliver yet, back to select -- never wait for the rest on this thread
+			if (port->port_tls_state == PORT_TLS_ACTIVE && !Tls::readable(port->port_tls))
+			{
+				port = NULL;
+				continue;
 			}
 
 			if (!REMOTE_inflate(port, packet_receive, buffer, bufsize, length))
@@ -2822,6 +2856,12 @@ static bool select_wait( rem_port* main_port, Select* selct)
 					// don't wait on still listening (not connected) async port
 					!(port->port_handle == INVALID_SOCKET && (port->port_flags & PORT_async)))
  				{
+					if (auth_handshake_expired(port, selct->slct_time))
+					{
+						port->port_state = rem_port::BROKEN;
+						port->port_dummy_timeout = -1;
+					}
+
 					// Adjust down the port's keepalive timer.
 
 					if (port->port_dummy_packet_interval)
@@ -3509,7 +3549,19 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 	timeval timeout{};
 	timeval* time_ptr = NULL;
 
-	if (port->port_protocol == 0)
+	SLONG authTimeLeft = 0;
+	if (auth_handshake_time_left(port, time(NULL), &authTimeLeft))
+	{
+		if (authTimeLeft <= 0)
+		{
+			port->port_state = rem_port::BROKEN;
+			return false;
+		}
+
+		timeout.tv_sec = authTimeLeft;
+		time_ptr = &timeout;
+	}
+	else if (port->port_protocol == 0)
 	{
 		// If the protocol is 0 we are still in the process of establishing
 		// a connection. Add a time out to the wait.
@@ -3603,7 +3655,7 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 
 			if (!slct_count)
 			{
-				if (port->port_protocol == 0)
+				if (port->port_protocol == 0 || auth_handshake_active(port))
 					return false;
 
 #ifdef DEBUG
@@ -3989,8 +4041,12 @@ static bool tls_client(rem_port* port, const string& host, const addrinfo* pai)
  * Functional description
  *	A client socket has just connected: start TLS as Tls says.
  *	Disabled: plain.  Required: TLS or an error naming the reason.
- *	Enabled: TLS; if the server does not answer TLS, a fresh plain
- *	connection to the same address (servers without Tls).
+ *	Enabled: TLS; only if the server does not answer TLS at all (no
+ *	ServerHello: a server without Tls), a fresh plain connection to the
+ *	same address.  Any other failure -- the server's certificate does
+ *	not verify, the wrong host name, a revoked certificate, a local file
+ *	that does not load -- is an error as with Required: a man in the
+ *	middle must not be able to force plaintext by spoiling the handshake.
  *	Returns false when no usable connection is left on this address.
  *
  **************************************/
@@ -4001,8 +4057,9 @@ static bool tls_client(rem_port* port, const string& host, const addrinfo* pai)
 		return true;
 
 	string err;
+	bool notTls;
 	port->port_tls_user = Tls::getConnectUser();		// the login INET_analyze is connecting (per-login certificates)
-	port->port_tls = Tls::clientStart(port->port_handle, host.c_str(), conf, port->port_connect_timeout, err,
+	port->port_tls = Tls::clientStart(port->port_handle, host.c_str(), conf, port->port_connect_timeout, err, notTls,
 		port->port_tls_user.c_str());
 	if (port->port_tls)
 	{
@@ -4012,8 +4069,10 @@ static bool tls_client(rem_port* port, const string& host, const addrinfo* pai)
 
 	gds__log("INET/tls_client: %s (server %s)", err.c_str(), host.c_str());
 	SOCLOSE(port->port_handle);
-	if (mode == TLS_REQUIRED)
+	if (mode == TLS_REQUIRED || !notTls)
 		inet_gen_error(true, port, Arg::Gds(isc_net_connect_err) << Arg::Gds(isc_random) << Arg::Str(err));
+
+	gds__log("INET/tls_client: server %s does not answer TLS -- connecting without it (Tls = Enabled)", host.c_str());
 
 	port->port_handle = os_utils::socket(pai->ai_family, pai->ai_socktype, pai->ai_protocol);
 	if (port->port_handle == INVALID_SOCKET)
@@ -4042,7 +4101,8 @@ static bool tls_server(rem_port* port)
  **************************************/
 	const RefPtr<const Config> conf(port->getPortConfig());
 	const int mode = conf->getTls();
-	if (mode == TLS_DISABLED)
+	// a Unix domain socket is local IPC, as XNET is: never TLS on either side (unix_connect does not start it)
+	if (mode == TLS_DISABLED || (port->port_flags & PORT_unix))
 	{
 		port->port_tls_state = PORT_TLS_PLAIN;
 		return true;
@@ -4102,7 +4162,7 @@ static TlsStep tls_server_step(rem_port* port)
 	if (port->port_tls_state == PORT_TLS_UNDECIDED)
 	{
 		const int mode = conf->getTls();
-		if (mode == TLS_DISABLED)
+		if (mode == TLS_DISABLED || (port->port_flags & PORT_unix))	// Unix socket = local IPC: plain (tls_server)
 		{
 			port->port_tls_state = PORT_TLS_PLAIN;
 			return TLS_STEP_READ;

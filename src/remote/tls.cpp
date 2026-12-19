@@ -31,6 +31,7 @@
 #endif
 #include "../common/utils_proto.h"
 
+#include <atomic>
 #include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -98,6 +99,7 @@ using namespace Firebird;
 	F(SSL_CTX_check_private_key) \
 	F(SSL_CTX_ctrl) \
 	F(SSL_CTX_free) \
+	F(SSL_CTX_up_ref) \
 	F(SSL_CTX_get_cert_store) \
 	F(SSL_CTX_load_verify_locations) \
 	F(SSL_CTX_new_ex) \
@@ -116,9 +118,11 @@ using namespace Firebird;
 	F(SSL_get_current_cipher) \
 	F(SSL_get_error) \
 	F(SSL_get_fd) \
+	F(SSL_get_server_random) \
 	F(SSL_get_verify_result) \
 	F(SSL_get_version) \
 	F(SSL_new) \
+	F(SSL_peek) \
 	F(SSL_pending) \
 	F(SSL_read) \
 	F(SSL_set1_host) \
@@ -296,6 +300,7 @@ InitInstance<OsslLib> osslLib;
 #define SSL_session_reused ossl.SSL_session_reused
 #define SSL_CTX_ctrl ossl.SSL_CTX_ctrl
 #define SSL_CTX_free ossl.SSL_CTX_free
+#define SSL_CTX_up_ref ossl.SSL_CTX_up_ref
 #define SSL_CTX_get_cert_store ossl.SSL_CTX_get_cert_store
 #define SSL_CTX_load_verify_locations ossl.SSL_CTX_load_verify_locations
 #define SSL_CTX_new_ex ossl.SSL_CTX_new_ex
@@ -314,9 +319,11 @@ InitInstance<OsslLib> osslLib;
 #define SSL_get_current_cipher ossl.SSL_get_current_cipher
 #define SSL_get_error ossl.SSL_get_error
 #define SSL_get_fd ossl.SSL_get_fd
+#define SSL_get_server_random ossl.SSL_get_server_random
 #define SSL_get_verify_result ossl.SSL_get_verify_result
 #define SSL_get_version ossl.SSL_get_version
 #define SSL_new ossl.SSL_new
+#define SSL_peek ossl.SSL_peek
 #define SSL_pending ossl.SSL_pending
 #define SSL_read ossl.SSL_read
 #define SSL_set1_host ossl.SSL_set1_host
@@ -351,7 +358,11 @@ struct Session
 	SSL* ssl;
 	SOCKET sock;
 	Mutex lock;			// one OpenSSL call at a time on this connection
-	bool closed;
+	std::atomic<bool> closed;	// close_notify sent (or skipped): set by notifyClose, which may not get the lock
+	// what readable() found, for the recv() that follows it on the same (listener) thread: the end of the
+	// connection, or the error to report -- recv() returns it at once instead of waiting for bytes that never come
+	bool readEof;
+	int readErr;
 };
 #endif
 
@@ -680,7 +691,9 @@ bool clientUsable(const char* certFile)
 	return ok;
 }
 
-// The shared context for this role and these files; nullptr + err when a file is missing or unusable
+// The shared context for this role and these files; nullptr + err when a file is missing or unusable.
+// The caller gets its OWN reference (SSL_CTX_up_ref under ctxMutex) and frees it (CtxRef) once SSL_new has taken one:
+// another thread that finds a file changed may replace and free the cached context at any moment after the lock.
 SSL_CTX* getContext(bool server, const Config* conf, string& err, const char* user = nullptr)
 {
 	if (!osslLib().loaded)
@@ -734,7 +747,10 @@ SSL_CTX* getContext(bool server, const Config* conf, string& err, const char* us
 	SSL_CTX** found = ctxCache->get(id);
 	string* builtStamp = ctxStamp->get(id);
 	if (found && builtStamp && *builtStamp == stamp)
+	{
+		SSL_CTX_up_ref(*found);
 		return *found;
+	}
 
 	if (libCtxErr->hasData())
 	{
@@ -834,8 +850,60 @@ SSL_CTX* getContext(bool server, const Config* conf, string& err, const char* us
 	}
 	ctxCache->put(id, ctx);
 	ctxStamp->put(id, stamp);
+	SSL_CTX_up_ref(ctx);	// the caller's reference; the cache keeps its own
 	return ctx;
 }
+
+// the caller's reference from getContext, freed on every way out (SSL_new holds its own)
+class CtxRef
+{
+public:
+	explicit CtxRef(SSL_CTX* c)
+		: ctx(c)
+	{ }
+	~CtxRef()
+	{
+		if (ctx)
+			SSL_CTX_free(ctx);
+	}
+	SSL_CTX* get() const
+	{
+		return ctx;
+	}
+private:
+	SSL_CTX* ctx;
+};
+
+// non-blocking for one OpenSSL call: OpenSSL takes what has arrived and says what it still needs
+class NonBlocking
+{
+public:
+	explicit NonBlocking(SOCKET s)
+		: sock(s)
+	{
+#ifdef WIN_NT
+		u_long nb = 1;
+		ioctlsocket(sock, FIONBIO, &nb);
+#else
+		flags = fcntl(sock, F_GETFL, 0);
+		fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+#endif
+	}
+	~NonBlocking()
+	{
+#ifdef WIN_NT
+		u_long nb = 0;
+		ioctlsocket(sock, FIONBIO, &nb);
+#else
+		fcntl(sock, F_SETFL, flags);
+#endif
+	}
+private:
+	SOCKET sock;
+#ifndef WIN_NT
+	int flags = 0;
+#endif
+};
 
 // Socket timeouts for the handshake only (the wire protocol does its own waiting); restored afterwards
 class HandshakeTimeout
@@ -880,6 +948,8 @@ Session* finish(SSL* ssl, int rc, const char* what, string& err)
 		t->ssl = ssl;
 		t->sock = (SOCKET) SSL_get_fd(ssl);
 		t->closed = false;
+		t->readEof = false;
+		t->readErr = 0;
 		return t;
 	}
 	const long verify = SSL_get_verify_result(ssl);
@@ -917,10 +987,13 @@ const char* getConnectUser()
 }
 
 #ifdef HAVE_OPENSSL_SSL_H
-Session* clientStart(SOCKET s, const char* verifyName, const Config* conf, unsigned timeoutSec, string& err, const char* user)
+Session* clientStart(SOCKET s, const char* verifyName, const Config* conf, unsigned timeoutSec, string& err, bool& notTls,
+	const char* user)
 {
+	notTls = false;		// a local failure (no OpenSSL, a file that does not load) is never a reason to go plain
 	initOnce();
-	SSL_CTX* ctx = getContext(false, conf, err, user);
+	const CtxRef ref(getContext(false, conf, err, user));
+	SSL_CTX* const ctx = ref.get();
 	if (!ctx)
 		return nullptr;
 	SSL* ssl = SSL_new(ctx);
@@ -949,7 +1022,23 @@ Session* clientStart(SOCKET s, const char* verifyName, const Config* conf, unsig
 		}
 	}
 	HandshakeTimeout guard(s, timeoutSec ? timeoutSec : 30);
-	return finish(ssl, SSL_connect(ssl), "Tls: handshake with the server failed", err);
+	const int rc = SSL_connect(ssl);
+	if (rc != 1)
+	{
+		// the server random is set from its ServerHello: all zero = the server never answered TLS
+		unsigned char serverRandom[32] = {0};
+		const size_t n = SSL_get_server_random(ssl, serverRandom, sizeof(serverRandom));
+		notTls = true;
+		for (size_t i = 0; i < n; ++i)
+		{
+			if (serverRandom[i])
+			{
+				notTls = false;
+				break;
+			}
+		}
+	}
+	return finish(ssl, rc, "Tls: handshake with the server failed", err);
 }
 
 #endif
@@ -988,7 +1077,8 @@ FirstByte peekFirst(SOCKET s, unsigned timeoutSec)
 Session* serverStart(SOCKET s, const Config* conf, unsigned timeoutSec, string& err)
 {
 	initOnce();
-	SSL_CTX* ctx = getContext(true, conf, err);
+	const CtxRef ref(getContext(true, conf, err));
+	SSL_CTX* const ctx = ref.get();
 	if (!ctx)
 		return nullptr;
 	SSL* ssl = SSL_new(ctx);
@@ -1029,7 +1119,8 @@ FirstByte peekNow(SOCKET s)
 Session* serverBegin(SOCKET s, const Config* conf, string& err)
 {
 	initOnce();
-	SSL_CTX* ctx = getContext(true, conf, err);
+	const CtxRef ref(getContext(true, conf, err));
+	SSL_CTX* const ctx = ref.get();
 	if (!ctx)
 		return nullptr;
 	SSL* ssl = SSL_new(ctx);
@@ -1045,29 +1136,21 @@ Session* serverBegin(SOCKET s, const Config* conf, string& err)
 	t->ssl = ssl;
 	t->sock = s;
 	t->closed = false;
+	t->readEof = false;
+	t->readErr = 0;
 	return t;
 }
 
 Step serverStep(Session* t, string& err)
 {
 	MutexLockGuard guard(t->lock, FB_FUNCTION);
-	// non-blocking for this call only: OpenSSL reads what has arrived and says what it still needs
-#ifdef WIN_NT
-	u_long nb = 1;
-	ioctlsocket(t->sock, FIONBIO, &nb);
-#else
-	const int flags = fcntl(t->sock, F_GETFL, 0);
-	fcntl(t->sock, F_SETFL, flags | O_NONBLOCK);
-#endif
-	ERR_clear_error();
-	const int rc = SSL_do_handshake(t->ssl);
-	const int e = rc == 1 ? SSL_ERROR_NONE : SSL_get_error(t->ssl, rc);
-#ifdef WIN_NT
-	nb = 0;
-	ioctlsocket(t->sock, FIONBIO, &nb);
-#else
-	fcntl(t->sock, F_SETFL, flags);
-#endif
+	int rc, e;
+	{
+		const NonBlocking nb(t->sock);
+		ERR_clear_error();
+		rc = SSL_do_handshake(t->ssl);
+		e = rc == 1 ? SSL_ERROR_NONE : SSL_get_error(t->ssl, rc);
+	}
 	if (rc == 1)
 		return STEP_DONE;
 	if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE)
@@ -1084,6 +1167,12 @@ Step serverStep(Session* t, string& err)
 
 int recv(Session* t, void* buffer, int length)
 {
+	// what readable() found on this (listener) thread: reported at once -- after a fatal error the socket may never
+	// become readable again
+	if (t->readErr)
+		return fail(t->readErr);
+	if (t->readEof)
+		return 0;
 	// the wire layer waits with select() before reading, so the socket is normally readable already; when not, wait
 	// here WITHOUT the lock so another thread's send (op_cancel) is not held up
 	if (!pending(t) && !waitReadable(t->sock))
@@ -1135,6 +1224,41 @@ bool pending(const Session* t)
 {
 	// SSL_pending only reads the record buffer: no lock needed for a hint (the reader re-checks under the lock)
 	return t && SSL_pending(t->ssl) > 0;
+}
+
+bool readable(Session* t)
+{
+	if (!t || SSL_pending(t->ssl) > 0)
+		return true;
+	MutexLockGuard guard(t->lock, FB_FUNCTION);
+	if (t->closed || t->readEof || t->readErr)
+		return true;
+	unsigned char b;
+	int n, e;
+	{
+		const NonBlocking nb(t->sock);
+		ERR_clear_error();
+		n = SSL_peek(t->ssl, &b, 1);	// decrypts a whole record if one is here; consumes no data
+		e = n > 0 ? SSL_ERROR_NONE : SSL_get_error(t->ssl, n);
+	}
+	if (n > 0)
+		return true;
+	switch (e)
+	{
+	case SSL_ERROR_WANT_READ:
+	case SSL_ERROR_WANT_WRITE:
+		ERR_clear_error();
+		return false;				// part of a record: the rest wakes select() again
+	case SSL_ERROR_ZERO_RETURN:
+		t->readEof = true;
+		return true;
+	case SSL_ERROR_SYSCALL:
+		t->readErr = errno ? errno : ECONNRESET;
+		return true;
+	default:
+		t->readErr = EPROTO;
+		return true;
+	}
 }
 
 string describe(const Session* t)
@@ -1210,13 +1334,17 @@ bool peerIdentity(const Session* t, string& subject, string& issuer, string& ser
 
 void notifyClose(Session* t)
 {
-	if (!t)
+	if (!t || t->closed.exchange(true))
 		return;
-	MutexLockGuard guard(t->lock, FB_FUNCTION);
-	if (t->closed)
+	// never wait: a thread inside send() holds the lock while a peer that stopped reading leaves it blocked. Then no
+	// close_notify -- the caller's shutdown() of the socket ends that send() (as it did before TLS)
+	if (!t->lock.tryEnter(FB_FUNCTION))
 		return;
-	t->closed = true;
-	SSL_shutdown(t->ssl);		// close_notify, not waiting for the peer's
+	{
+		const NonBlocking nb(t->sock);
+		SSL_shutdown(t->ssl);		// close_notify if the socket takes it now, not waiting for the peer's
+	}
+	t->lock.leave();
 }
 
 void release(Session*& t)
@@ -1235,8 +1363,9 @@ namespace
 	const char* const NO_TLS = "Tls: this Firebird was built without OpenSSL; TLS is not available";
 }
 
-Session* clientStart(SOCKET, const char*, const Config*, unsigned, string& err, const char*)
+Session* clientStart(SOCKET, const char*, const Config*, unsigned, string& err, bool& notTls, const char*)
 {
+	notTls = false;
 	err = NO_TLS;
 	return nullptr;
 }
@@ -1274,6 +1403,11 @@ int send(Session*, const void*, int)
 bool pending(const Session*)
 {
 	return false;
+}
+
+bool readable(Session*)
+{
+	return true;
 }
 
 string describe(const Session*)

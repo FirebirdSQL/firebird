@@ -45,6 +45,11 @@
 #include <stdio.h>
 #include <thread>
 #include <string>
+#include <atomic>
+#include <chrono>
+#include <vector>
+#include <poll.h>
+#include <fcntl.h>
 
 using namespace Firebird;
 
@@ -200,6 +205,7 @@ struct TlsPair
 	Tls::Session* client = nullptr;
 	Tls::Session* server = nullptr;
 	string clientErr, serverErr;
+	bool clientNotTls = false;
 	int fd[2] = {-1, -1};
 
 	TlsPair(const std::string& srvText, const std::string& cliText, const char* verifyName = "localhost",
@@ -210,7 +216,7 @@ struct TlsPair
 		RefPtr<const Config> cc = makeConfig(cliText);
 
 		std::thread srv([&] { server = Tls::serverStart(fd[1], sc, 10, serverErr); });
-		client = Tls::clientStart(fd[0], verifyName, cc, 10, clientErr, user);
+		client = Tls::clientStart(fd[0], verifyName, cc, 10, clientErr, clientNotTls, user);
 		if (!client)
 			shutdown(fd[0], SHUT_RDWR);			// the server must not wait for a client that gave up
 		srv.join();
@@ -446,6 +452,216 @@ BOOST_AUTO_TEST_CASE(SessionResumptionTest)
 	BOOST_CHECK_MESSAGE(first.find("resumed") == std::string::npos, first);
 	BOOST_CHECK_MESSAGE(second.find("resumed") != std::string::npos, second);
 	BOOST_CHECK_MESSAGE(third.find("resumed") == std::string::npos, third);
+}
+
+// Tls = Enabled may go plain only when the server never answered TLS (review of PR #9442): clientStart says which
+BOOST_AUTO_TEST_CASE(FallbackOnlyWithoutTlsTest)
+{
+	const std::string enabled = "Tls = Enabled\n";
+	{
+		// a server without Tls reads the ClientHello as a wire-protocol packet, answers op_reject and closes
+		int fd[2];
+		BOOST_REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fd) == 0);
+		std::thread old([&] {
+			unsigned char buf[512];
+			if (read(fd[1], buf, sizeof(buf)) > 0)
+			{
+				const unsigned char opReject[4] = {0, 0, 0, 3};
+				if (write(fd[1], opReject, sizeof(opReject)) != sizeof(opReject))
+					fprintf(stderr, "TlsTest: write failed\n");
+			}
+			close(fd[1]);
+		});
+		string err;
+		bool notTls = false;
+		RefPtr<const Config> cc = makeConfig(enabled);
+		Tls::Session* t = Tls::clientStart(fd[0], "localhost", cc, 10, err, notTls);
+		old.join();
+		BOOST_CHECK(!t);
+		BOOST_CHECK_MESSAGE(notTls, "a peer that never answered TLS: " << err.c_str());
+		close(fd[0]);
+	}
+	{
+		// the server answers TLS but its certificate does not verify: an error, never plain
+		TlsPair p(serverConf(), enabled + "TlsCaFile = " + pki().path("other.pem") + "\n");
+		BOOST_CHECK(!p.client);
+		BOOST_CHECK(!p.clientNotTls);
+	}
+	{
+		// the wrong host name: an error, never plain
+		TlsPair p(serverConf(), enabled + "TlsCaFile = " + pki().path("ca.pem") + "\n", "otherhost");
+		BOOST_CHECK(!p.client);
+		BOOST_CHECK(!p.clientNotTls);
+	}
+	{
+		// a local file that does not load: an error, never plain
+		TlsPair p(serverConf(), enabled + "TlsCaFile = " + pki().path("no-such-file.pem") + "\n");
+		BOOST_CHECK(!p.client);
+		BOOST_CHECK(!p.clientNotTls);
+	}
+}
+
+namespace {
+
+// client <-> relay <-> server: the test decides which bytes reach the server
+struct RelayPair
+{
+	int cli[2] = {-1, -1};		// cli[0] = the client's socket, cli[1] = the relay's end
+	int srv[2] = {-1, -1};		// srv[0] = the relay's end, srv[1] = the server's socket
+	Tls::Session* client = nullptr;
+	Tls::Session* server = nullptr;
+	string clientErr, serverErr;
+
+	RelayPair()
+	{
+		BOOST_REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, cli) == 0);
+		BOOST_REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, srv) == 0);
+		RefPtr<const Config> sc = makeConfig(serverConf());
+		RefPtr<const Config> cc = makeConfig("Tls = Required\nTlsCaFile = " + pki().path("ca.pem") + "\n");
+
+		std::atomic<bool> stop(false);
+		std::thread relay([&] {			// both ways, until the handshake is over
+			while (!stop)
+			{
+				pollfd pf[2] = {{cli[1], POLLIN, 0}, {srv[0], POLLIN, 0}};
+				if (poll(pf, 2, 20) <= 0)
+					continue;
+				for (int i = 0; i < 2; ++i)
+				{
+					if (!(pf[i].revents & POLLIN))
+						continue;
+					char buf[16384];
+					const ssize_t n = read(pf[i].fd, buf, sizeof(buf));
+					if (n > 0 && write(i ? cli[1] : srv[0], buf, n) != n)
+						fprintf(stderr, "TlsTest: relay write failed\n");
+				}
+			}
+		});
+		std::thread s([&] { server = Tls::serverStart(srv[1], sc, 10, serverErr); });
+		bool notTls;
+		client = Tls::clientStart(cli[0], "localhost", cc, 10, clientErr, notTls);
+		s.join();
+		// TLS 1.3: the server's session ticket follows the handshake; let it through before the relay stops
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		stop = true;
+		relay.join();
+	}
+
+	~RelayPair()
+	{
+		Tls::release(client);
+		Tls::release(server);
+		for (int f : {cli[0], cli[1], srv[0], srv[1]})
+			close(f);
+	}
+
+	// what the client has sent since, as raw TLS records
+	std::vector<char> drainClient()
+	{
+		std::vector<char> out;
+		for (;;)
+		{
+			pollfd pf = {cli[1], POLLIN, 0};
+			if (poll(&pf, 1, 200) <= 0)
+				return out;
+			char buf[16384];
+			const ssize_t n = read(cli[1], buf, sizeof(buf));
+			if (n <= 0)
+				return out;
+			out.insert(out.end(), buf, buf + n);
+		}
+	}
+};
+
+// true when f returns within ms milliseconds
+template <typename F>
+bool within(int ms, F f)
+{
+	const auto start = std::chrono::steady_clock::now();
+	f();
+	return std::chrono::steady_clock::now() - start < std::chrono::milliseconds(ms);
+}
+
+} // namespace
+
+// SuperServer listener: part of a TLS record must not hold the thread (review of PR #9442)
+BOOST_AUTO_TEST_CASE(PartialRecordTest)
+{
+	RelayPair p;
+	BOOST_REQUIRE_MESSAGE(p.client && p.server, "client: " << p.clientErr.c_str() << " server: " << p.serverErr.c_str());
+
+	const char data[] = "op_attach";
+	BOOST_REQUIRE_EQUAL(Tls::send(p.client, data, sizeof(data)), (int) sizeof(data));
+	const std::vector<char> record = p.drainClient();
+	BOOST_REQUIRE(record.size() > 10);
+
+	// the record header and a few bytes: the server socket is readable, the record is not whole
+	BOOST_REQUIRE_EQUAL(write(p.srv[0], record.data(), 8), 8);
+	bool ready = true;
+	BOOST_CHECK(within(1000, [&] { ready = Tls::readable(p.server); }));
+	BOOST_CHECK(!ready);
+
+	// the rest: now recv() delivers it
+	const ssize_t rest = (ssize_t) record.size() - 8;
+	BOOST_REQUIRE_EQUAL(write(p.srv[0], record.data() + 8, rest), rest);
+	BOOST_CHECK(Tls::readable(p.server));
+	char buf[64] = {0};
+	BOOST_REQUIRE_EQUAL(Tls::recv(p.server, buf, sizeof(buf)), (int) sizeof(data));
+	BOOST_CHECK_EQUAL(buf, data);
+}
+
+// a broken record: readable() says so at once and recv() reports the error without waiting for more bytes
+BOOST_AUTO_TEST_CASE(BrokenRecordTest)
+{
+	RelayPair p;
+	BOOST_REQUIRE_MESSAGE(p.client && p.server, "client: " << p.clientErr.c_str() << " server: " << p.serverErr.c_str());
+
+	// an application-data record of 32 bytes that do not decrypt
+	unsigned char bad[5 + 32] = {0x17, 0x03, 0x03, 0x00, 0x20};
+	for (unsigned i = 5; i < sizeof(bad); ++i)
+		bad[i] = (unsigned char) i;
+	BOOST_REQUIRE_EQUAL(write(p.srv[0], bad, sizeof(bad)), (ssize_t) sizeof(bad));
+	BOOST_CHECK(Tls::readable(p.server));
+	char buf[64];
+	int n = 0;
+	BOOST_CHECK(within(1000, [&] { n = Tls::recv(p.server, buf, sizeof(buf)); }));
+	BOOST_CHECK_EQUAL(n, -1);
+}
+
+// disconnect() while another thread is stuck in send() (a peer that stopped reading): notifyClose returns at once,
+// and the socket shutdown that follows it ends the send (review of PR #9442)
+BOOST_AUTO_TEST_CASE(CloseWhileSendingTest)
+{
+	TlsPair p(serverConf(), "Tls = Required\nTlsCaFile = " + pki().path("ca.pem") + "\n");
+	BOOST_REQUIRE_MESSAGE(p.connected(), "client: " << p.clientErr.c_str() << " server: " << p.serverErr.c_str());
+
+	std::vector<char> big(8 * 1024 * 1024, 'x');		// far more than the socket buffers: the server never reads
+	int sent = 0;
+	std::thread sender([&] { sent = Tls::send(p.client, big.data(), (int) big.size()); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+	BOOST_CHECK(within(1000, [&] { Tls::notifyClose(p.client); }));
+	shutdown(p.fd[0], SHUT_RDWR);
+	sender.join();
+	BOOST_CHECK_EQUAL(sent, -1);
+}
+
+// a mistyped Tls setting is the strictest value, never the default (review of PR #9442)
+BOOST_AUTO_TEST_CASE(InvalidValuesFailClosedTest)
+{
+	RefPtr<const Config> bad = makeConfig("Tls = Requird\nTlsClientCertificate = Optinal\n"
+		"TlsCertificateUser = Anny\nTlsMinVersion = 1.0\n");
+	BOOST_CHECK_EQUAL(bad->getTls(), TLS_REQUIRED);
+	BOOST_CHECK(bad->getTlsClientCertificateRequired());
+	BOOST_CHECK(bad->getTlsCertificateUserMatch());
+	BOOST_CHECK(!bad->getTlsAllow12());
+
+	RefPtr<const Config> good = makeConfig("Tls = enabled\nTlsClientCertificate = optional\n"
+		"TlsCertificateUser = any\nTlsMinVersion = 1.2\n");
+	BOOST_CHECK_EQUAL(good->getTls(), TLS_ENABLED);
+	BOOST_CHECK(!good->getTlsClientCertificateRequired());
+	BOOST_CHECK(!good->getTlsCertificateUserMatch());
+	BOOST_CHECK(good->getTlsAllow12());
 }
 
 BOOST_AUTO_TEST_SUITE_END()	// TlsSuite

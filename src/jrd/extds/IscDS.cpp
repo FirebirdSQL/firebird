@@ -121,7 +121,21 @@ void IscConnection::attach(thread_db* tdbb)
 		// makes use of RemoteAccess config parameter consistent (GH #9056).
 
 		if (attachment->att_address_path.hasData())
+		{
 			newDpb.insertData(isc_dpb_address_path, attachment->att_address_path);
+
+			// Tls: the client certificate this server verified travels with the address it came from, so the
+			// local attachment is held to the same rules (TlsCertificateUser = Match) as the one that runs this
+			const UCHAR tlsTags[] = {isc_dpb_tls_subject, isc_dpb_tls_issuer, isc_dpb_tls_serial, isc_dpb_tls_user};
+			const string* const tlsValues[] = {&attachment->att_tls_subject, &attachment->att_tls_issuer,
+				&attachment->att_tls_serial, &attachment->att_tls_user};
+			for (unsigned i = 0; i < FB_NELEM(tlsTags); ++i)
+			{
+				newDpb.deleteWithTag(tlsTags[i]);
+				if (tlsValues[i]->hasData())
+					newDpb.insertString(tlsTags[i], *tlsValues[i]);
+			}
+		}
 		else
 		{
 			ClumpletWriter address_record(ClumpletReader::UnTagged, MAX_UCHAR - 2);

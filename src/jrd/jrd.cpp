@@ -3702,7 +3702,11 @@ int JAttachment::getSlice(CheckStatusWrapper* user_status, ITransaction* tra, IS
 				MOVE_CLEAR(slice, slice_length);
 			else
 			{
-				return_length = blb::get_slice(tdbb, transaction, reinterpret_cast<bid*>(array_id),
+				const bid* id = reinterpret_cast<bid*>(array_id);
+				if (array_id->gds_quad_high)
+					transaction->checkBlob(tdbb, id, NULL, true);
+
+				return_length = blb::get_slice(tdbb, transaction, id,
 											  sdl, param_length, param, slice_length, slice);
 			}
 		}
@@ -3888,7 +3892,11 @@ void JAttachment::putSlice(CheckStatusWrapper* user_status, ITransaction* tra, I
 
 		try
 		{
-			blb::put_slice(tdbb, transaction, reinterpret_cast<bid*>(array_id),
+			bid* const id = reinterpret_cast<bid*>(array_id);
+			if (array_id->gds_quad_high)
+				transaction->checkBlob(tdbb, id, NULL, true);
+
+			blb::put_slice(tdbb, transaction, id,
 				sdl, paramLength, param, sliceLength, slice);
 		}
 		catch (const Exception& ex)
@@ -7708,6 +7716,7 @@ static JAttachment* create_attachment(const PathName& alias_name,
 	attachment->att_tls_subject = options.dpb_tls_subject;
 	attachment->att_tls_issuer = options.dpb_tls_issuer;
 	attachment->att_tls_serial = options.dpb_tls_serial;
+	attachment->att_tls_user = options.dpb_tls_user;
 	attachment->att_client_version = options.dpb_client_version;
 	attachment->att_remote_protocol = options.dpb_remote_protocol;
 	attachment->att_ext_call_depth = options.dpb_ext_call_depth;
@@ -8822,25 +8831,16 @@ static void getUserInfo(UserId& user, const DatabaseOptions& options, const char
 														 << Arg::Num(USERNAME_LENGTH));
 	}
 
-	// Tls, TlsCertificateUser = Match: a network login must come with a client certificate that names this
-	// user (its Common Name), so a password alone -- or another user's certificate -- does not let anyone in
-	if (config && (*config)->getTlsCertificateUserMatch() && options.dpb_network_protocol.hasData() &&
-		!fb_utils::bootBuild())
+	// Tls, TlsCertificateUser = Match: a TCP login must come with a client certificate that names this user (its
+	// Common Name), so a password alone -- or another user's certificate -- does not let anyone in
+	string tlsWhy;
+	if (config && (*config)->getTlsCertificateUserMatch() && !fb_utils::bootBuild() &&
+		!tlsCertificateUserAllowed(name, options.dpb_tls_user, options.dpb_network_protocol, tlsWhy))
 	{
-		string certUser(options.dpb_tls_user);
-		certUser.upper();
-		if (options.dpb_tls_user.isEmpty() || (name != options.dpb_tls_user && name != certUser))
-		{
-			string why;
-			if (options.dpb_tls_user.isEmpty())
-				why = "no client certificate";
-			else
-				why.printf("the client certificate is for %s", options.dpb_tls_user.c_str());
-			gds__log("Tls: login refused for %s from %s, database %s: TlsCertificateUser = Match and %s",
-				name.c_str(), options.dpb_remote_address.c_str(), aliasName, why.c_str());
-			(Arg::Gds(isc_login) << Arg::Gds(isc_random) <<
-				"TlsCertificateUser = Match: the login must be the user named in the client certificate").raise();
-		}
+		gds__log("Tls: login refused for %s from %s, database %s: TlsCertificateUser = Match and %s",
+			name.c_str(), options.dpb_remote_address.c_str(), aliasName, tlsWhy.c_str());
+		(Arg::Gds(isc_login) << Arg::Gds(isc_random) <<
+			"TlsCertificateUser = Match: the login must be the user named in the client certificate").raise();
 	}
 
 	user.setUserName(name);

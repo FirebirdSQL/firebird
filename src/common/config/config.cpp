@@ -29,6 +29,7 @@
 #include "../common/os/fbsyslog.h"
 #include "../common/os/path_utils.h"
 #include "../common/utils_proto.h"
+#include "../yvalve/gds_proto.h"
 #include "../jrd/constants.h"
 #include "firebird/Interface.h"
 #include "../common/db_alias.h"
@@ -36,6 +37,7 @@
 
 #ifdef HAVE_STDLIB_H
 #include <stdlib.h>
+#include <initializer_list>
 #endif
 
 // NS 2014-07-23 FIXME: Rework error handling
@@ -355,6 +357,27 @@ void Config::checkIntForHiBound(ConfigKey key, SINT64 hiBound, bool setDefault)
 		values[key].intVal = setDefault ? defaults[key].intVal : hiBound;
 }
 
+void Config::checkTlsChoice(ConfigKey key, std::initializer_list<const char*> allowed, const char* strictest)
+{
+	fb_assert(entries[key].data_type == TYPE_STRING);
+	const char* const strVal = values[key].strVal;
+	if (!strVal)
+		return;
+	const NoCaseString value(strVal);
+	for (const char* a : allowed)
+	{
+		if (value == a)
+			return;
+	}
+	gds__log("Config: %s = \"%s\" is not a valid value -- %s is used", entries[key].key, strVal, strictest);
+	// a value read from a file is this Config's own copy (loadValues), freed by ~Config: replaced by another copy
+	char* const dst = FB_NEW_POOL(getPool()) char[strlen(strictest) + 1];
+	strcpy(dst, strictest);
+	if (values[key] != defaults[key])
+		delete[] values[key].strVal;
+	values[key].strVal = dst;
+}
+
 void Config::checkValues()
 {
 	checkIntForLoBound(KEY_TEMP_CACHE_LIMIT, 0, true);
@@ -383,30 +406,20 @@ void Config::checkValues()
 	if (strVal)
 	{
 		NoCaseString wireCrypt(strVal);
-		if (wireCrypt != "DISABLED" && wireCrypt != "ENABLED" && wireCrypt != "REQUIRED")
+		if (wireCrypt != "DISABLED" && wireCrypt != "ENABLED" &&
+			wireCrypt != "REQUIRED" && wireCrypt != "ASYMMETRIC")
 		{
 			// user-provided value is invalid - fail to default
 			values[KEY_WIRE_CRYPT] = defaults[KEY_WIRE_CRYPT];
 		}
 	}
 
-	strVal = values[KEY_TLS].strVal;
-	if (strVal)
-	{
-		NoCaseString tlsMode(strVal);
-		if (tlsMode != "DISABLED" && tlsMode != "ENABLED" && tlsMode != "REQUIRED")
-		{
-			// user-provided value is invalid - fail to default
-			values[KEY_TLS] = defaults[KEY_TLS];
-		}
-	}
-
-	strVal = values[KEY_TLS_MIN_VERSION].strVal;
-	if (strVal && strcmp(strVal, "1.2") != 0 && strcmp(strVal, "1.3") != 0)
-	{
-		// user-provided value is invalid - fail to default (1.3)
-		values[KEY_TLS_MIN_VERSION] = defaults[KEY_TLS_MIN_VERSION];
-	}
+	// Tls keys: a value that is not one of the allowed ones fails CLOSED -- the strictest setting, with a log line --
+	// never to the default: a mistyped "Tls = Requird" must not leave the server without TLS
+	checkTlsChoice(KEY_TLS, {"DISABLED", "ENABLED", "REQUIRED"}, "Required");
+	checkTlsChoice(KEY_TLS_CLIENT_CERTIFICATE, {"OPTIONAL", "REQUIRED"}, "Required");
+	checkTlsChoice(KEY_TLS_CERTIFICATE_USER, {"ANY", "MATCH"}, "Match");
+	checkTlsChoice(KEY_TLS_MIN_VERSION, {"1.2", "1.3"}, "1.3");
 
 	strVal = values[KEY_SERVER_MODE].strVal;
 	if (strVal && !fb_utils::bootBuild())
@@ -733,12 +746,15 @@ int Config::getWireCrypt(WireCryptMode wcMode) const
 			return WIRE_CRYPT_ENABLED;
 		if (wireCrypt == "REQUIRED")
 			return WIRE_CRYPT_REQUIRED;
+		if (wireCrypt == "ASYMMETRIC")
+			return WIRE_CRYPT_ASYMMETRIC;
 
 		// wrong user value, fail to default
 		// should not happens, see checkValues()
 		fb_assert(false);
 	}
 
+	// server default to be changed to WIRE_CRYPT_ASYMMETRIC in the future
 	return wcMode == WC_CLIENT ? WIRE_CRYPT_ENABLED : WIRE_CRYPT_REQUIRED;
 }
 

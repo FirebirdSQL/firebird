@@ -803,24 +803,15 @@ Service::Service(const TEXT* service_name, USHORT spb_length, const UCHAR* spb_d
 				Arg::Num(svc_username.length()) << Arg::Num(USERNAME_LENGTH));
 		}
 
-		// Tls, TlsCertificateUser = Match: as for a database login -- a network login to the services manager
-		// must come with a client certificate that names this user
-		if (svc_network_protocol.hasData() && Config::getDefaultConfig()->getTlsCertificateUserMatch())
+		// Tls, TlsCertificateUser = Match: as for a database login (tlsCertificateUserAllowed)
+		string why;
+		if (Config::getDefaultConfig()->getTlsCertificateUserMatch() &&
+			!tlsCertificateUserAllowed(svc_username, svc_tls_user, svc_network_protocol, why))
 		{
-			string certUser(svc_tls_user);
-			certUser.upper();
-			if (svc_tls_user.isEmpty() || (svc_username != svc_tls_user && svc_username != certUser))
-			{
-				string why;
-				if (svc_tls_user.isEmpty())
-					why = "no client certificate";
-				else
-					why.printf("the client certificate is for %s", svc_tls_user.c_str());
-				gds__log("Tls: services manager login refused for %s from %s: TlsCertificateUser = Match and %s",
-					svc_username.c_str(), svc_remote_address.c_str(), why.c_str());
-				status_exception::raise(Arg::Gds(isc_service_att_err) << Arg::Gds(isc_login) << Arg::Gds(isc_random) <<
-					"TlsCertificateUser = Match: the login must be the user named in the client certificate");
-			}
+			gds__log("Tls: services manager login refused for %s from %s: TlsCertificateUser = Match and %s",
+				svc_username.c_str(), svc_remote_address.c_str(), why.c_str());
+			status_exception::raise(Arg::Gds(isc_service_att_err) << Arg::Gds(isc_login) << Arg::Gds(isc_random) <<
+				"TlsCertificateUser = Match: the login must be the user named in the client certificate");
 		}
 
 		// Check that the validated user has the authority to access this service
@@ -2912,6 +2903,7 @@ bool Service::process_switches(ClumpletReader& spb, string& switches)
 			{
 			case isc_spb_sts_table:
 			case isc_spb_sts_schema:
+			case isc_spb_sts_tablespace:
 				if (!get_action_svc_parameter(spb.getClumpTag(), dba_in_sw_table, switches))
 				{
 					return false;
@@ -3382,4 +3374,23 @@ const char* Service::getServiceName() const noexcept
 bool Service::getUserAdminFlag() const noexcept
 {
 	return (svc_user_flag & SVC_user_dba);
+}
+
+
+bool Jrd::tlsCertificateUserAllowed(const string& login, const string& certUser, const string& protocol, string& why)
+{
+	// TCP only (TCPv4 / TCPv6): no network protocol = a local (embedded) login; XNET / UNIX = local IPC, no TLS
+	if (protocol.find("TCP") != 0)
+		return true;
+	if (certUser.isEmpty())
+	{
+		why = "no client certificate";
+		return false;
+	}
+	string upper(certUser);
+	upper.upper();
+	if (login == certUser || login == upper)
+		return true;
+	why.printf("the client certificate is for %s", certUser.c_str());
+	return false;
 }

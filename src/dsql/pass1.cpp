@@ -995,9 +995,10 @@ bool PASS1_node_match(DsqlCompilerScratch* dsqlScratch, const ExprNode* node1, c
 
  **/
 DeclareCursorNode* PASS1_cursor_name(DsqlCompilerScratch* dsqlScratch, const MetaName& name,
-	USHORT mask, bool existence_flag)
+	USHORT mask, bool existence_flag, bool* outerDecl)
 {
-	DeclareCursorNode* cursor = NULL;
+	if (outerDecl)
+		*outerDecl = false;
 
 	if (name.isEmpty())
 	{
@@ -1015,14 +1016,16 @@ DeclareCursorNode* PASS1_cursor_name(DsqlCompilerScratch* dsqlScratch, const Met
 		}
 	}
 
-	for (Array<DeclareCursorNode*>::iterator itr = dsqlScratch->cursors.begin();
-		 itr != dsqlScratch->cursors.end();
-		 ++itr)
+	DeclareCursorNode* cursor = dsqlScratch->getCursor(name, mask);
+
+	// Sub-routines may access explicit cursors from the outer scope.
+	// Only enabled when the caller passes outerDecl, so declaration duplicate checks stay local-only.
+	if (!cursor && outerDecl && dsqlScratch->mainScratch)
 	{
-		cursor = *itr;
-		if (cursor->dsqlName == name && (cursor->dsqlCursorType & mask))
-			break;
-		cursor = NULL;
+		cursor = dsqlScratch->mainScratch->getCursor(name, mask);
+
+		if (cursor)
+			*outerDecl = true;
 	}
 
 	if (!cursor && existence_flag)
@@ -1888,6 +1891,8 @@ RecordSourceNode* PASS1_relation(DsqlCompilerScratch* dsqlScratch, RecordSourceN
 static RseNode* pass1_rse(DsqlCompilerScratch* dsqlScratch, RecordSourceNode* input,
 	ValueListNode* order, RowsClause* rows, bool updateLock, bool skipLocked, USHORT flags)
 {
+	fb_utils::checkThreadStackDepth();
+
 	ObjectsArray<QualifiedName> save_alias;
 	RseNode* rseNode = nodeAs<RseNode>(input);
 	const bool isRecursive = rseNode && (rseNode->dsqlFlags & RecordSourceNode::DFLAG_RECURSIVE);

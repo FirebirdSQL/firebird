@@ -221,6 +221,7 @@ Jrd::Attachment::Attachment(MemoryPool* pool, Database* dbb, JProvider* provider
 	  att_tls_subject(*pool),
 	  att_tls_issuer(*pool),
 	  att_tls_serial(*pool),
+	  att_tls_user(*pool),
 	  att_dsql_cache(*pool),
 	  att_udf_pointers(*pool),
 	  att_ext_connection(NULL),

@@ -23,6 +23,7 @@
 #ifndef COMMON_CONFIG_H
 #define COMMON_CONFIG_H
 
+#include <initializer_list>
 #include "../common/classes/alloc.h"
 #include "../common/classes/fb_string.h"
 #include "../common/classes/RefCounted.h"
@@ -81,6 +82,7 @@ extern const char*	GCPolicyCombined;
 inline constexpr int WIRE_CRYPT_DISABLED = 0;
 inline constexpr int WIRE_CRYPT_ENABLED = 1;
 inline constexpr int WIRE_CRYPT_REQUIRED = 2;
+inline constexpr int WIRE_CRYPT_ASYMMETRIC = 3;
 
 enum WireCryptMode {WC_CLIENT, WC_SERVER};
 
@@ -346,6 +348,7 @@ private:
 	// helper check-value functions
 	void checkIntForLoBound(ConfigKey key, SINT64 loBound, bool setDefault);
 	void checkIntForHiBound(ConfigKey key, SINT64 hiBound, bool setDefault);
+	void checkTlsChoice(ConfigKey key, std::initializer_list<const char*> allowed, const char* strictest);
 
 	const char* getStr(ConfigKey key, bool* pPresent = nullptr) const
 	{

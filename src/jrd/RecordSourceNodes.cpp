@@ -880,7 +880,13 @@ bool LocalTableSourceNode::dsqlMatch(DsqlCompilerScratch* /*dsqlScratch*/, const
 void LocalTableSourceNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
 	dsqlScratch->appendUChar(blr_local_table_id);
-	dsqlScratch->appendUShort(tableNumber);
+
+	// A main routine local table referenced by a main routine node generated in a sub-routine.
+	// It's registered by DsqlOuterCursorFieldNode::putOuterReferences.
+	if (dsqlScratch->outerContextsRemap && !outerDecl)
+		dsqlScratch->appendUShort(dsqlScratch->getOuterLocalTableNumber(tableNumber));
+	else
+		dsqlScratch->appendUShort(tableNumber);
 	appendContextAlias(dsqlScratch, alias); // dsqlContext->ctx_alias?
 
 	GEN_stuff_context(dsqlScratch, dsqlContext);

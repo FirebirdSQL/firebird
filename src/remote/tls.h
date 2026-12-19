@@ -56,8 +56,12 @@ enum FirstByte { FIRST_TLS, FIRST_PLAIN, FIRST_NONE };
 // verifyName = the host name the server certificate must carry (checked when TlsCaFile is set).
 // user = the login being connected: a client TlsCertificateFile / TlsKeyFile containing %u names one certificate per login
 // (%u = the login in lower case), so one program that logs in as several users presents each user's own certificate.
+// notTls (on failure) = true only when the server never answered TLS (no ServerHello: a server without Tls closes or
+// answers in the wire protocol). Every other failure -- a certificate that does not verify, the wrong host name, a
+// revoked certificate, a local file that does not load -- leaves it false: Tls = Enabled may fall back to a plain
+// connection only in the first case, never in the others (a man in the middle could otherwise force plaintext).
 Session* clientStart(SOCKET s, const char* verifyName, const Firebird::Config* conf, unsigned timeoutSec,
-	Firebird::string& err, const char* user = nullptr);
+	Firebird::string& err, bool& notTls, const char* user = nullptr);
 
 // The login of the connection this thread is opening (INET_analyze sets it before connecting; tls_client reads it)
 void setConnectUser(const char* user);
@@ -84,6 +88,12 @@ int send(Session* t, const void* buffer, int length);
 // Decrypted bytes waiting in the session (the socket may show nothing to read)
 bool pending(const Session* t);
 
+// Server, SuperServer listener: may recv() run now without waiting? Called when select() reports the socket
+// readable: reads what has arrived without blocking. false = only part of a TLS record is here -- back to select()
+// (a client that sends part of a record and stops must not hold up the listener thread and every other connection).
+// true = decrypted data, or the end of the connection / an error, which the next recv() reports at once.
+bool readable(Session* t);
+
 // The negotiated protocol and cipher, for the log and MON$ ("TLSv1.3 TLS_AES_256_GCM_SHA384")
 Firebird::string describe(const Session* t);
 
@@ -96,7 +106,9 @@ bool peerIdentity(const Session* t, Firebird::string& subject, Firebird::string&
 // Threads: one thread may read while another writes (the client sends op_cancel while a reader waits) -- each
 // session has a lock; a reader waits for socket data WITHOUT it and decrypts under it.
 
-// disconnect(): sends close_notify (best effort); the session stays allocated -- another thread may still be in recv()
+// disconnect(): sends close_notify (best effort, never waiting: when another thread is inside send() -- a peer that
+// stopped reading -- no close_notify is sent, and the socket shutdown() that follows ends that send()); the session
+// stays allocated -- another thread may still be in recv()
 void notifyClose(Session* t);
 
 // the port's destructor (nobody can use the session any more): frees it without writing to the socket, whose number
