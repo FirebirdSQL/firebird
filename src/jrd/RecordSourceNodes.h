@@ -303,6 +303,7 @@ public:
 		bool parseContext);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	RecordSourceNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 
 	bool dsqlSubSelectFinder(SubSelectFinder& /*visitor*/) override
@@ -375,6 +376,7 @@ public:
 		bool parseContext);
 
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	virtual RecordSourceNode* dsqlPass(DsqlCompilerScratch* dsqlScratch);
 
 	virtual bool dsqlSubSelectFinder(SubSelectFinder& /*visitor*/)
@@ -450,6 +452,7 @@ public:
 
 public:
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	RecordSourceNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 
 	bool dsqlAggregateFinder(AggregateFinder& visitor) override;
@@ -544,6 +547,7 @@ public:
 	static AggregateSourceNode* parse(thread_db* tdbb, CompilerScratch* csb);
 
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor);
 	virtual bool dsqlAggregate2Finder(Aggregate2Finder& visitor);
 	virtual bool dsqlInvalidReferenceFinder(InvalidReferenceFinder& visitor);
@@ -615,6 +619,7 @@ public:
 	virtual RecordSourceNode* dsqlFieldRemapper(FieldRemapper& visitor);
 
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	virtual void genBlr(DsqlCompilerScratch* dsqlScratch);
 
 	virtual UnionSourceNode* copy(thread_db* tdbb, NodeCopier& copier) const;
@@ -693,6 +698,7 @@ public:
 	}
 
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 
 	virtual WindowSourceNode* copy(thread_db* tdbb, NodeCopier& copier) const;
 	virtual RecordSourceNode* pass1(thread_db* tdbb, CompilerScratch* csb);
@@ -864,6 +870,7 @@ public:
 	}
 
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor);
 	virtual bool dsqlAggregate2Finder(Aggregate2Finder& visitor);
 	virtual bool dsqlInvalidReferenceFinder(InvalidReferenceFinder& visitor);
@@ -1024,6 +1031,7 @@ public:
 													   const SSHORT blrOp);
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
+	const char* sessionDependency(thread_db* tdbb, CompilerScratch* csb) override;
 	RecordSourceNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 	bool dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other,
 				   bool ignoreMapCast) const override;

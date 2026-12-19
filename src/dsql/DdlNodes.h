@@ -1004,7 +1004,7 @@ public:
 	static void getDomainType(thread_db* tdbb, dyn_fld& dynFld);
 	static void modifyLocalFieldIndex(thread_db* tdbb, jrd_tra* transaction,
 		const QualifiedName& relationName, const MetaName& fieldName,
-		const MetaName& newFieldName, ModifyIndexList& indexList);
+		const MetaName& newFieldName, ModifyIndexList& indexList, bool checkSessionIndependent = false);
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	void checkPermission(thread_db* tdbb) override;
 	void execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, jrd_tra* transaction) override;
@@ -2096,6 +2096,7 @@ public:
 		QualifiedName refRelation;
 		Firebird::ObjectsArray<MetaName> refColumns;
 		MetaName tableSpace;
+		bool checkSessionIndependent = false;
 	};
 
 public:
@@ -2153,6 +2154,9 @@ public:
 
 public:
 	void step2(thread_db* tdbb, jrd_tra* transaction) override;
+
+	// Set by CREATE INDEX only: gbak restore and ALTER INDEX ... ACTIVE keep what's in the database.
+	bool checkSessionIndependent = false;
 
 private:
 	MetaId create(thread_db* tdbb, jrd_tra* transaction);

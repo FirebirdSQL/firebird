@@ -397,6 +397,24 @@ DmlNode* ComparativeBoolNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerS
 	return node;
 }
 
+const char* ComparativeBoolNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// LIKE and the other pattern matches convert their operands to text, which keeps the time zone.
+	switch (blrOp)
+	{
+		case blr_like:
+		case blr_ansi_like:
+		case blr_containing:
+		case blr_starting:
+		case blr_similar:
+		case blr_matching:
+		case blr_matching2:
+			return childrenSessionDependency(tdbb, csb, false);
+	}
+
+	return ExprNode::sessionDependency(tdbb, csb);
+}
+
 string ComparativeBoolNode::internalPrint(NodePrinter& printer) const
 {
 	BoolExprNode::internalPrint(printer);
