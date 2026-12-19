@@ -1584,7 +1584,7 @@ dsc* StdDevAggNode::aggExecute(thread_db* tdbb, Request* request) const
 				dec = impure2->dec.x2.sub(decSt, dec);
 				dec = dec.div(decSt, cnt);
 
-				if (type == TYPE_STDDEV_SAMP)
+				if (type == TYPE_STDDEV_POP)
 					dec = dec.sqrt(decSt);
 			}
 			else
