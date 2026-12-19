@@ -1473,6 +1473,7 @@ public:
 	unsigned marks;
 	std::optional<USHORT> dsqlReturningLocalTableNumber;
 	std::optional<OverrideClause> overrideClause;
+	bool internalViewStore = false;	// store created by pass1Store for a view with check option
 };
 
 
