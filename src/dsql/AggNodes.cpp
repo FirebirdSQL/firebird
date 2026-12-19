@@ -2110,16 +2110,13 @@ void PercentileAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	else
 	{
 		DsqlDescMaker::fromNode(dsqlScratch, desc, valueArg, true);
+
 		if (desc->isDecOrInt128())
-		{
 			desc->makeDecimal128();
-			desc->setNullable(true);
-		}
 		else
-		{
 			desc->makeDouble();
-			desc->setNullable(true);
-		}
+
+		desc->setNullable(true);
 	}
 }
 
@@ -2146,15 +2143,11 @@ void PercentileAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc
 	{
 		valueArg->getDesc(tdbb, csb, desc);
 		if (desc->isDecOrInt128())
-		{
 			desc->makeDecimal128();
-			desc->setNullable(true);
-		}
 		else
-		{
 			desc->makeDouble();
-			desc->setNullable(true);
-		}
+
+		desc->setNullable(true);
 	}
 }
 
