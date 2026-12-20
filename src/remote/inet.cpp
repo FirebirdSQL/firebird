@@ -345,7 +345,18 @@ public:
 #endif
 
 		slct_port = slct_port->port_next;
+#ifdef OPENBSD
+		const auto result = ok(port);
+		// Check the second listener before polling again.
+		if (result == SEL_READY && port->port_listener2 != INVALID_SOCKET &&
+			listener == port->port_handle)
+		{
+			slct_port = port;
+		}
+		return result;
+#else
 		return ok(port);
+#endif
 	}
 
 	void setZDataPort(RemPortPtr& port)
@@ -374,6 +385,15 @@ public:
 		FB_SIZE_T pos;
 		if (slct_ready.find(n, pos))
 			pf = slct_ready[pos];
+#ifdef OPENBSD
+		listener = n;
+		if ((!pf || !(pf->events & SEL_CHECK_MASK)) &&
+			port->port_listener2 != INVALID_SOCKET && slct_ready.find(port->port_listener2, pos))
+		{
+			pf = slct_ready[pos];
+			listener = port->port_listener2;
+		}
+#endif
 
 		if (pf)
 		{
@@ -492,6 +512,10 @@ public:
 #endif // HAVE_POLL
 	}
 
+#ifdef OPENBSD
+	SOCKET getListener() const { return listener; }
+#endif
+
 	int getCount() noexcept
 	{
 		return slct_count;
@@ -501,6 +525,9 @@ public:
 
 private:
 	int		slct_count;
+#ifdef OPENBSD
+	SOCKET listener = INVALID_SOCKET;
+#endif
 #ifdef HAVE_POLL
 	class PollToFD
 	{
@@ -603,7 +630,8 @@ static rem_port*		inet_try_connect(	PACKET*,
 									const PathName*,
 									int);
 static bool		inet_write(RemoteXdr*);
-static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pai);
+static void setup_listener_socket(rem_port* port, USHORT flag, SOCKET handle, const addrinfo* pai);
+static rem_port* listener_socket(rem_port* port, USHORT flag);
 
 #ifdef DEBUG
 static void packet_print(const TEXT*, const UCHAR*, int, ULONG);
@@ -626,7 +654,7 @@ static int		send_full(rem_port*, PACKET *);
 static int		send_partial(rem_port*, PACKET *);
 
 static RemoteXdr*		xdrinet_create(rem_port*, UCHAR *, USHORT, enum xdr_op);
-static bool		setNoNagleOption(rem_port*);
+static bool		setNoNagleOption(rem_port*, SOCKET handle = INVALID_SOCKET);
 static bool		setKeepAlive(SOCKET);
 static FPTR_INT	tryStopMainThread = 0;
 
@@ -1123,9 +1151,8 @@ rem_port* INET_connect(const TEXT* name,
 	else
 	{
 #ifdef OPENBSD
-		// An IPv6 wildcard socket cannot accept IPv4 connections on OpenBSD.
-		gai_hints.ai_family = host.hasData() ? AF_UNSPEC :
-			(ipv6 && portConfig->getIPv6V6Only() ? AF_INET6 : AF_INET);
+		gai_hints.ai_family = (!host.hasData() && ipv6 && portConfig->getIPv6V6Only()) ?
+			AF_INET6 : AF_UNSPEC;
 #else
 		gai_hints.ai_family = ((host.hasData() || !ipv6) ? AF_UNSPEC : AF_INET6);
 #endif
@@ -1200,7 +1227,29 @@ rem_port* INET_connect(const TEXT* name,
 		}
 
 		if (!packet) // server
-			return listener_socket(port, flag, pai);
+		{
+			setup_listener_socket(port, flag, port->port_handle, pai);
+#ifdef OPENBSD
+			// OpenBSD requires separate IPv4 and IPv6 wildcard sockets.
+			if (!host_str && !port->getPortConfig()->getIPv6V6Only())
+			{
+				for (const addrinfo* other = gai_result.ptr; other; other = other->ai_next)
+				{
+					if (other->ai_family == pai->ai_family)
+						continue;
+
+					port->port_listener2 = os_utils::socket(other->ai_family,
+						other->ai_socktype, other->ai_protocol);
+					if (port->port_listener2 != INVALID_SOCKET)
+						setup_listener_socket(port, flag, port->port_listener2, other);
+					else if (INET_ERRNO != EAFNOSUPPORT && INET_ERRNO != EPROTONOSUPPORT)
+						inet_error(true, port, "socket", isc_net_connect_listen_err, INET_ERRNO);
+					break;
+				}
+			}
+#endif
+			return listener_socket(port, flag);
+		}
 
 		// client
 		if (!setKeepAlive(port->port_handle))
@@ -1396,21 +1445,17 @@ static rem_port* unix_listener_socket(rem_port* port, USHORT flag, const TEXT* s
 #endif // HAVE_AF_UNIX_SUPPORT
 
 
-static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pai)
+static void setup_listener_socket(rem_port* port, USHORT flag, SOCKET handle, const addrinfo* pai)
 {
 /**************************************
  *
- *	l i s t e n e r _ s o c k e t
+ *	s e t u p _ l i s t e n e r _ s o c k e t
  *
  **************************************
  *
  * Functional description
  *	Final part of server (listening) socket setup. Sets socket options,
  *	binds the socket and calls listen().
- *  For multi-client server (SuperServer or SuperClassic) return listener
- *  port.
- *  For Classic server - accept incoming connections and fork worker
- *  processes, return NULL at exit;
  *  On error throw exception.
  *
  **************************************/
@@ -1419,7 +1464,7 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 #ifndef OPENBSD
 	const int ipv6_v6only = port->getPortConfig()->getIPv6V6Only() ? 1 : 0;
 
-	n = setsockopt(port->port_handle, IPPROTO_IPV6, IPV6_V6ONLY,
+	n = setsockopt(handle, IPPROTO_IPV6, IPV6_V6ONLY,
 				   (SCHAR*) &ipv6_v6only, sizeof(ipv6_v6only));
 
 	if (n == -1)
@@ -1434,7 +1479,7 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 	//			We set this options for any kind of listener, including standalone Classic.
 
 	constexpr int optval = TRUE;
-	n = setsockopt(port->port_handle, SOL_SOCKET, SO_REUSEADDR,
+	n = setsockopt(handle, SOL_SOCKET, SO_REUSEADDR,
 					(SCHAR*) &optval, sizeof(optval));
 	if (n == -1)
 	{
@@ -1449,14 +1494,17 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 		// Get any values for SO_LINGER so that they can be reset during
 		// disconnect.  SO_LINGER should be set by default on the socket
 
-		socklen_t optlen = sizeof(port->port_linger);
-		n = getsockopt(port->port_handle, SOL_SOCKET, SO_LINGER,
-					   (SCHAR *) & port->port_linger, &optlen);
+		if (handle == port->port_handle)
+		{
+			socklen_t optlen = sizeof(port->port_linger);
+			n = getsockopt(handle, SOL_SOCKET, SO_LINGER,
+						   (SCHAR *) & port->port_linger, &optlen);
 
-		if (n != 0)				// getsockopt failed
-			port->port_linger.l_onoff = 0;
+			if (n != 0)				// getsockopt failed
+				port->port_linger.l_onoff = 0;
+		}
 
-		n = setsockopt(port->port_handle, SOL_SOCKET, SO_LINGER,
+		n = setsockopt(handle, SOL_SOCKET, SO_LINGER,
 					   (SCHAR *) & lingerInfo, sizeof(lingerInfo));
 		if (n == -1)
 		{
@@ -1465,7 +1513,7 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 	}
 	else
 	{
-		if (! setKeepAlive(port->port_handle))
+		if (! setKeepAlive(handle))
 		{
 			inet_error(true, port, "setsockopt SO_KEEPALIVE", isc_net_connect_listen_err, INET_ERRNO);
 		}
@@ -1473,7 +1521,7 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 
 	// RS: In linux sockets inherit this option from listener. Previously CLASSIC had no its own listen socket
 	// Now it's necessary to respect the option via listen socket.
-	if (! setNoNagleOption(port))
+	if (! setNoNagleOption(port, handle))
 	{
 		inet_error(true, port, "setsockopt TCP_NODELAY", isc_net_connect_listen_err, INET_ERRNO);
 	}
@@ -1485,7 +1533,7 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 	{
 		if (++retry)
 			sleep(10);
-		n = bind(port->port_handle, pai->ai_addr, static_cast<socklen_t>(pai->ai_addrlen));
+		n = bind(handle, pai->ai_addr, static_cast<socklen_t>(pai->ai_addrlen));
 	} while (n == -1 && INET_ERRNO == INET_ADDR_IN_USE && retry < INET_RETRY_CALL);
 
 	if (n == -1)
@@ -1493,13 +1541,34 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 		inet_error(true, port, "bind", isc_net_connect_listen_err, INET_ERRNO);
 	}
 
-	n = listen(port->port_handle, SOMAXCONN);
+	n = listen(handle, SOMAXCONN);
 
 	if (n == -1)
 	{
+#ifdef OPENBSD
+		inet_error(true, port, "listen", isc_net_connect_listen_err, INET_ERRNO);
+#else
 		inet_error(false, port, "listen", isc_net_connect_listen_err, INET_ERRNO);
+#endif
 	}
+}
 
+static rem_port* listener_socket(rem_port* port, USHORT flag)
+{
+/**************************************
+ *
+ *	l i s t e n e r _ s o c k e t
+ *
+ **************************************
+ *
+ * Functional description
+ *  For multi-client server (SuperServer or SuperClassic) return listener
+ *  port.
+ *  For Classic server - accept incoming connections and fork worker
+ *  processes, return NULL at exit;
+ *  On error throw exception.
+ *
+ **************************************/
 	inet_ports->registerPort(port);
 
 	if (flag & SRVR_multi_client)
@@ -1512,9 +1581,40 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 		return port;
 	}
 
+#ifdef OPENBSD
+	bool preferSecond = false;
+#endif
 	while (true)
 	{
-		SOCKET s = os_utils::accept(port->port_handle, NULL, NULL);
+		SOCKET handle = port->port_handle;
+#ifdef OPENBSD
+		if (port->port_listener2 != INVALID_SOCKET)
+		{
+			pollfd listeners[] = {{handle, POLLIN, 0}, {port->port_listener2, POLLIN, 0}};
+			const int ready = poll(listeners, FB_NELEM(listeners), -1);
+			if (ready < 0)
+			{
+				if (INET_shutting_down)
+					return NULL;
+				if (INET_ERRNO == EINTR)
+					continue;
+				inet_error(true, port, "poll", isc_net_connect_err, INET_ERRNO);
+			}
+			if (INET_shutting_down)
+				return NULL;
+			if ((listeners[1].revents & POLLIN) &&
+				(preferSecond || !(listeners[0].revents & POLLIN)))
+			{
+				handle = listeners[1].fd;
+				preferSecond = false;
+			}
+			else if (listeners[0].revents & POLLIN)
+				preferSecond = true;
+			else
+				inet_error(true, port, "poll", isc_net_connect_err, EIO);
+		}
+#endif
+		SOCKET s = os_utils::accept(handle, NULL, NULL);
 		const int inetErrNo = INET_ERRNO;
 		if (s == INVALID_SOCKET)
 		{
@@ -1529,6 +1629,9 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 #endif
 		{
 			SOCLOSE(port->port_handle);
+#ifdef OPENBSD
+			SOCLOSE(port->port_listener2);
+#endif
 			port->port_handle = s;
 			port->port_server_flags |= SRVR_server;
 			port->port_flags |= PORT_server;
@@ -1974,6 +2077,7 @@ static rem_port* aux_connect(rem_port* port, PACKET* packet)
 	if (!SockAddr::getPort(response->p_resp_data.cstr_address,
 		response->p_resp_data.cstr_length, auxPort))
 	{
+		port->auxAcceptError(packet);
 		inet_error(false, port, "event port", isc_net_event_connect_err, EINVAL);
 	}
 	address.setPort(auxPort);
@@ -2154,6 +2258,8 @@ static rem_port* aux_request( rem_port* port, PACKET* packet)
 	const bool bsdClient = macOsClient ||
 		port->port_client_arch == arch_freebsd ||
 		port->port_client_arch == arch_netbsd;
+	if (port_address.family() == AF_INET6)
+		port_address.ptr()->sa_family = AF_INET6_POSIX;
 	if (!bsdClient)
 		port_address.convertFromMacOsToPosixWindows();
 #else
@@ -2262,6 +2368,14 @@ static void disconnect(rem_port* port)
 	// also select_wait() function.
 	const bool delayClose = (port->port_server_flags && port->port_parent);
 
+#ifdef OPENBSD
+	if (port->port_listener2 != INVALID_SOCKET)
+	{
+		shutdown(port->port_listener2, 2);
+		SOCLOSE(port->port_listener2);
+	}
+#endif
+
 	// If this is a sub-port, unlink it from its parent
 	port->unlinkParent();
 
@@ -2332,6 +2446,13 @@ static void force_close(rem_port* port)
 		shutdown(port->port_handle, 2);
 		SOCLOSE(port->port_handle);
 	}
+#ifdef OPENBSD
+	if (port->port_listener2 != INVALID_SOCKET)
+	{
+		shutdown(port->port_listener2, 2);
+		SOCLOSE(port->port_listener2);
+	}
+#endif
 }
 
 
@@ -2614,6 +2735,9 @@ static bool select_multi(rem_port* main_port, UCHAR* buffer, SSHORT bufsize, SSH
 
 					shutdown(port->port_handle, 2);
 					SOCLOSE(port->port_handle);
+#ifdef OPENBSD
+					SOCLOSE(port->port_listener2);
+#endif
 				}
 			}
 			else if ((port = select_accept(port)))
@@ -2680,7 +2804,13 @@ static rem_port* select_accept( rem_port* main_port)
 	rem_port* const port = alloc_port(main_port);
 	inet_ports->registerPort(port);
 
+#ifdef OPENBSD
+	const SOCKET handle = main_port->port_listener2 != INVALID_SOCKET ?
+		INET_select->getListener() : main_port->port_handle;
+	port->port_handle = os_utils::accept(handle, NULL, NULL);
+#else
 	port->port_handle = os_utils::accept(main_port->port_handle, NULL, NULL);
+#endif
 	if (port->port_handle == INVALID_SOCKET)
 	{
 		inet_error(true, port, "accept", isc_net_connect_err, INET_ERRNO);
@@ -2830,6 +2960,8 @@ static bool select_wait( rem_port* main_port, Select* selct)
 						socklen_t optlen = sizeof(lngr);
 #ifdef WIN_NT
 						constexpr bool badSocket = false;
+#elif defined(OPENBSD)
+						const bool badSocket = port->port_handle < 0;
 #else
 						const bool badSocket = (port->port_handle < 0 || port->port_handle >= FD_SETSIZE);
 #endif
@@ -2858,6 +2990,10 @@ static bool select_wait( rem_port* main_port, Select* selct)
 					if (!INET_shutting_down || !is_listener(port))
 					{
 						selct->set(port->port_handle);
+#ifdef OPENBSD
+						if (port->port_listener2 != INVALID_SOCKET)
+							selct->set(port->port_listener2);
+#endif
 						found = true;
 					}
 				}
@@ -2910,6 +3046,10 @@ static bool select_wait( rem_port* main_port, Select* selct)
 					for (rem_port* port = main_port; port; port = port->port_next)
 					{
 						selct->unset(port->port_handle);
+#ifdef OPENBSD
+						if (port->port_listener2 != INVALID_SOCKET)
+							selct->unset(port->port_listener2);
+#endif
 					}
 				}
 				return true;
@@ -3851,7 +3991,7 @@ static bool packet_send( rem_port* port, const SCHAR* buffer, SSHORT buffer_leng
 	return true;
 }
 
-static bool setNoNagleOption(rem_port* port)
+static bool setNoNagleOption(rem_port* port, SOCKET handle)
 {
 /**************************************
  *
@@ -3867,7 +4007,7 @@ static bool setNoNagleOption(rem_port* port)
 	if (port->getPortConfig()->getTcpNoNagle())
 	{
 		constexpr int optval = TRUE;
-		const int n = setsockopt(port->port_handle, IPPROTO_TCP, TCP_NODELAY,
+		const int n = setsockopt(handle == INVALID_SOCKET ? port->port_handle : handle, IPPROTO_TCP, TCP_NODELAY,
 						   (SCHAR*) &optval, sizeof(optval));
 
 		if (n == -1)

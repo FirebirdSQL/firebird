@@ -273,6 +273,7 @@ public:
 #endif
 	bool remapFile(Firebird::CheckStatusWrapper* status, ULONG newSize, bool truncateFlag);
 	void removeMapFile();
+	static void unlinkFile(const TEXT* expanded_filename) noexcept;
 	Firebird::PathName getMapFileName();
 
 	bool mutexLock(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
@@ -328,7 +329,6 @@ private:
 	bool sh_mem_unlink;
 #endif
 	void unlinkFile();
-	static void unlinkFile(const TEXT* expanded_filename) noexcept;
 	void internalUnmap();
 
 public:

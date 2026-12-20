@@ -448,7 +448,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 		}
 #endif
 
-#if (defined SOLARIS || defined HPUX || defined LINUX)
+#if (defined SOLARIS || defined HPUX || defined LINUX || defined OPENBSD)
 		if (super)
 		{
 			// Increase max open files to hard limit for Unix

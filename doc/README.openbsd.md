@@ -20,13 +20,13 @@ The script requires no running database server.
 
 - OpenBSD lacks process-shared POSIX mutexes and condition variables. Shared
   mutexes use file locks and shared events use `futex(2)`.
-- Build-time ICU headers determine the versioned symbol names. OpenBSD shared
+- The loaded ICU module determines versioned symbol names. OpenBSD shared
   library ABI versions differ from ICU release versions.
 - Direct I/O is unavailable. Requests to disable filesystem caching or use
   direct I/O in gbak and nbackup are rejected.
-- An unspecified server bind address uses IPv4 by default. For IPv6, specify
-  an IPv6 RemoteBindAddress or set IPv6V6Only for an IPv6 wildcard listener.
-- Do not reuse IPC files from unofficial NetBSD-based OpenBSD builds.
+- A default wildcard listener serves IPv4 and IPv6 on separate sockets.
+  Set IPv6V6Only for an IPv6-only wildcard listener.
+- Do not reuse IPC files from earlier experimental or NetBSD-based OpenBSD builds.
 
 See [futex(2)](https://man.openbsd.org/futex.2),
 [flock(2)](https://man.openbsd.org/flock.2) and
