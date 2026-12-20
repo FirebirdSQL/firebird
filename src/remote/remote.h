@@ -1286,6 +1286,9 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	SLONG			port_dummy_packet_interval; // keep alive dummy packet interval
 	SLONG			port_dummy_timeout;	// time remaining until keepalive packet
 	SOCKET			port_handle;		// handle for INET socket
+#ifdef OPENBSD
+	SOCKET			port_listener2 = INVALID_SOCKET;	// second TCP listener
+#endif
 	SOCKET			port_channel;		// handle for connection (from by OS)
 	struct linger	port_linger;		// linger value as defined by SO_LINGER
 	Rdb*			port_context;

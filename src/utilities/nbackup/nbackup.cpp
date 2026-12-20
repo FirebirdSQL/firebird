@@ -1192,10 +1192,9 @@ void NBackup::unlock_database()
 
 void NBackup::backup_database(int level, Guid& guid, const PathName& fname)
 {
-#ifdef OPENBSD
+#ifdef NO_DIRECT_IO
 	if (direct_io)
-		status_exception::raise(Arg::Gds(isc_wish_list) <<
-			Arg::Gds(isc_random) << "Direct I/O is not supported on OpenBSD");
+		status_exception::raise(Arg::Gds(isc_nbackup_direct_io_not_supported));
 #endif
 
 	bool database_locked = false;

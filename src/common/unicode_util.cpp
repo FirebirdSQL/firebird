@@ -96,13 +96,8 @@ public:
 	template <typename T> string getEntryPoint(const char* name, ModuleLoader::Module* module, T& ptr,
 		bool optional = false)
 	{
-		int symbolMajorVersion = majorVersion;
-#ifdef OPENBSD
-		if (!symbolMajorVersion)
-			symbolMajorVersion = U_ICU_VERSION_MAJOR_NUM;
-#endif
 		// System-wide ICU have no version number at entries names
-		if (!symbolMajorVersion)
+		if (!majorVersion)
 		{
 			if (module->findSymbol(NULL, name, ptr))
 				return name;
@@ -119,7 +114,7 @@ public:
 
 			for (auto pattern : patterns)
 			{
-				symbol.printf(pattern, name, symbolMajorVersion, minorVersion);
+				symbol.printf(pattern, name, majorVersion, minorVersion);
 				if (module->findSymbol(NULL, symbol, ptr))
 					return symbol;
 			}
@@ -142,12 +137,11 @@ ModuleLoader::Module* BaseICU::formatAndLoad(const char* templateName)
 	ModuleLoader::Module* module = nullptr;
 
 	// System-wide ICU have no version number at file names
-	if (isSystem
-#ifdef OPENBSD
-		// OpenBSD's shared-library ABI version is unrelated to the ICU version.
-		|| majorVersion == U_ICU_VERSION_MAJOR_NUM
+#ifndef OPENBSD
+	if (isSystem)
+#else
+	// OpenBSD's shared-library ABI version is unrelated to the ICU version.
 #endif
-	)
 	{
 		PathName filename;
 		filename.printf(templateName, "");
@@ -157,6 +151,7 @@ ModuleLoader::Module* BaseICU::formatAndLoad(const char* templateName)
 
 		module = ModuleLoader::fixAndLoadModule(NULL, filename);
 	}
+#ifndef OPENBSD
 	else
 	{
 		fb_assert(majorVersion);
@@ -195,13 +190,30 @@ ModuleLoader::Module* BaseICU::formatAndLoad(const char* templateName)
 		}
 #endif
 	}
+#endif // OPENBSD
 
 	return module;
 }
 
 void BaseICU::initialize(ModuleLoader::Module* module)
 {
+#ifdef OPENBSD
+	if (isSystem && !module->findSymbol(NULL, "u_getVersion", u_getVersion))
+	{
+		// ICU uses its own major version in the exported symbol names.
+		string symbol;
+		for (int major = MAX_UCHAR; major > 0; --major)
+		{
+			symbol.printf("u_getVersion_%d", major);
+			if (module->findSymbol(NULL, symbol, u_getVersion))
+				break;
+		}
+	}
+	if (!u_getVersion)
+		getEntryPoint("u_getVersion", module, u_getVersion);
+#else
 	getEntryPoint("u_getVersion", module, u_getVersion);
+#endif
 
 	UVersionInfo versionInfo;
 	u_getVersion(versionInfo);

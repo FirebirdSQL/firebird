@@ -1148,8 +1148,8 @@ void PAG_header(thread_db* tdbb, bool info)
 	bool present;
 	bool useFSCache = dbb->dbb_config->getUseFileSystemCache(&present);
 
-#ifndef OPENBSD
-	// OpenBSD has no direct I/O; only an explicit cache setting may request it.
+#ifndef NO_DIRECT_IO
+	// Only an explicit cache setting may request unsupported direct I/O.
 	if (!present)
 	{
 		useFSCache = dbb->dbb_bcb->bcb_count <

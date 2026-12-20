@@ -1000,7 +1000,7 @@ int gbak(Firebird::UtilSvc* uSvc)
 			tdgbl->gbl_sw_convert_ext_tables = true;
 			break;
 		case IN_SW_BURP_DIRECT_IO:
-#if !defined(WIN_NT) && !defined(O_DIRECT)
+#ifdef NO_DIRECT_IO
 			BURP_error(411, true);
 #endif
 			if (tdgbl->gbl_sw_direct_io)
@@ -2191,11 +2191,7 @@ static gbak_action open_files(const TEXT* file1,
 #ifdef WIN_NT
 				if ((fil->fil_fd = NT_tape_open(nm.c_str(), MODE_WRITE, CREATE_ALWAYS)) == INVALID_HANDLE_VALUE)
 #else
-				int wmode = MODE_WRITE;
-#ifdef O_DIRECT
-				if (tdgbl->gbl_sw_direct_io)
-					wmode |= O_DIRECT;
-#endif
+				const int wmode = MODE_WRITE | (tdgbl->gbl_sw_direct_io ? O_DIRECT : 0);
 				if ((fil->fil_fd = open(fil->fil_name.c_str(), wmode, open_mask)) == -1)
 #endif // WIN_NT
 				{
@@ -2305,11 +2301,7 @@ static gbak_action open_files(const TEXT* file1,
 #ifdef WIN_NT
 		if ((fil->fil_fd = NT_tape_open(nm.c_str(), MODE_READ, OPEN_EXISTING)) == INVALID_HANDLE_VALUE)
 #else
-		int rmode = MODE_READ;
-#ifdef O_DIRECT
-		if (tdgbl->gbl_sw_direct_io)
-			rmode |= O_DIRECT;
-#endif
+		const int rmode = MODE_READ | (tdgbl->gbl_sw_direct_io ? O_DIRECT : 0);
 		if ((fil->fil_fd = os_utils::open(nm.c_str(), rmode)) == INVALID_HANDLE_VALUE)
 #endif
 		{

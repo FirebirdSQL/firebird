@@ -137,11 +137,7 @@ struct event_t
 class MemoryHeader
 {
 public:
-#ifdef OPENBSD
-	static const USHORT HEADER_VERSION = 3;
-#else
 	static const USHORT HEADER_VERSION = 2;
-#endif
 
 	// Values for mhb_flags
 	static const USHORT FLAG_DELETED = 1;	// Shared file has been deleted
@@ -275,6 +271,7 @@ public:
 #endif
 	bool remapFile(Firebird::CheckStatusWrapper* status, ULONG newSize, bool truncateFlag);
 	void removeMapFile();
+	static void unlinkFile(const TEXT* expanded_filename) noexcept;
 	Firebird::PathName getMapFileName();
 
 	void mutexLock();
@@ -330,7 +327,6 @@ private:
 	bool sh_mem_unlink;
 #endif
 	void unlinkFile();
-	static void unlinkFile(const TEXT* expanded_filename) noexcept;
 	void internalUnmap();
 
 public:
