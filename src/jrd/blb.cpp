@@ -173,13 +173,6 @@ private:
 	const ULONG m_numberOfPages = 0;
 };
 
-// Make sure blob is a temporary blob.  If not, complain bitterly.
-inline void verifyBlobModifiable(const USHORT blbFlags)
-{
-	if (!(blbFlags & BLB_temporary) || (blbFlags & BLB_closed))
-		ERR_post(Arg::Gds(isc_cannot_update_old_blob)); // Cannot update existing blob
-}
-
 } // namespace
 
 void blb::BLB_cancel(thread_db* tdbb)
@@ -1065,26 +1058,25 @@ SLONG blb::BLB_lseek(USHORT mode, SLONG offset)
  *
  **************************************/
 
-	if (!(blb_flags & BLB_stream))
+	if (isSegmented())
 		ERR_post(Arg::Gds(isc_bad_segstr_type));
 
 	SINT64 position = offset;
 
 	if (mode == 1)
-		position += blb_seek;
+		position += static_cast<SINT64>(blb_seek);
 	else if (mode == 2)
-		position += blb_length;
+		position += static_cast<SINT64>(blb_length);
 
-	if (position <= 0)
-		blb_seek = 0;
-	else if (static_cast<FB_UINT64>(position) > blb_length)
-		blb_seek = blb_length;
-	else
-		blb_seek = static_cast<FB_UINT64>(position);
+	setSeekPosition(position < 0 ? 0 : FB_UINT64(position));
+	return static_cast<SLONG>(blb_seek);
+}
+
+void blb::setSeekPosition(const FB_UINT64 position)
+{
+	blb_seek = position;
 	blb_flags |= BLB_seek;
 	blb_flags &= ~BLB_eof;
-
-	return blb_seek;
 }
 
 
@@ -1738,21 +1730,30 @@ void blb::BLB_put_data(thread_db* tdbb, const UCHAR* buffer, SLONG length)
  *
  **************************************/
 	SET_TDBB(tdbb);
-	const BLOB_PTR* p = buffer;
+	if (length < 0)
+		return;
 
-	// BLB_put_segment will remove the flag after the first call so replace the data here
+	// Apply the seek to the whole write before splitting any append into segments.
 	if (blb_flags & BLB_seek)
 	{
-		verifyBlobModifiable(blb_flags);
-
+		verifyModifiable();
 		blb_flags &= ~BLB_seek;
 
-		// Modify part inside existing data
-		if (modifyBlobChunk(tdbb, blb_seek, p, length))
+		const auto overwritten = overwriteData(tdbb, blb_seek, buffer, length);
+		if (overwritten == static_cast<FB_SIZE_T>(length))
 			return;
 
+		buffer += overwritten;
+		length -= static_cast<SLONG>(overwritten);
 		// Continue and append the rest
 	}
+
+	appendData(tdbb, buffer, length);
+}
+
+void blb::appendData(thread_db* tdbb, const UCHAR* buffer, FB_SIZE_T length)
+{
+	fb_assert(!(blb_flags & BLB_seek));
 
 	while (length > 0)
 	{
@@ -1760,8 +1761,8 @@ void blb::BLB_put_data(thread_db* tdbb, const UCHAR* buffer, SLONG length)
 		// I have no idea why this limit is 32768 instead of 32767
 		// 1994-August-12 David Schnepper
 		const USHORT n = (USHORT) MIN(length, (SLONG) 32768);
-		BLB_put_segment(tdbb, p, n);
-		p += n;
+		BLB_put_segment(tdbb, buffer, n);
+		buffer += n;
 		length -= n;
 	}
 }
@@ -1783,16 +1784,20 @@ void blb::BLB_put_segment(thread_db* tdbb, const void* seg, USHORT segment_lengt
 	Database* dbb = tdbb->getDatabase();
 	const UCHAR* segment = static_cast<const UCHAR*>(seg);
 
-	verifyBlobModifiable(blb_flags);
+	verifyModifiable();
 
 	if (blb_flags & BLB_seek)
 	{
 		blb_flags &= ~BLB_seek;
 
 		// Modify part inside existing data
-		if (modifyBlobChunk(tdbb, blb_seek, segment, segment_length))
+		const auto overwritten = overwriteData(tdbb, blb_seek, segment, segment_length);
+		if (overwritten == segment_length)
 			return;
 
+		fb_assert(segment > overwritten);
+		segment += overwritten;
+		segment_length -= static_cast<USHORT>(overwritten);
 		// Continue and append the rest
 	}
 
@@ -2147,9 +2152,25 @@ void blb::scalar(thread_db*		tdbb,
 	blob->BLB_close(tdbb);
 }
 
-// Run the unit tests in case of function change:
-//  gen/Debug/firebird/tests/libEngine14_test --run_test=EngineSuite/JrdClassesSuite/BlobTests/BlobModificationTests
-void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, const ULONG length)
+void blb::verifyModifiable() const
+{
+	if (!(blb_flags & BLB_temporary) || (blb_flags & BLB_closed))
+		ERR_post(Arg::Gds(isc_cannot_update_old_blob));
+}
+
+void blb::verifyPositionable() const
+{
+	if (isSegmented())
+		ERR_post(Arg::Gds(isc_bad_segstr_type));
+
+	if (blb_filter)
+		ERR_post(Arg::Gds(isc_seek_for_filter));
+}
+
+// Replace bytes already in the blob and return the number overwritten.
+//* Run the unit tests in case of function change:
+//* gen/Debug/firebird/tests/libEngine14_test --run_test=EngineSuite/JrdClassesSuite/BlobTests/BlobModificationTests
+FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* buffer, FB_SIZE_T length)
 {
 	// All BLOB data is stored in the following format: <pages> <record>
 	//
@@ -2185,6 +2206,9 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 	//           6. If all pages have been processed but there is still input data left, update the <record>.
 
 
+	verifyPositionable();
+	verifyModifiable();
+
 	fb_assert((blb_flags & BLB_temporary) && !(blb_flags & BLB_closed)); // Can update only new blob
 	fb_assert(position + length <= blb_length); // Update only existing data
 
@@ -2211,7 +2235,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 		window.win_scans = 1;
 	}
 
-	auto releasePage = [&tdbb, &window]()
+	const auto releasePage = [&]()
 	{
 		if (window.win_flags & WIN_large_scan)
 			CCH_RELEASE_TAIL(tdbb, &window);
@@ -2226,7 +2250,7 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 		fb_assert(blb_pages);
 
 		const auto dataPageId = numberOfUsedDataPages;
-		fb_assert(dataPageId < blb_pages->count());
+		fb_assert(dataPageId <= blb_pages->count());
 
 		// Update data on pages one by one
 		PageIterator dataPagesIt(dataPageId, *blb_pages);
@@ -2236,7 +2260,11 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 			{
 				page = reinterpret_cast<blob_page*>(getBuffer());
 				helper.replaceInPage(page);
-				fb_assert(helper.getWrittenLength() == length);
+				if (helper.getWrittenLength() != length)
+				{
+					fb_assert(false);
+					status_exception::raise(Arg::Gds(blob_writing_error));
+				}
 				return;
 			}
 
@@ -2276,7 +2304,12 @@ void blb::modifyData(thread_db* tdbb, offset_t position, const void* buffer, con
 
 			// Get data pages one by one and update
 			const ULONG numberOfDataPages = page->blp_length / sizeof(ULONG);
-			PageIterator dataPagesIt(dataPageId, page->blp_page, numberOfDataPages);
+
+			// CCH_HANDOFF will unlock the pages so make copy of it
+			Array<ULONG> pages;
+			pages.add(page->blp_page, numberOfDataPages);
+
+			PageIterator dataPagesIt(dataPageId, pages.begin(), pages.getCount());
 			while (dataPagesIt.hasPages() && helper.needWrite())
 			{
 				auto dataPage = reinterpret_cast<blob_page*>(CCH_HANDOFF(tdbb, &window,
@@ -3386,20 +3419,36 @@ void blb::BLB_cancel()
 	BLB_cancel(JRD_get_thread_data());
 }
 
-FB_SIZE_T blb::read(thread_db* tdbb, const SLONG position, void* buffer, const ULONG length)
+FB_SIZE_T blb::read(thread_db* tdbb, const FB_UINT64 position, void* buffer, FB_SIZE_T length)
 {
-	// Mode SEEK_SET - from start
-	BLB_lseek(0, position);
-	return BLB_get_data(tdbb, reinterpret_cast<UCHAR*>(buffer), length, false);
+	verifyPositionable();
+	setSeekPosition(position);
+
+	auto* bytes = static_cast<UCHAR*>(buffer);
+	FB_SIZE_T total = 0;
+	while (total < length)
+	{
+		const auto chunk = static_cast<SLONG>(std::min<FB_SIZE_T>(MAX_SLONG, length - total));
+		const ULONG count = BLB_get_data(tdbb, bytes + total, chunk, false);
+		total += count;
+		if (count < static_cast<ULONG>(chunk))
+			break;
+	}
+
+	return total;
 }
 
-void blb::write(thread_db* tdbb, const SLONG position, const void* buffer, ULONG length)
+void blb::write(thread_db* tdbb, FB_UINT64 position, const void* buffer, const FB_SIZE_T length)
 {
-	verifyBlobModifiable(blb_flags);
+	SET_TDBB(tdbb);
 
-	// Modify part inside existing data
-	if (modifyBlobChunk(tdbb, position, buffer, length))
-		return; // Only modify, exit
+	if (FB_UINT64(position) > blb_length)
+		position = blb_length;
 
-	BLB_put_data(tdbb, reinterpret_cast<const UCHAR*>(buffer), length); // Append
+	const auto* bytes = static_cast<const UCHAR*>(buffer);
+	const auto overwritten = overwriteData(tdbb, position, bytes, length);
+	blb_flags &= ~BLB_seek;
+
+	if (length > overwritten)
+		appendData(tdbb, bytes + overwritten, length - overwritten);
 }

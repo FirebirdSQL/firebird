@@ -1,101 +1,74 @@
 #include "TestContext.h"
-#include "../jrd/req.h"
 
-#include "../jrd/trace/TraceManager.h"
+#include "../common/classes/ClumpletWriter.h"
+#include "../common/classes/TempFile.h"
 
-#include "boost/test/unit_test.hpp"
+#include <cstdio>
 
-#include <filesystem>
+using namespace Firebird;
+using namespace Jrd;
 
-// It is to slow to create a new DB for each test, so create it once and keep in cache
-class CachedAttach
+namespace
 {
-public:
-	CachedAttach(Firebird::MemoryPool& pool) :
-		status(pool)
+	struct DatabaseFile
 	{
-		dbPath = std::filesystem::temp_directory_path() / "engine_utests.fdb";
-		removeDb();
+		DatabaseFile()
+			: path(*getDefaultMemoryPool(), TempFile::create("firebird_engine_test_"))
+		{
+			if (path.isEmpty())
+				status_exception::raise(Arg::Gds(isc_io_create_err));
+		}
+
+		~DatabaseFile()
+		{
+			std::remove(path.c_str());
+		}
+
+		const PathName path;
+	};
+}
+
+struct TestContextHolder::Database
+{
+	Database()
+	{
+		ClumpletWriter dpb(ClumpletReader::dpbList, MAX_DPB_SIZE);
+		dpb.insertInt(isc_dpb_page_size, MIN_PAGE_SIZE);
+		dpb.insertInt(isc_dpb_overwrite, 1); // The temporary path is reserved by an empty file.
+
+		attachment.reset(provider->createDatabase(&status, file.path.c_str(),
+			dpb.getBufferLength(), dpb.getBuffer()));
+		status.check();
+		transaction.reset(attachment->startTransaction(&status, 0, nullptr));
+		status.check();
 	}
 
-	Jrd::JAttachment* getAttachment()
-	{
-		// Delay init
-		if (att != nullptr)
-			return att;
-
-		att = prov->createDatabase(&status, dbPath.string().data(), 0, nullptr);
-		BOOST_REQUIRE(att);
-
-		tra = att->startTransaction(&status, 0, nullptr);
-		BOOST_REQUIRE(tra);
-
-		statement = att->prepare(&status, tra, 0, "select 1 from rdb$database", 3, 0);
-
-		return att;
-	}
-
-	void releaseAttachment()
-	{
-		att->release();
-		Jrd::TraceManager::getStorage()->shutdown();
-		removeDb();
-		prov->release();
-		prov = nullptr;
-	}
-
-	~CachedAttach()
-	{
-		fb_assert(prov == nullptr);
-	}
-
-	void removeDb()
-	{
-		if (std::filesystem::exists(dbPath))
-			std::filesystem::remove(dbPath);
-	}
-
-	Firebird::AutoPlugin<Jrd::JProvider> prov = Jrd::JProvider::getInstance();
-	Firebird::FbLocalStatus status;
-
-
-	std::filesystem::path dbPath;
-	Jrd::JAttachment* att = nullptr;
-
-	Jrd::JTransaction* tra = nullptr;
-	Jrd::JStatement* statement = nullptr;
-};
-static Firebird::GlobalPtr<CachedAttach, Firebird::InstanceControl::PRIORITY_DELETE_FIRST> storage;
-
-struct TestsCleanup {
-	// Setup: Run before ANY test starts
-    TestsCleanup()
-	{ }
-
-	// Teardown: Run when ALL tests are completely finished
-    ~TestsCleanup()
-	{
-		storage->releaseAttachment();
-    }
+	DatabaseFile file;
+	AutoPlugin<JProvider> provider{JProvider::getInstance()};
+	FbLocalStatus status{*getDefaultMemoryPool()};
+	AutoRelease<JAttachment> attachment;
+	AutoRelease<JTransaction> transaction;
 };
 
-BOOST_TEST_GLOBAL_FIXTURE(TestsCleanup);
-
-TestContextHolder::TestContextHolder() :
-	m_tdbb(&storage->status, storage->getAttachment(), FB_FUNCTION),
-	pool(*getDefaultMemoryPool())
+TestContextHolder::TestContextHolder()
+	: m_database(std::make_unique<Database>()),
+	  m_context(&m_database->status, m_database->attachment.get(), FB_FUNCTION),
+	  tdbb(m_context)
 {
-	m_tdbb->setRequest(storage->statement->getHandle()->getRequest());
-	m_tdbb->setTransaction(storage->tra->getHandle());
-
-	ISC_TIMESTAMP ts = {};
-	m_tdbb->getRequest()->setGmtTimeStamp(ts);
-
-	tdbb = JRD_get_thread_data();
+	tdbb->setTransaction(m_database->transaction.get()->getHandle());
 }
 
 TestContextHolder::~TestContextHolder()
 {
-	m_tdbb->setRequest(nullptr);
-	m_tdbb->setTransaction(nullptr);
+	tdbb->setTransaction(nullptr);
+}
+
+IAttachment* TestContextHolder::getAttachment() const
+{
+	return m_database->attachment.get();
+}
+
+ITransaction* TestContextHolder::getTransaction() const
+{
+	return m_database->transaction.get();
 }

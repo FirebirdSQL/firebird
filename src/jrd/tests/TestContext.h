@@ -4,20 +4,24 @@
 #include "firebird.h"
 #include "../jrd/jrd.h"
 
+#include <memory>
+
 class TestContextHolder
 {
-public:
+protected:
 	TestContextHolder();
 	~TestContextHolder();
 
+	Firebird::IAttachment* getAttachment() const;
+	Firebird::ITransaction* getTransaction() const;
+
 private:
-	Jrd::EngineContextHolder m_tdbb; // must be at stack
+	struct Database;
+	std::unique_ptr<Database> m_database;
+	Jrd::EngineContextHolder m_context;
 
-public: // Available in tests
-	Firebird::MemoryPool& pool;
-	Jrd::thread_db* tdbb{};
+protected:
+	Jrd::thread_db* const tdbb;
 };
-
-using EngineHolder = TestContextHolder;
 
 #endif // TEST_CONTEXT_H
