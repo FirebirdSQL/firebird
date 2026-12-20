@@ -175,9 +175,10 @@ private:
 	void insert_page(thread_db*);
 	void destroy(const bool purge_flag);
 
-	void setSeekPosition(const SINT64 position);
-	void verifyPositionable() const;
+	void setSeekPosition(const FB_UINT64 position);
+	void verifyReadable() const;
 	void verifyModifiable() const;
+	void verifyPositionable() const;
 	FB_SIZE_T overwriteData(thread_db* tdbb, offset_t position, const UCHAR* buffer, FB_SIZE_T length);
 	void appendData(thread_db* tdbb, const UCHAR* buffer, FB_SIZE_T length);
 

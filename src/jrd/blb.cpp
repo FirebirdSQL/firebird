@@ -123,7 +123,6 @@ public:
 		return m_written < m_newLength;
 	}
 
-	[[maybe_unused]]
 	inline ULONG getWrittenLength() const noexcept
 	{
 		return m_written;
@@ -761,8 +760,7 @@ USHORT blb::BLB_get_segment(thread_db* tdbb, void* segment, USHORT buffer_length
 	SET_TDBB(tdbb);
 	Database* dbb = tdbb->getDatabase();
 
-	if (blb_flags & BLB_temporary)
-		ERR_post(Arg::Gds(isc_cannot_read_new_blob));
+	verifyReadable();
 
 	JRD_reschedule(tdbb);
 
@@ -1074,7 +1072,11 @@ SLONG blb::BLB_lseek(USHORT mode, SLONG offset)
 
 void blb::setSeekPosition(const FB_UINT64 position)
 {
-	blb_seek = position;
+	if (position > blb_length)
+		blb_seek = blb_length;
+	else
+		blb_seek = position;
+
 	blb_flags |= BLB_seek;
 	blb_flags &= ~BLB_eof;
 }
@@ -1795,8 +1797,8 @@ void blb::BLB_put_segment(thread_db* tdbb, const void* seg, USHORT segment_lengt
 		if (overwritten == segment_length)
 			return;
 
-		fb_assert(segment > overwritten);
 		segment += overwritten;
+		fb_assert(segment_length > overwritten);
 		segment_length -= static_cast<USHORT>(overwritten);
 		// Continue and append the rest
 	}
@@ -2152,6 +2154,12 @@ void blb::scalar(thread_db*		tdbb,
 	blob->BLB_close(tdbb);
 }
 
+void blb::verifyReadable() const
+{
+	if (blb_flags & BLB_temporary)
+		ERR_post(Arg::Gds(isc_cannot_read_new_blob));
+}
+
 void blb::verifyModifiable() const
 {
 	if (!(blb_flags & BLB_temporary) || (blb_flags & BLB_closed))
@@ -2180,7 +2188,7 @@ FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* bu
 	// Depending on the BLOB level, the algorithm works as follows:
 	//
 	// Level 0: All data is inside blb_buffer.
-	//           This is the simplest case: just perform a memset, and we're done.
+	//           This is the simplest case: just perform a memcpy, and we're done.
 	//
 	// Level 1: Flushed data is located on pages (blb_pages), unflushed data is in blb_buffer.
 	//           To modify the data:
@@ -2210,13 +2218,18 @@ FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* bu
 	verifyModifiable();
 
 	fb_assert((blb_flags & BLB_temporary) && !(blb_flags & BLB_closed)); // Can update only new blob
-	fb_assert(position + length <= blb_length); // Update only existing data
+	fb_assert(position <= blb_length);
+
+	// Update only existing data
+	length = static_cast<FB_SIZE_T>(std::min<FB_UINT64>(length, blb_length - position));
+	if (length == 0)
+		return 0;
 
 	if (blb_level == 0) // No pages, just a buffer (<record>)
 	{
 		blob_page* page = (blob_page*) getBuffer();
 		memcpy(reinterpret_cast<char*>(page->blp_page) + position, buffer, length);
-		return;
+		return length;
 	}
 
 	// Use helper to simplify pages modification
@@ -2260,12 +2273,7 @@ FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* bu
 			{
 				page = reinterpret_cast<blob_page*>(getBuffer());
 				helper.replaceInPage(page);
-				if (helper.getWrittenLength() != length)
-				{
-					fb_assert(false);
-					status_exception::raise(Arg::Gds(blob_writing_error));
-				}
-				return;
+				break;
 			}
 
 			// Work with data page
@@ -2294,13 +2302,22 @@ FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* bu
 			{
 				page = reinterpret_cast<blob_page*>(getBuffer());
 				helper.replaceInPage(page);
-				fb_assert(helper.getWrittenLength() == length);
-				return;
+				break;
 			}
 
 			// Get pointer page
 			window.win_page = pointerPagesIt.getNextPageId();
 			page = reinterpret_cast<blob_page*>(CCH_FETCH(tdbb, &window, LCK_read, pag_blob));
+
+			if (!(page->blp_header.pag_flags & Ods::blp_pointers) ||
+				page->blp_lead_page != blb_lead_page ||
+				page->blp_length == 0 ||
+				page->blp_length > dataPageSize ||
+				page->blp_length % sizeof(ULONG) != 0)
+			{
+				releasePage();
+				CORRUPT(201); // msg 201 cannot find blob page
+			}
 
 			// Get data pages one by one and update
 			const ULONG numberOfDataPages = page->blp_length / sizeof(ULONG);
@@ -2324,7 +2341,14 @@ FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* bu
 			dataPageId = 0; // Offset only for the first pointer pages
 		}
 	}
-	fb_assert(helper.getWrittenLength() == length);
+
+	if (helper.needWrite()) // getWrittenLength() != length
+	{
+		fb_assert(false);
+		status_exception::raise(Arg::Gds(isc_blob_writing_error));
+	}
+
+	return helper.getWrittenLength();
 }
 
 static ArrayField* alloc_array(jrd_tra* transaction, Ods::InternalArrayDesc* proto_desc)
@@ -3422,6 +3446,7 @@ void blb::BLB_cancel()
 FB_SIZE_T blb::read(thread_db* tdbb, const FB_UINT64 position, void* buffer, FB_SIZE_T length)
 {
 	verifyPositionable();
+	verifyReadable();
 	setSeekPosition(position);
 
 	auto* bytes = static_cast<UCHAR*>(buffer);
@@ -3442,11 +3467,12 @@ void blb::write(thread_db* tdbb, FB_UINT64 position, const void* buffer, const F
 {
 	SET_TDBB(tdbb);
 
-	if (FB_UINT64(position) > blb_length)
+	if (position > blb_length)
 		position = blb_length;
 
 	const auto* bytes = static_cast<const UCHAR*>(buffer);
 	const auto overwritten = overwriteData(tdbb, position, bytes, length);
+	blb_seek = position; // Act like BLB_lseek + BLB_put_segment
 	blb_flags &= ~BLB_seek;
 
 	if (length > overwritten)

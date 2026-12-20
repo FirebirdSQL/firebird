@@ -6942,6 +6942,14 @@ int Blob::seek(CheckStatusWrapper* status, int mode, int offset)
 		rem_port* port = rdb->rdb_port;
 		RefMutexGuard portGuard(*port->port_sync, FB_FUNCTION);
 
+		// Flush buffered segments before seeking in a newly created blob to sync with put_segment/put_data
+		// Run under mutex
+		if ((blob->rbl_flags & Rbl::CREATE) && blob->rbl_ptr != blob->rbl_buffer)
+		{
+			fb_assert(!blob->isCached());
+			send_blob(status, blob, 0, nullptr);
+		}
+
 		PACKET* packet = &rdb->rdb_packet;
 		packet->p_operation = op_seek_blob;
 		P_SEEK* seek = &packet->p_seek;

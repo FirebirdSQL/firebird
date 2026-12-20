@@ -2,6 +2,7 @@
 
 #include "../common/classes/ClumpletWriter.h"
 #include "../common/classes/TempFile.h"
+#include "../jrd/trace/TraceManager.h"
 
 #include <cstdio>
 
@@ -10,6 +11,14 @@ using namespace Jrd;
 
 namespace
 {
+	struct TraceCleanup
+	{
+		~TraceCleanup()
+		{
+			TraceManager::shutdown();
+		}
+	};
+
 	struct DatabaseFile
 	{
 		DatabaseFile()
@@ -39,6 +48,10 @@ struct TestContextHolder::Database
 		attachment.reset(provider->createDatabase(&status, file.path.c_str(),
 			dpb.getBufferLength(), dpb.getBuffer()));
 		status.check();
+
+		// The tests use the provider directly, so stop the shared trace once at exit
+		static TraceCleanup traceCleanup;
+
 		transaction.reset(attachment->startTransaction(&status, 0, nullptr));
 		status.check();
 	}
