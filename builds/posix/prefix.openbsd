@@ -11,7 +11,7 @@ endif
 %/CRC32C.o: CXXFLAGS += -msse4.2
 
 # Keep libc++ allocations paired with the replacement operators in the executable.
-EXE_CXX_LIBS = -nostdlib++ -Wl,-Bstatic -lc++ -lc++abi -Wl,-Bdynamic
+EXE_LINK_OPTIONS += -nostdlib++ -Wl,-Bstatic -lc++ -lc++abi -Wl,-Bdynamic
 
 # Use the configured GNU libtool, not OpenBSD's unrelated /usr/bin/libtool.
 export LIBTOOL=$(ROOT)/libtool

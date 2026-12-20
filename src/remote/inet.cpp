@@ -1545,11 +1545,7 @@ static void setup_listener_socket(rem_port* port, USHORT flag, SOCKET handle, co
 
 	if (n == -1)
 	{
-#ifdef OPENBSD
-		inet_error(true, port, "listen", isc_net_connect_listen_err, INET_ERRNO);
-#else
 		inet_error(false, port, "listen", isc_net_connect_listen_err, INET_ERRNO);
-#endif
 	}
 }
 
