@@ -2295,6 +2295,7 @@ FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* bu
 		const ULONG pointerPageId = numberOfUsedDataPages / maxDataPagesNumber;	// Example: 100000 / 8000 = 12
 		ULONG dataPageId = numberOfUsedDataPages % maxDataPagesNumber;		// Example: 100000 % 8000 = 4000
 
+		Array<ULONG> pages(maxDataPagesNumber);
 		PageIterator pointerPagesIt(pointerPageId, *blb_pages);
 		while (helper.needWrite())
 		{
@@ -2319,13 +2320,13 @@ FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* bu
 				CORRUPT(201); // msg 201 cannot find blob page
 			}
 
-			// Get data pages one by one and update
 			const ULONG numberOfDataPages = page->blp_length / sizeof(ULONG);
 
 			// CCH_HANDOFF will unlock the pages so make copy of it
-			Array<ULONG> pages;
+			pages.clear();
 			pages.add(page->blp_page, numberOfDataPages);
 
+			// Get data pages one by one and update
 			PageIterator dataPagesIt(dataPageId, pages.begin(), pages.getCount());
 			while (dataPagesIt.hasPages() && helper.needWrite())
 			{
