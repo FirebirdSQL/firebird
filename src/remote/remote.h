@@ -947,6 +947,12 @@ public:
 	const void* getEncryptKey(unsigned* length);
 	const void* getDecryptKey(unsigned* length);
 
+	void makeAsymmetric(bool onServer);
+	bool isAsymmetric()
+	{
+		return decrypt.hasData();
+	}
+
 	class Key : public Firebird::UCharBuffer
 	{
 	public:
@@ -969,6 +975,8 @@ public:
 			}
 			return NULL;
 		}
+
+		void rehash(const char* salt, const Key& key);
 	};
 
 	Key encrypt, decrypt;
@@ -1027,6 +1035,7 @@ inline constexpr UCHAR TAG_KEY_TYPE			= 0;
 inline constexpr UCHAR TAG_KEY_PLUGINS		= 1;
 inline constexpr UCHAR TAG_KNOWN_PLUGINS	= 2;
 inline constexpr UCHAR TAG_PLUGIN_SPECIFIC	= 3;
+inline constexpr UCHAR TAG_ASYMMETRIC		= 4;
 
 
 typedef Firebird::GetPlugins<Firebird::IClient> AuthClientPlugins;
@@ -1173,7 +1182,7 @@ public:
 	void extractDataFromPluginTo(CSTRING* to);
 	void extractDataFromPluginTo(P_AUTH_CONT* to);
 	void loadClnt(Firebird::ClumpletWriter& dpb, const ParametersSet*);
-	void extractDataFromPluginTo(Firebird::ClumpletWriter& user_id);
+	bool extractDataFromPluginTo(Firebird::ClumpletWriter& user_id);
 	void resetClnt(const CSTRING* listStr = NULL);
 	bool checkPluginName(Firebird::PathName& nameToCheck);
 	Firebird::PathName getPluginName();
@@ -1283,6 +1292,10 @@ inline constexpr USHORT PORT_released		= 0x2000;	// release(), complementary to 
 inline constexpr USHORT PORT_unix			= 0x4000;	// Port uses Unix domain socket transport
 inline constexpr USHORT PORT_unix_unlink	= 0x8000;	// Unlink port_address when Unix domain socket port is disconnected
 
+inline constexpr signed char WIRECRYPT_SYMMETRIC = 0;				// No need in auto ASYMM support
+inline constexpr signed char WIRECRYPT_ASYMMETRIC = 1;				// Auto ASYMM support
+inline constexpr signed char WIRECRYPT_ASYMMETRIC_REQUIRED = 2;		// ASYMM key needed but no auto ASYMM support
+
 // forward decl
 class RemotePortGuard;
 
@@ -1387,6 +1400,8 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	Firebird::HalfStaticArray<InternalCryptKey*, 2>	port_crypt_keys;	// available wire crypt keys
 	bool			port_crypt_complete;	// wire crypt init is complete one way or another,
 											// up to being turned off in firebird.conf
+	bool			port_asymmetric_wire;	// asymmetric key is used for wire encryption
+	signed char		port_crypt_asymmetric;	// port should use asymmetric extension
 	signed char		port_crypt_level;		// encryption level for port
 	Firebird::ObjectsArray<KnownServerKey>	port_known_server_keys;	// Server sends to client
 											// keys known by it, they are stored here
@@ -1528,9 +1543,9 @@ public:
 		port_rpr(0), port_statement(0), port_receive_rmtque(0),
 		port_requests_queued(0), port_xcc(0), port_deferred_packets(0), port_last_object_id(0),
 		port_queue(getPool()), port_qoffset(0),
-		port_srv_auth(NULL), port_srv_auth_block(NULL),
-		port_crypt_keys(getPool()), port_crypt_complete(false), port_crypt_level(WIRECRYPT_REQUIRED),
-		port_known_server_keys(getPool()), port_crypt_plugin(NULL),
+		port_srv_auth(NULL), port_srv_auth_block(NULL), port_crypt_keys(getPool()),
+		port_crypt_complete(false), port_asymmetric_wire(false), port_crypt_asymmetric(WIRECRYPT_ASYMMETRIC_REQUIRED),
+		port_crypt_level(WIRECRYPT_REQUIRED), port_known_server_keys(getPool()), port_crypt_plugin(NULL),
 		port_client_crypt_callback(NULL), port_server_crypt_callback(NULL), port_crypt_name(getPool()),
 		port_replicator(NULL), port_buffer(FB_NEW_POOL(getPool()) UCHAR[rpt]),
 		port_snd_packets(0), port_rcv_packets(0), port_out_packets(0), port_in_packets(0),
@@ -1770,7 +1785,8 @@ public:
 	const Firebird::UCharBuffer* findSpecificData(const Firebird::PathName& type, const Firebird::PathName& plugin);
 	bool tryNewKey(InternalCryptKey* cryptKey);
 
-	void checkResponse(Firebird::IStatus* warning, const PACKET* packet, bool checkKeys = false);
+	void checkResponse(Firebird::IStatus* warning, const PACKET* packet, bool checkKeys = false,
+		ClntAuthBlock* cBlock = nullptr);
 
 private:
 	bool tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptKey);
