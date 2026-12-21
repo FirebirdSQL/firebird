@@ -88,6 +88,9 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <sys/wait.h>
+#ifdef OPENBSD
+#include <signal.h>
+#endif
 
 #if defined(HAVE_POLL_H)
 #include <poll.h>
@@ -537,7 +540,9 @@ static rem_port*		aux_connect(rem_port*, PACKET*);
 static void				abort_aux_connection(rem_port*);
 static rem_port*		aux_request(rem_port*, PACKET*);
 
-#if !defined(WIN_NT)
+#ifdef OPENBSD
+static void reapChildren(int);
+#elif !defined(WIN_NT)
 static THREAD_ENTRY_DECLARE waitThread(THREAD_ENTRY_PARAM);
 
 static GlobalPtr<Mutex> waitThreadMutex;
@@ -1255,6 +1260,9 @@ static rem_port* listener_socket(rem_port* port, USHORT flag)
 	}
 
 #ifdef OPENBSD
+	// Keep the listener single-threaded before forking workers.
+	if (!(flag & SRVR_debug) && signal(SIGCHLD, reapChildren) == SIG_ERR)
+		inet_error(true, port, "signal", isc_net_connect_listen_err, INET_ERRNO);
 	bool preferSecond = false;
 #endif
 	while (true)
@@ -1301,6 +1309,10 @@ static rem_port* listener_socket(rem_port* port, USHORT flag)
 		if ((flag & SRVR_debug) || !fork())
 #endif
 		{
+#ifdef OPENBSD
+			if (!(flag & SRVR_debug) && signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+				inet_error(true, port, "signal", isc_net_connect_err, INET_ERRNO);
+#endif
 			SOCLOSE(port->port_handle);
 #ifdef OPENBSD
 			SOCLOSE(port->port_listener2);
@@ -1324,10 +1336,12 @@ static rem_port* listener_socket(rem_port* port, USHORT flag)
 		forkSockets->add(s);
 		SetEvent(forkEvent);
 #else
+#ifndef OPENBSD
 		MutexLockGuard guard(waitThreadMutex, FB_FUNCTION);
 		if (! procCount++) {
 			Thread::start(waitThread, 0, THREAD_medium);
 		}
+#endif
 
 		SOCLOSE(s);
 #endif
@@ -1837,7 +1851,18 @@ static rem_port* aux_request( rem_port* port, PACKET* packet)
 }
 
 
-#if !(defined WIN_NT)
+#ifdef OPENBSD
+static void reapChildren(int)
+{
+	const int savedError = errno;
+	pid_t pid;
+	do
+	{
+		pid = waitpid(-1, nullptr, WNOHANG);
+	} while (pid > 0 || (pid < 0 && errno == EINTR));
+	errno = savedError;
+}
+#elif !defined(WIN_NT)
 static THREAD_ENTRY_DECLARE waitThread(THREAD_ENTRY_PARAM)
 {
 /**************************************
