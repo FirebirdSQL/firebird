@@ -125,7 +125,7 @@ bool DDL_ids(const DsqlCompilerScratch* scratch)
 
 
 void DDL_resolve_intl_type(DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
-	const MetaName& collation_name, bool modifying)
+	const MetaName& collation_name, const dsql_fld* storedField)
 {
 /**************************************
  *
@@ -276,42 +276,19 @@ void DDL_resolve_intl_type(DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
 		return;
 	}
 
-	if (modifying && field->charSet.isEmpty() && field->collate.isEmpty())
+	if (storedField && field->charSet.isEmpty() && field->collate.isEmpty())
 	{
-		// Use charset and collation from already existing field if any
-		const dsql_fld* afield = field->fld_next;
-		USHORT bpc = 0;
+		// Keep charset and collation of the stored column
+		field->charSetId = storedField->charSetId;
+		field->collationId = storedField->collationId;
+		field->textType = storedField->textType;
+		field->flags &= ~FLD_national;
 
-		while (afield)
-		{
-			// The first test is redundant.
-			if (afield != field && afield->fld_relation && afield->fld_name == field->fld_name)
-			{
-				fb_assert(afield->fld_relation == dsqlScratch->relation || !dsqlScratch->relation);
-				break;
-			}
-
-			afield = afield->fld_next;
-		}
-
-		if (afield)
-		{
-			field->charSetId = afield->charSetId;
-			bpc = METD_get_charset_bpc(dsqlScratch->getTransaction(), field->charSetId.value);
-			field->collationId = afield->collationId;
-			field->textType = afield->textType;
-
-			if (afield->flags & FLD_national)
-				field->flags |= FLD_national;
-			else
-				field->flags &= ~FLD_national;
-
-			assign_field_length(field, bpc);
-			return;
-		}
+		assign_field_length(field, METD_get_charset_bpc(dsqlScratch->getTransaction(), field->charSetId.value));
+		return;
 	}
 
-	if (!modifying && !(field->charSet.hasData() || field->charSetId.specified ||	// set if a domain
+	if (!storedField && !(field->charSet.hasData() || field->charSetId.specified ||	// set if a domain
 		(field->flags & FLD_national)))
 	{
 		// Attach the database default character set to the new field, if not otherwise specified
