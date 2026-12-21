@@ -455,7 +455,7 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 		else
 		{
 			appendFilterValue("'", conjunctSql);
-			appendFilterValue(value, conjunctSql);
+			appendFilterValue(escapeValue(value), conjunctSql);
 			appendFilterValue("'", conjunctSql);
 		}
 	}
@@ -472,7 +472,9 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 		desc.dsc_address = message->getBuffer(paramRequest) + (IPTR) desc.dsc_address;
 
 		getDescString(tdbb, &desc, value, getServerCharset(tdbb));
-		appendFilterValue(value, conjunctSql);
+		appendFilterValue("'", conjunctSql);
+		appendFilterValue(escapeValue(value), conjunctSql);
+		appendFilterValue("'", conjunctSql);
 	}
 	else if (nodeIs<NullNode>(node))
 		appendFilterValue("null", conjunctSql);
@@ -486,7 +488,9 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 		const auto desc = impure->vlu_desc;
 
 		getDescString(tdbb, &desc, value, getServerCharset(tdbb));
-		appendFilterValue(value, conjunctSql);
+		appendFilterValue("'", conjunctSql);
+		appendFilterValue(escapeValue(value), conjunctSql);
+		appendFilterValue("'", conjunctSql);
 	}
 }
 
@@ -652,4 +656,21 @@ bool ForeignTableScan::applySort(thread_db* tdbb, const SortNode* sort)
 const bool ForeignTableScan::externalSqlFeatureSupport(thread_db* tdbb, info_sql_features feature) const
 {
 	return m_relation()->getForeignAdapter()->testSqlFeature(tdbb, feature);
+}
+
+string ForeignTableScan::escapeValue(const string& value)
+{
+    string out;
+
+    const char* p = value.c_str();
+    const char* end = p + value.length();
+
+    for (; p != end; ++p)
+    {
+        if (*p == '\'')
+            out.append("''", 2);
+        else
+            out.append(p, 1);
+    }
+    return out;
 }

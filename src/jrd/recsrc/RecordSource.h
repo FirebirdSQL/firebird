@@ -1904,6 +1904,7 @@ namespace Jrd
 		void appendFilterValue(const Firebird::string& value, Firebird::string& conjunctSql) const;
 		// Checks sql-feature support by external provider
 		const bool externalSqlFeatureSupport(thread_db* tdbb, info_sql_features feature) const;
+		static Firebird::string escapeValue(const Firebird::string& value);
 
 		const Rsc::Rel m_relation;
 		const Firebird::string m_alias;
