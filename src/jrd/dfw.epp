@@ -6683,6 +6683,10 @@ static void signal_relation_rescan(thread_db* tdbb, USHORT rel_id)
 			LCK_release(tdbb, &tmpLock);
 		else
 			iscLogStatus("Error signalling relation rescan after commit", temp_status);
+
+		// Scan that relation to avoid non-traditional metacache state (compatibility with old bugs)
+		if (relation)
+			MET_scan_relation(tdbb, relation);
 	}
 	catch (const Firebird::Exception& ex)
 	{
