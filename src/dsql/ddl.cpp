@@ -142,9 +142,8 @@ void DDL_resolve_intl_type(DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
  *
  *  If the field is being created, it will pick the db-wide charset
  *  and collation if not specified. If the field is being modified,
- *  since we don't allow changes to those attributes, we'll go and
- *  calculate the correct old length from the field itself so DYN
- *  can validate the change properly.
+ *  storedField has the charset and collation of the existing column,
+ *  used for what the new type doesn't specify.
  *
  *	For International text fields, this is a good time to calculate
  *	their actual size - when declared they were declared in
@@ -276,16 +275,18 @@ void DDL_resolve_intl_type(DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
 		return;
 	}
 
-	if (storedField && field->charSet.isEmpty() && field->collate.isEmpty())
+	if (storedField && field->charSet.isEmpty() && !(field->flags & FLD_national))
 	{
-		// Keep charset and collation of the stored column
+		// No charset in the new type: keep the one of the stored column
 		field->charSetId = storedField->charSetId;
-		field->collationId = storedField->collationId;
-		field->textType = storedField->textType;
-		field->flags &= ~FLD_national;
 
-		assign_field_length(field, METD_get_charset_bpc(dsqlScratch->getTransaction(), field->charSetId.value));
-		return;
+		if (field->collate.isEmpty())
+		{
+			field->collationId = storedField->collationId;
+			assign_field_length(field,
+				METD_get_charset_bpc(dsqlScratch->getTransaction(), field->charSetId.value));
+			return;
+		}
 	}
 
 	if (!storedField && !(field->charSet.hasData() || field->charSetId.specified ||	// set if a domain
