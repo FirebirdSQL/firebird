@@ -11329,21 +11329,18 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 
 					// Another clause of this statement may have renamed the column or left an
 					// unresolved copy of it in relation->rel_fields, so use what is stored.
-					// A column without a charset gets the default one, as a new column does.
 					dsql_fld storedField(dsqlScratch->getPool());
-					const bool hasCharSet = !FLD.RDB$CHARACTER_SET_ID.NULL;
+					storedField.charSetId = CS_NONE;
 
-					if (hasCharSet)
-					{
+					if (!FLD.RDB$CHARACTER_SET_ID.NULL)
 						storedField.charSetId = CSetId(FLD.RDB$CHARACTER_SET_ID);
 
-						if (!RFR.RDB$COLLATION_ID.NULL)
-							storedField.collationId = CollId(RFR.RDB$COLLATION_ID);
-						else if (!FLD.RDB$COLLATION_ID.NULL)
-							storedField.collationId = CollId(FLD.RDB$COLLATION_ID);
-					}
+					if (!RFR.RDB$COLLATION_ID.NULL)
+						storedField.collationId = CollId(RFR.RDB$COLLATION_ID);
+					else if (!FLD.RDB$COLLATION_ID.NULL)
+						storedField.collationId = CollId(FLD.RDB$COLLATION_ID);
 
-					field->resolve(dsqlScratch, hasCharSet ? &storedField : nullptr);
+					field->resolve(dsqlScratch, &storedField);
 
 					if (wasInternalDomain)	// Case b1: Internal domain -> internal domain.
 					{
@@ -11437,6 +11434,10 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 				END_MODIFY
 			}
 
+			const bool charSetChanged = DTYPE_IS_TEXT(origDom.dyn_dsc.dsc_dtype) &&
+				DTYPE_IS_TEXT(field->dtype) && field->charSetId.has_value() &&
+				field->charSetId.value() != origDom.dyn_dsc.getCharSet();
+
 			AutoRequest request2;
 
 			FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
@@ -11485,6 +11486,10 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 				MODIFY RFR2
 				{
 					strcpy(RFR2.RDB$FIELD_SOURCE, RFR.RDB$FIELD_SOURCE);
+
+					// The id of a collation is only valid for its own charset
+					if (charSetChanged)
+						RFR2.RDB$COLLATION_ID.NULL = TRUE;
 				}
 				END_MODIFY
 			}
