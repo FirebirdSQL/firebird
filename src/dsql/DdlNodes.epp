@@ -7368,7 +7368,8 @@ bool RelationNode::deleteLocalField(thread_db* tdbb, jrd_tra* transaction,
 
 	FOR (REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		FTFOPT IN RDB$FOREIGN_TABLE_FIELD_OPTIONS
-		WITH FTFOPT.RDB$TABLE_NAME EQ relationName.object.c_str() AND
+		WITH FTFOPT.RDB$SCHEMA_NAME EQ relationName.schema.c_str() AND
+			FTFOPT.RDB$TABLE_NAME EQ relationName.object.c_str() AND
 			FTFOPT.RDB$FIELD_NAME EQ fieldName.c_str()
 	{
 		ERASE FTFOPT;
