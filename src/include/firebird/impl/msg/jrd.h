@@ -1031,3 +1031,4 @@ FB_IMPL_MSG(JRD, 1028, stack_size_limit, -901, "54", "001", "The statement is to
 FB_IMPL_MSG(JRD, 1029, foreign_server, -901, "42", "000", "foreign server @1")
 FB_IMPL_MSG(JRD, 1030, foreign_provider_not_found, -901, "42", "000", "Foreign provider '@1' for server '@2' not found")
 FB_IMPL_MSG(JRD, 1031, foreign_option_length_err, -901, "22", "000", "foreign option length @1 exceeds limit @2")
+FB_IMPL_MSG(JRD, 1032, external_value_err, -901, "42", "000", "Error reading the external value. @1")

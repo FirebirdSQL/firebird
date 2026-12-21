@@ -45,7 +45,7 @@ namespace Jrd
 	{
 		Firebird::string msg;
 		msg.printf("%s specifies: %s", message.c_str(), value.c_str());
-		(Firebird::Arg::Gds(isc_random) << Firebird::Arg::Str(msg)).raise();
+		(Firebird::Arg::Gds(isc_external_value_err) << Firebird::Arg::Str(msg)).raise();
 	}
 
 	bool getExternalValue(const Firebird::string& value, ExternalValueType type, Firebird::string& output)
@@ -57,7 +57,7 @@ namespace Jrd
 		case ExternalValueType::TYPE_ENV:
 			fb_utils::readenv(value.c_str(), temp);
 			if (temp.isEmpty())
-				throwError("missing environment variable", value);
+				throwError("Missing environment variable", value);
 			break;
 
 		case ExternalValueType::TYPE_FILE:
@@ -69,13 +69,13 @@ namespace Jrd
 
 				Firebird::AutoPtr<FILE> file(os_utils::fopen(filename.c_str(), "rt"));
 				if (!file)
-					throwError("missing or inaccessible file", value);
+					throwError("Missing or inaccessible file", value);
 
 				if (temp.LoadFromFile(file))
 					temp.alltrim("\r");
 
 				if (temp.isEmpty())
-					throwError("first empty line of file", value);
+					throwError("First empty line of file", value);
 				break;
 			}
 		default:
