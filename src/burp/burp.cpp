@@ -1001,7 +1001,7 @@ int gbak(Firebird::UtilSvc* uSvc)
 			break;
 		case IN_SW_BURP_DIRECT_IO:
 #ifdef NO_DIRECT_IO
-			BURP_error(411, true);
+			BURP_error(444, true);
 #endif
 			if (tdgbl->gbl_sw_direct_io)
 				BURP_error(334, true, SafeArg() << in_sw_tab->in_sw_name);

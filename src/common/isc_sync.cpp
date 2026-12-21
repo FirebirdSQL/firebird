@@ -2625,7 +2625,15 @@ bool SharedMemoryBase::remapFile(CheckStatusWrapper* statusVector, ULONG new_len
 
 	if (flag)
 	{
-		new_length = FB_ALIGN(new_length, getSystemPageSize(statusVector));
+		const auto sysPage = getSystemPageSize(statusVector);
+		if (new_length > MAX_ULONG - sysPage)
+		{
+			(Arg::Gds(isc_imp_exc) <<
+				Arg::Gds(isc_random) << Arg::Str("Shared memory remap length is too big")).copyTo(statusVector);
+			return false;
+		}
+
+		new_length = FB_ALIGN(new_length, sysPage);
 
 		FB_UNUSED(os_utils::ftruncate(mainLock->getFd(), new_length));
 
@@ -2683,7 +2691,15 @@ bool SharedMemoryBase::remapFile(CheckStatusWrapper* statusVector,
 
 	if (flag)
 	{
-		new_length = FB_ALIGN(new_length, getSystemPageSize(statusVector));
+		const auto sysPage = getSystemPageSize(statusVector);
+		if (new_length > MAX_ULONG - sysPage)
+		{
+			(Arg::Gds(isc_imp_exc) <<
+				Arg::Gds(isc_random) << Arg::Str("Shared memory remap length is too big")).copyTo(statusVector);
+			return false;
+		}
+
+		new_length = FB_ALIGN(new_length, sysPage);
 
 		LARGE_INTEGER offset;
 		offset.QuadPart = new_length;
@@ -2693,7 +2709,7 @@ bool SharedMemoryBase::remapFile(CheckStatusWrapper* statusVector,
 			!FlushViewOfFile(sh_mem_header, 0))
 		{
 			error(statusVector, "SetFilePointer", GetLastError());
-			return NULL;
+			return false;
 		}
 	}
 
@@ -2736,7 +2752,7 @@ bool SharedMemoryBase::remapFile(CheckStatusWrapper* statusVector,
 	if (file_obj == NULL)
 	{
 		error(statusVector, "CreateFileMapping", GetLastError());
-		return NULL;
+		return false;
 	}
 
 	MemoryHeader* const address = (MemoryHeader*) MapViewOfFile(file_obj, FILE_MAP_WRITE, 0, 0, 0);
@@ -2745,7 +2761,7 @@ bool SharedMemoryBase::remapFile(CheckStatusWrapper* statusVector,
 	{
 		error(statusVector, "MapViewOfFile", GetLastError());
 		CloseHandle(file_obj);
-		return NULL;
+		return false;
 	}
 
 	if (flag)
@@ -2764,10 +2780,10 @@ bool SharedMemoryBase::remapFile(CheckStatusWrapper* statusVector,
 	if (!sh_mem_length_mapped)
 	{
 		error(statusVector, "sh_mem_length_mapped is 0", 0);
-		return NULL;
+		return false;
 	}
 
-	return (address);
+	return true;
 }
 #endif
 

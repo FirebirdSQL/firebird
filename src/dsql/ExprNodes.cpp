@@ -5910,6 +5910,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	MetaName name;
 	SSHORT id;
 	const StreamType stream = csb->csb_rpt[context].csb_stream;
+	const CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
 	bool is_column = false;
 	bool byId = false;
 
@@ -5921,7 +5922,6 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	}
 	else if (blrOp == blr_field)
 	{
-		CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
 		const jrd_prc* procedure = tail->csb_procedure;
 
 		// make sure procedure has been scanned before using it
@@ -6004,7 +6004,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 	if (is_column)
 	{
-		const jrd_rel* const temp_rel = csb->csb_rpt[stream].csb_relation;
+		const jrd_rel* const temp_rel = tail->csb_relation;
 
 		if (temp_rel)
 		{
@@ -6016,6 +6016,14 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 				if (temp_rel->rel_flags & REL_system)
 					return NullNode::instance();
 			}
+		}
+		else if (!(csb->csb_rpt[context].csb_flags & csb_used) && !(tail->csb_flags & csb_used))
+		{
+			// PAR_context sets csb_used in the element of the context, not of the stream.
+			// The test of the stream element stays: DSQL can make a field of a context
+			// that is not declared (a window with a subquery in PARTITION BY inside HAVING),
+			// such a statement worked before this check.
+			PAR_error(csb, Arg::Gds(isc_ctxnotdef));
 		}
 	}
 
@@ -7642,18 +7650,20 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 // Generate BLR for a negated zero (take care about possible DECFLOAT).
 void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
 {
-	char buf[32];		// 18 bytes for max number of digits + some reserve
+	// prec comes from a SCHAR scale, so at most -MIN_SCHAR (128) zeros: "-0." + 128 digits.
+	fb_assert(prec <= -MIN_SCHAR);
+
+	char buf[3 + -MIN_SCHAR];
 	char* s = buf;
 	*s++ = '-';
 	*s++ = '0';
 
-	if (prec)
+	if (prec > 0)
 	{
 		*s++ = '.';
 		while (prec--)
 			*s++ = '0';
 	}
-	*s = 0;
 
 	dsc desc;
 	desc.dsc_dtype = dtype_double;
@@ -7665,8 +7675,7 @@ void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
 
 	const USHORT len = static_cast<USHORT>(s - buf);
 	dsqlScratch->appendUShort(len);
-	if (len)
-		dsqlScratch->appendBytes(desc.dsc_address, len);
+	dsqlScratch->appendBytes(desc.dsc_address, len);
 }
 
 // Generate BLR for a constant.
@@ -8036,12 +8045,31 @@ bool LiteralNode::sameAs(const ExprNode* other, bool ignoreStreams) const
 	const LiteralNode* const otherNode = nodeAs<LiteralNode>(other);
 	fb_assert(otherNode);
 
+	// Fast path: identical descriptors are compared as plain bytes
+	if (DSC_EQUIV(&litDesc, &otherNode->litDesc, true))
+	{
+		return !memcmp(litDesc.dsc_address, otherNode->litDesc.dsc_address,
+					   litDesc.dsc_length);
+	}
+
+	// Literals of incompatible data types (a string and a number, for example)
+	// are never the same, as comparing a third value with either of them may
+	// deliver different results, i.e. the corresponding predicates are not
+	// equivalent (see #9352).
+	if (!litDesc.isText() || !otherNode->litDesc.isText())
+		return false;
+
 	try
 	{
-		auto tdbb = JRD_get_thread_data();
+		const auto tdbb = JRD_get_thread_data();
 		ThreadStatusGuard guard(tdbb);
 
-		return MOV_compare(tdbb, &litDesc, &otherNode->litDesc) == 0;
+		// Strings are matched after converting them to the common determinator
+		// (this keeps index expressions and partial index conditions usable in
+		// connections with another character set, see #5406), but the trailing
+		// spaces are significant here (see #9353).
+		return CVT2_same_strings(&litDesc, &otherNode->litDesc,
+								 tdbb->getAttachment()->att_dec_status);
 	}
 	catch (const status_exception&)
 	{} // no-op
@@ -9934,7 +9962,7 @@ dsc* ParameterNode::execute(thread_db* tdbb, Request* request) const
 				EngineCallbacks::instance->validateData(charSet, len, p);
 				EngineCallbacks::instance->validateLength(charSet, DSC_GET_CHARSET(retDesc), len, p, maxLen);
 			}
-			else if (retDesc->isBlob())
+			else if (DTYPE_IS_BLOB_OR_QUAD(retDesc->dsc_dtype))
 			{
 				const bid* const blobId = reinterpret_cast<bid*>(retDesc->dsc_address);
 
@@ -10566,7 +10594,11 @@ DmlNode* ScalarNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* c
 void ScalarNode::getDesc(thread_db* /*tdbb*/, CompilerScratch* csb, dsc* desc)
 {
 	FieldNode* fieldNode = nodeAs<FieldNode>(field);
-	fb_assert(fieldNode);
+	if (!fieldNode)
+	{
+		IBERROR(199);	// msg 199 expected field node
+		return;
+	}
 
 	jrd_rel* relation = csb->csb_rpt[fieldNode->fieldStream].csb_relation;
 	const jrd_fld* field = MET_get_field(relation, fieldNode->fieldId);

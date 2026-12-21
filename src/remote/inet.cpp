@@ -597,6 +597,9 @@ static bool		packet_receive2(rem_port*, UCHAR*, SSHORT, SSHORT*);
 static bool		packet_send(rem_port*, const SCHAR*, SSHORT);
 static rem_port*		receive(rem_port*, PACKET *);
 static rem_port*		select_accept(rem_port*);
+static bool		auth_handshake_active(rem_port*);
+static bool		auth_handshake_expired(rem_port*, SINT64);
+static bool		auth_handshake_time_left(rem_port*, SINT64, SLONG*);
 
 static void		select_port(rem_port*, Select*, RemPortPtr&);
 static bool		select_multi(rem_port*, UCHAR* buffer, SSHORT bufsize, SSHORT* length, RemPortPtr&);
@@ -658,7 +661,7 @@ static GlobalPtr<PortsCleanup>	inet_ports;
 static GlobalPtr<SocketsArray> ports_to_close;
 
 
-rem_port* INET_analyze(ClntAuthBlock* cBlock,
+rem_port* INET_analyze(ClntAuthBlock& cBlock,
 					   const PathName& file_name,
 					   const TEXT* node_name,
 					   bool uv_flag,
@@ -692,10 +695,7 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 
 	// Pick up some user identification information
 	ClumpletWriter user_id(ClumpletReader::UnTagged, 64000);
-	if (cBlock)
-	{
-		cBlock->extractDataFromPluginTo(user_id);
-	}
+	bool asymmCryptRequired = cBlock.extractDataFromPluginTo(user_id);
 
 	string buffer;
 	int eff_gid;
@@ -765,6 +765,9 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 	}
 
 	rem_port* port = inet_try_connect(packet, rdb, file_name, node_name, dpb, config, ref_db_name, af);
+	if (!asymmCryptRequired)
+		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;	// Set here to NO auto asymmetric support
+
 	P_ACPT* accept;
 
 	for (;;)
@@ -775,21 +778,15 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 		case op_accept_data:
 		case op_cond_accept:
 			accept = &packet->p_acpd;
-			if (cBlock)
-			{
-				cBlock->storeDataForPlugin(packet->p_acpd.p_acpt_data.cstr_length,
-										   packet->p_acpd.p_acpt_data.cstr_address);
-				cBlock->authComplete = packet->p_acpd.p_acpt_authenticated;
-				port->addServerKeys(&packet->p_acpd.p_acpt_keys);
-				cBlock->resetClnt(&packet->p_acpd.p_acpt_keys);
-			}
+			cBlock.storeDataForPlugin(packet->p_acpd.p_acpt_data.cstr_length,
+									   packet->p_acpd.p_acpt_data.cstr_address);
+			cBlock.authComplete = packet->p_acpd.p_acpt_authenticated;
+			port->addServerKeys(&packet->p_acpd.p_acpt_keys);
+			cBlock.resetClnt(&packet->p_acpd.p_acpt_keys);
 			break;
 
 		case op_accept:
-			if (cBlock)
-			{
-				cBlock->resetClnt();
-			}
+			cBlock.resetClnt();
 			accept = &packet->p_acpt;
 			break;
 
@@ -837,7 +834,7 @@ rem_port* INET_analyze(ClntAuthBlock* cBlock,
 			{
 				LocalStatus warning;		// Ignore connect warnings for a while
 				CheckStatusWrapper statusWrapper(&warning);
-				REMOTE_check_response(&statusWrapper, rdb, packet, false);
+				REMOTE_check_response(&statusWrapper, rdb, packet, false, &cBlock);
 			}
 			catch (const Exception&)
 			{
@@ -2236,6 +2233,33 @@ static rem_port* receive( rem_port* main_port, PACKET * packet)
 	return main_port;
 }
 
+
+static bool auth_handshake_active(rem_port* port)
+{
+	return port->port_srv_auth;
+}
+
+
+static bool auth_handshake_expired(rem_port* port, SINT64 now)
+{
+	if (!auth_handshake_active(port) || !port->port_auth_started)
+		return false;
+
+	return now - port->port_auth_started >= port->port_auth_timeout;
+}
+
+
+static bool auth_handshake_time_left(rem_port* port, SINT64 now, SLONG* seconds)
+{
+	if (!auth_handshake_active(port) || !port->port_auth_started)
+		return false;
+
+	const SINT64 elapsed = now - port->port_auth_started;
+	*seconds = elapsed < port->port_auth_timeout ? port->port_auth_timeout - elapsed : 0;
+	return true;
+}
+
+
 static bool select_multi(rem_port* main_port, UCHAR* buffer, SSHORT bufsize, SSHORT* length,
 						 RemPortPtr& port)
 {
@@ -2469,6 +2493,12 @@ static bool select_wait( rem_port* main_port, Select* selct)
 					// don't wait on still listening (not connected) async port
 					!(port->port_handle == INVALID_SOCKET && (port->port_flags & PORT_async)))
  				{
+					if (auth_handshake_expired(port, selct->slct_time))
+					{
+						port->port_state = rem_port::BROKEN;
+						port->port_dummy_timeout = -1;
+					}
+
 					// Adjust down the port's keepalive timer.
 
 					if (port->port_dummy_packet_interval)
@@ -3160,7 +3190,19 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 	timeout.tv_usec = 0;
 	timeval* time_ptr = NULL;
 
-	if (port->port_protocol == 0)
+	SLONG authTimeLeft = 0;
+	if (auth_handshake_time_left(port, time(NULL), &authTimeLeft))
+	{
+		if (authTimeLeft <= 0)
+		{
+			port->port_state = rem_port::BROKEN;
+			return false;
+		}
+
+		timeout.tv_sec = authTimeLeft;
+		time_ptr = &timeout;
+	}
+	else if (port->port_protocol == 0)
 	{
 		// If the protocol is 0 we are still in the process of establishing
 		// a connection. Add a time out to the wait.
@@ -3247,7 +3289,7 @@ static bool packet_receive(rem_port* port, UCHAR* buffer, SSHORT buffer_length, 
 
 			if (!slct_count)
 			{
-				if (port->port_protocol == 0)
+				if (port->port_protocol == 0 || auth_handshake_active(port))
 					return false;
 
 #ifdef DEBUG

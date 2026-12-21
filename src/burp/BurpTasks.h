@@ -110,6 +110,11 @@ public:
 		return *m_eof;
 	}
 
+	bool compiled() const
+	{
+		return m_request != nullptr;
+	}
+
 private:
 	struct InMsg
 	{

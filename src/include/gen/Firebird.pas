@@ -5775,6 +5775,7 @@ const
 	 isc_no_user_att_while_restore = 335545318;
 	 isc_update_overwrite = 335545325;
 	 isc_temp_space_invalid_pos = 335545336;
+	 isc_stack_size_limit = 335545348;
 	 isc_gfix_db_name = 335740929;
 	 isc_gfix_invalid_sw = 335740930;
 	 isc_gfix_incmp_sw = 335740932;
@@ -6262,6 +6263,7 @@ const
 	 isc_nbackup_keep_hist_missed = 337117271;
 	 isc_nbackup_second_keep_switch = 337117272;
 	 isc_nbackup_miss_backup_file = 337117274;
+	 isc_nbackup_direct_io_not_supported = 337117275;
 	 isc_trace_conflict_acts = 337182750;
 	 isc_trace_act_notfound = 337182751;
 	 isc_trace_switch_once = 337182752;

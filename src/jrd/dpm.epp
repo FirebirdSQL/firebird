@@ -947,6 +947,9 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 		CCH_precedence(tdbb, &pwindow, window->win_page);
 		CCH_MARK(tdbb, &pwindow);
 
+		if (!PPG_DP_BIT_TEST(bits, slot, ppg_dp_secondary | ppg_dp_empty))
+			relPages->decDataPages();
+
 		PPG_DP_BIT_SET(bits, slot, ppg_dp_empty);
 		PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_full);
 
@@ -972,8 +975,12 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 
 	const ULONG dpSequence = ppage->ppg_sequence * dbb->dbb_dp_per_pp;
 	s = extent ? firstSlot : slot;
+	ULONG removedPages = 0;
 	for (i = 0; i < pages.getCount(); i++, s++)
 	{
+		if (!PPG_DP_BIT_TEST(bits, s, ppg_dp_secondary | ppg_dp_empty))
+			removedPages++;
+
 		ppage->ppg_page[s] = 0;
 
 		if (relPages->rel_last_free_pri_dp == pages[i])
@@ -985,8 +992,7 @@ void DPM_delete( thread_db* tdbb, record_param* rpb, ULONG prior_page)
 		relPages->setDPNumber(dpSequence + s, 0);
 	}
 
-	if (relPages->rel_data_pages)
-		relPages->rel_data_pages -= pages.getCount();
+	relPages->decDataPages(removedPages);
 
 	const ULONG* ptr;
 	for (ptr = &ppage->ppg_page[ppage->ppg_count]; ptr > ppage->ppg_page; --ptr)
@@ -3118,14 +3124,13 @@ static void extend_relation(thread_db* tdbb, jrd_rel* relation, WIN* window, con
 	{
 		relPages->rel_pri_data_space = pp_sequence;
 		relPages->rel_sec_data_space = MIN(pp_sequence, relPages->rel_sec_data_space);
+		relPages->incDataPages();
 	}
 	else
 	{
 		relPages->rel_sec_data_space = pp_sequence;
 		relPages->rel_pri_data_space = MIN(pp_sequence, relPages->rel_pri_data_space);
 	}
-
-	relPages->rel_data_pages += cntAlloc;
 
 	*window = pp_window;
 	CCH_HANDOFF(tdbb, window, ppage->ppg_page[slot], LCK_write, pag_data);
@@ -3557,6 +3562,7 @@ static rhd* locate_space(thread_db* tdbb,
 				if (type == DPM_primary)
 				{
 					PPG_DP_BIT_CLEAR(bits, slot, ppg_dp_secondary);
+					relPages->incDataPages();
 
 					// When restoring, mark slot as swept, data page will be marked by our caller
 					if (swept_at_restore(tdbb, relation))
@@ -3739,6 +3745,9 @@ static void mark_full(thread_db* tdbb, record_param* rpb)
 		return;
 	}
 
+	const bool wasPrimary = !bit_scnd_set && !bit_empty_set;
+	const bool isPrimary = !(flags & dpg_secondary) && !dpEmpty;
+
 	CCH_precedence(tdbb, &pp_window, rpb->getWindow(tdbb).win_page);
 	CCH_MARK(tdbb, &pp_window);
 
@@ -3797,6 +3806,14 @@ static void mark_full(thread_db* tdbb, record_param* rpb)
 	}
 	else
 		*byte &= ~bit;
+
+	if (isPrimary != wasPrimary)
+	{
+		if (isPrimary)
+			relPages->incDataPages();
+		else
+			relPages->decDataPages();
+	}
 
 	CCH_RELEASE(tdbb, &pp_window);
 }

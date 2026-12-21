@@ -7357,8 +7357,8 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 		const auto innerNumber = pair.first;
 		const auto outerNumber = pair.second;
 
-		auto& outerVariables = *csb->mainCsb->csb_variables;
-		if (outerNumber >= outerVariables.count() || !outerVariables[outerNumber])
+		auto* outerVariables = csb->mainCsb->csb_variables;
+		if (!outerVariables || outerNumber >= outerVariables->count() || !(*outerVariables)[outerNumber])
 		{
 			fb_assert(false);
 			status_exception::raise(Arg::Gds(isc_random) <<
@@ -7375,7 +7375,7 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 				"Invalid blr_outer_map_variable: inner variable already exist");
 		}
 
-		innerVariables[innerNumber] = outerVariables[outerNumber];
+		innerVariables[innerNumber] = (*outerVariables)[outerNumber];
 	}
 
 	return this;
@@ -8588,7 +8588,7 @@ SetGeneratorNode* SetGeneratorNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	doPass1(tdbb, csb, value.getAddress());
 
 	CMP_post_access(tdbb, csb, generator.secName, 0,
-					SCL_usage, obj_generators, generator.name);
+					SCL_alter, obj_generators, generator.name);
 
 	return this;
 }
@@ -11009,7 +11009,9 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 	if (!relation)
 		return;
 
-	Nullable<IdentityType> identityType;
+	// A table may have more than one identity column, so track what was found in all assignments.
+	bool hasIdentity = false;
+	bool hasAlwaysIdentity = false;
 
 	for (FB_SIZE_T i = compoundNode->statements.getCount(); i--; )
 	{
@@ -11023,18 +11025,25 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 
 		if (assignToField)
 		{
+			// Walk from the target relation down to the base table field for each assignment.
+			jrd_rel* fieldRelation = relation;
 			int fieldId = assignToField->fieldId;
 			jrd_fld* fld;
 
 			while (true)
 			{
 				if (assignToField->fieldStream == stream &&
-					(fld = MET_get_field(relation, fieldId)))
+					(fld = MET_get_field(fieldRelation, fieldId)))
 				{
 					if (insertOverride && fld->fld_identity_type.specified)
 					{
 						if (insertOverride->specified || !nodeIs<DefaultNode>(assignFrom))
-							identityType = fld->fld_identity_type;
+						{
+							hasIdentity = true;
+
+							if (fld->fld_identity_type == IDENT_TYPE_ALWAYS)
+								hasAlwaysIdentity = true;
+						}
 
 						if (*insertOverride == OverrideClause::USER_VALUE)
 						{
@@ -11048,15 +11057,15 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 						if (nodeIs<DefaultNode>(assignFrom))
 							compoundNode->statements.remove(i);
 					}
-					else if (relation->rel_view_rse && fld->fld_source_rel_field.first.hasData())
+					else if (fieldRelation->rel_view_rse && fld->fld_source_rel_field.first.hasData())
 					{
-						relation = MET_lookup_relation(tdbb, fld->fld_source_rel_field.first);
+						fieldRelation = MET_lookup_relation(tdbb, fld->fld_source_rel_field.first);
 
-						fb_assert(relation);
-						if (!relation)
-							return;
+						fb_assert(fieldRelation);
+						if (!fieldRelation)
+							break;
 
-						if ((fieldId = MET_lookup_field(tdbb, relation, fld->fld_source_rel_field.second)) >= 0)
+						if ((fieldId = MET_lookup_field(tdbb, fieldRelation, fld->fld_source_rel_field.second)) >= 0)
 							continue;
 					}
 				}
@@ -11071,15 +11080,15 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 
 	if (insertOverride->specified)
 	{
-		if (!identityType.specified)
+		if (!hasIdentity)
 			ERR_post(Arg::Gds(isc_overriding_without_identity) << relation->rel_name);
 
-		if (identityType == IDENT_TYPE_BY_DEFAULT && *insertOverride == OverrideClause::SYSTEM_VALUE)
+		if (!hasAlwaysIdentity && *insertOverride == OverrideClause::SYSTEM_VALUE)
 			ERR_post(Arg::Gds(isc_overriding_system_invalid) << relation->rel_name);
 	}
 	else
 	{
-		if (identityType == IDENT_TYPE_ALWAYS)
+		if (hasAlwaysIdentity)
 			ERR_post(Arg::Gds(isc_overriding_missing) << relation->rel_name);
 	}
 }

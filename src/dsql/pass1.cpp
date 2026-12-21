@@ -616,12 +616,15 @@ void PASS1_ambiguity_check(DsqlCompilerScratch* dsqlScratch,
 	TEXT* b = buffer;
 	TEXT* p = NULL;
 
+	constexpr USHORT MAX_PREFIX_LENGTH = 30; // Currently it is "derived table ". But play safe and use a little bit larger length
+	constexpr USHORT MAX_MESSAGE_LENGTH = METADATA_IDENTIFIER_CHAR_LEN + MAX_PREFIX_LENGTH;
+
 	for (DsqlContextStack::const_iterator stack(ambiguous_contexts); stack.hasData(); ++stack)
 	{
 		const dsql_ctx* context = stack.object();
 		const dsql_rel* relation = context->ctx_relation;
 		const dsql_prc* procedure = context->ctx_procedure;
-		if (strlen(b) > (sizeof(buffer) - 50))
+		if (strlen(b) + MAX_MESSAGE_LENGTH > sizeof(buffer)) // Make sure it it enough space for a message
 		{
 			// Buffer full
 			break;
@@ -1766,6 +1769,8 @@ static string pass1_alias_concat(const string& input1, const string& input2)
 static RseNode* pass1_rse(DsqlCompilerScratch* dsqlScratch, RecordSourceNode* input,
 	ValueListNode* order, RowsClause* rows, bool updateLock, bool skipLocked, USHORT flags)
 {
+	fb_utils::checkThreadStackDepth();
+
 	string save_alias;
 	RseNode* rseNode = nodeAs<RseNode>(input);
 	const bool isRecursive = rseNode && (rseNode->dsqlFlags & RecordSourceNode::DFLAG_RECURSIVE);
