@@ -483,36 +483,45 @@ void DsqlCompilerScratch::putLocalVariableInit(dsql_var* variable, const Declare
 	}
 }
 
-// Put maps in subroutines for outer variables/parameters usage.
+// Put maps in subroutines for outer objects usage.
+// It may be called more than once, putting only the maps not already put. That is used before
+// the local declarations, as the maps must be known before the nodes referencing them.
 void DsqlCompilerScratch::putOuterMaps()
 {
-	if (outerMessagesMap.isEmpty() && outerVarsMap.isEmpty() && outerLocalTablesMap.isEmpty())
-		return;
+	bool started = false;
 
-	appendUChar(blr_outer_map);
-
-	for (auto& [inner, outer] : outerVarsMap)
+	const auto putMaps = [&](UCHAR subCode, const NonPooledMap<USHORT, USHORT>& map)
 	{
-		appendUChar(blr_outer_map_variable);
-		appendUShort(inner);
-		appendUShort(outer);
-	}
+		for (const auto& [outer, inner] : map)
+		{
+			const ULONG key = (ULONG(subCode) << 16) | outer;
+			FB_SIZE_T pos;
 
-	for (auto& [inner, outer] : outerMessagesMap)
-	{
-		appendUChar(blr_outer_map_message);
-		appendUShort(inner);
-		appendUShort(outer);
-	}
+			if (emittedOuterMaps.find(key, pos))
+				continue;
 
-	for (auto& [outer, inner] : outerLocalTablesMap)
-	{
-		appendUChar(blr_outer_map_local_table);
-		appendUShort(outer);
-		appendUShort(inner);
-	}
+			emittedOuterMaps.insert(pos, key);
 
-	appendUChar(blr_end);
+			if (!started)
+			{
+				appendUChar(blr_outer_map);
+				started = true;
+			}
+
+			appendUChar(subCode);
+			appendUShort(outer);
+			appendUShort(inner);
+		}
+	};
+
+	putMaps(blr_outer_map_context, outerContextsMap);
+	putMaps(blr_outer_map_variable, outerVarsMap);
+	putMaps(blr_outer_map_message, outerMessagesMap);
+	putMaps(blr_outer_map_local_table, outerLocalTablesMap);
+	putMaps(blr_outer_map_cursor, outerCursorsMap);
+
+	if (started)
+		appendUChar(blr_end);
 }
 
 // Make a variable.
@@ -588,6 +597,89 @@ USHORT DsqlCompilerScratch::getOuterLocalTableNumber(USHORT tableNumber)
 	outerLocalTablesMap.put(tableNumber, innerNumber);
 
 	return innerNumber;
+}
+
+DeclareCursorNode* DsqlCompilerScratch::getCursor(const MetaName& name, USHORT mask) const
+{
+	for (const auto cursor : cursors)
+	{
+		if (cursor->dsqlName == name && (cursor->dsqlCursorType & mask))
+			return cursor;
+	}
+
+	return nullptr;
+}
+
+USHORT DsqlCompilerScratch::getOuterCursorNumber(USHORT outerNumber)
+{
+	if (const auto innerNumber = outerCursorsMap.get(outerNumber))
+		return *innerNumber;
+
+	const auto innerNumber = cursorNumber++;
+	outerCursorsMap.put(outerNumber, innerNumber);
+
+	return innerNumber;
+}
+
+// Map a context of the main routine to an inner one, to be used in the sub-routine.
+void DsqlCompilerScratch::putOuterContext(USHORT outerNumber)
+{
+	if (!outerContextsMap.exist(outerNumber))
+		outerContextsMap.put(outerNumber, contextNumber++);
+}
+
+// Map a variable or parameter of the main routine to be used in the sub-routine.
+void DsqlCompilerScratch::putOuterVariable(dsql_var* variable)
+{
+	fb_assert(mainScratch);
+
+	const bool isExecBlock = mainScratch->flags & DsqlCompilerScratch::FLAG_EXEC_BLOCK;
+
+	if (variable->type == dsql_var::TYPE_INPUT && !isExecBlock)
+	{
+		if (!outerMessagesMap.exist(variable->msgNumber))
+		{
+			// 0 = input, 1 = output. Start outer messages with 2.
+			outerMessagesMap.put(variable->msgNumber, static_cast<USHORT>(2 + outerMessagesMap.count()));
+		}
+	}
+	else
+	{
+		if (!outerVarsMap.exist(variable->number))
+			outerVarsMap.put(variable->number, reserveVarNumber());
+	}
+}
+
+// Get the context number to be generated in BLR.
+// When generating a main routine node in a sub-routine, the cursor contexts and the contexts
+// of the main routine itself (NEW/OLD in triggers) are mapped by blr_outer_map_context and the
+// others (declared by the node itself) are renumbered.
+USHORT DsqlCompilerScratch::remapContext(USHORT number)
+{
+	if (!outerContextsRemap)
+		return number;
+
+	if (const auto inner = outerContextsMap.get(number))
+		return *inner;
+
+	if (const auto inner = outerLocalContextsMap.get(number))
+		return *inner;
+
+	fb_assert(mainScratch);
+
+	for (DsqlContextStack::const_iterator i(*mainScratch->context); i.hasData(); ++i)
+	{
+		if (i.object()->ctx_context == number)
+		{
+			putOuterContext(number);
+			return *outerContextsMap.get(number);
+		}
+	}
+
+	const USHORT inner = contextNumber++;
+	outerLocalContextsMap.put(number, inner);
+
+	return inner;
 }
 
 void DsqlCompilerScratch::putLocalTable(DeclareLocalTableNode* table)
@@ -759,6 +851,9 @@ void DsqlCompilerScratch::compileAggregateFunction(Array<NestConst<ParameterClau
 	if (localDeclList)
 	{
 		localDeclList = localDeclList->dsqlPass(this);
+
+		// Outer objects used in the declarations should be mapped before them.
+		putOuterMaps();
 		localDeclList->genBlr(this);
 	}
 
