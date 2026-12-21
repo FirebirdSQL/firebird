@@ -1577,6 +1577,24 @@ static bool getMappedFileName(void* addr, PathName& mappedName)
 }
 
 
+// Compare the NT names of the mapped view and the file we opened. Windows
+// can return both names even when DOS-device enumeration is unavailable.
+static bool mappedFileMatchesHandle(void* address, HANDLE fileHandle)
+{
+	WCHAR expected[MAXPATHLEN + 1];
+	const DWORD expectedLength = GetFinalPathNameByHandleW(
+		fileHandle, expected, MAXPATHLEN + 1, VOLUME_NAME_NT);
+	if (!expectedLength || expectedLength >= MAXPATHLEN + 1)
+		return false;
+
+	WCHAR mapped[MAXPATHLEN + 1];
+	const DWORD mappedLength = GetMappedFileNameW(
+		GetCurrentProcess(), address, mapped, MAXPATHLEN + 1);
+	return mappedLength == expectedLength &&
+		memcmp(expected, mapped, expectedLength * sizeof(WCHAR)) == 0;
+}
+
+
 void SharedMemoryBase::internalUnmap()
 {
 	if (!UnmapViewOfFile(sh_mem_header))
@@ -1907,7 +1925,8 @@ SharedMemoryBase::SharedMemoryBase(const TEXT* filename, ULONG length, IpcObject
 	}
 
 	PathName mappedName;
-	if (!getMappedFileName(address, mappedName) || mappedName != expanded_filename)
+	if ((!getMappedFileName(address, mappedName) || mappedName != expanded_filename) &&
+		!mappedFileMatchesHandle(address, file_handle))
 	{
 		UnmapViewOfFile(address);
 		CloseHandle(file_obj);
