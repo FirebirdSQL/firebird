@@ -8086,6 +8086,24 @@ const StmtNode* LoopNode::execute(thread_db* /*tdbb*/, Request* request, ExeStat
 
 StmtNode* MergeNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
+	// Clauses of the same kind are evaluated in order and the first qualifying one is used,
+	// so any clause after an unconditional one is unreachable.
+	const auto checkUnreachable = [](const auto& clauses, const char* kind)
+	{
+		for (FB_SIZE_T i = 0; i + 1 < clauses.getCount(); ++i)
+		{
+			if (!clauses[i].condition)
+			{
+				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+						  Arg::Gds(isc_dsql_merge_unreachable_when) << kind);
+			}
+		}
+	};
+
+	checkUnreachable(whenMatched, "MATCHED");
+	checkUnreachable(whenNotMatchedByTarget, "NOT MATCHED BY TARGET");
+	checkUnreachable(whenNotMatchedBySource, "NOT MATCHED BY SOURCE");
+
 	auto& pool = dsqlScratch->getPool();
 
 	RecordSourceNode* source = usingClause;		// USING

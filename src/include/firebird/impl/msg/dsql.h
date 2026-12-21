@@ -43,3 +43,4 @@ FB_IMPL_MSG(DSQL, 43, dsql_using_statement_must_contain_clause, -104, "42", "000
 FB_IMPL_MSG(DSQL, 44, dsql_mixed_named_positional_params, -104, "42", "000", "Named and positional parameters cannot be mixed")
 FB_IMPL_MSG(DSQL, 45, dsql_param_datatype_unknown, -804, "HY", "004", "Cannot determine the data type of parameter @1")
 FB_IMPL_MSG(DSQL, 46, dsql_named_param_output_conflict, -104, "42", "000", "Named parameter @1 cannot be used more than once as CALL output argument or also as input")
+FB_IMPL_MSG(DSQL, 47, dsql_merge_unreachable_when, -104, "42", "000", "Unreachable WHEN @1 clause specified after unconditional WHEN @1 clause in MERGE")

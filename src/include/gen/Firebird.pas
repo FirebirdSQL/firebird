@@ -6175,6 +6175,7 @@ const
 	 isc_dsql_mixed_named_positional_params = 336003116;
 	 isc_dsql_param_datatype_unknown = 336003117;
 	 isc_dsql_named_param_output_conflict = 336003118;
+	 isc_dsql_merge_unreachable_when = 336003119;
 	 isc_dyn_filter_not_found = 336068645;
 	 isc_dyn_func_not_found = 336068649;
 	 isc_dyn_index_not_found = 336068656;
