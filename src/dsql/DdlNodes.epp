@@ -11327,7 +11327,23 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 							field->subType = desc.dsc_sub_type;
 					}
 
-					field->resolve(dsqlScratch, true);
+					// Another clause of this statement may have renamed the column or left an
+					// unresolved copy of it in relation->rel_fields, so use what is stored.
+					// A column without a charset gets the default one, as a new column does.
+					dsql_fld storedField(dsqlScratch->getPool());
+					const bool hasCharSet = !FLD.RDB$CHARACTER_SET_ID.NULL;
+
+					if (hasCharSet)
+					{
+						storedField.charSetId = CSetId(FLD.RDB$CHARACTER_SET_ID);
+
+						if (!RFR.RDB$COLLATION_ID.NULL)
+							storedField.collationId = CollId(RFR.RDB$COLLATION_ID);
+						else if (!FLD.RDB$COLLATION_ID.NULL)
+							storedField.collationId = CollId(FLD.RDB$COLLATION_ID);
+					}
+
+					field->resolve(dsqlScratch, hasCharSet ? &storedField : nullptr);
 
 					if (wasInternalDomain)	// Case b1: Internal domain -> internal domain.
 					{
