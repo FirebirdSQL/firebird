@@ -383,11 +383,18 @@ void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, co
 	}
 	else if (const auto comparativeNode = nodeAs<ComparativeBoolNode>(boolean))
 	{
+		const auto isNotOp = isNotBoolNode && (comparativeNode->blrOp != blr_equiv);
+		if (isNotOp)
+			appendFilterValue(" not ", conjunctSql);
+		appendFilterValue("(", conjunctSql);
+
 		processArgument(tdbb, conjunctSql, comparativeNode->arg1, isNotBoolNode);
 		processOperation(tdbb, conjunctSql, comparativeNode->blrOp, isNotBoolNode);
 		processArgument(tdbb, conjunctSql, comparativeNode->arg2, isNotBoolNode);
 		if (comparativeNode->arg3)
 			processOptionalArgument(tdbb, conjunctSql, comparativeNode->arg3, comparativeNode->blrOp, isNotBoolNode);
+
+		appendFilterValue(")", conjunctSql);
 	}
 	else if (const auto missingBoolNode = nodeAs<MissingBoolNode>(boolean))
 	{
@@ -519,9 +526,6 @@ void ForeignTableScan::processOperation(thread_db* /*tdbb*/, string& conjunctSql
 	const bool isNotBoolNode) const
 {
 	conjunctSql.append(" ");
-
-	if (isNotBoolNode && op != blr_equiv)
-		conjunctSql.append(" is not ");
 
 	switch (op)
 	{
