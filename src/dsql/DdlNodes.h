@@ -33,6 +33,7 @@
 #include "../dsql/Nodes.h"
 #include "../dsql/ExprNodes.h"
 #include "../dsql/NodePrinter.h"
+#include "../common/StatusArg.h"
 #include "../common/classes/array.h"
 #include "../common/classes/ByteChunk.h"
 #include "../common/classes/TriState.h"
@@ -57,6 +58,10 @@ class CreateIndexNode;
 class ValueListNode;
 class SecDbContext;
 class ModifyIndexList;
+
+void checkDefaultValue(thread_db* tdbb, jrd_tra* transaction, const MetaName& schema,
+	const BlrDebugWriter::BlrData& blr, const dsc* fieldDesc,
+	const Firebird::Arg::StatusVector& error);
 
 class BoolSourceClause : public Printable
 {
@@ -1703,11 +1708,15 @@ protected:
 		return "RelationNode";
 	}
 
+	using DeferredDefaults = Firebird::FullPooledMap<MetaName, BlrDebugWriter::BlrData>;
+
 	void defineField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, jrd_tra* transaction,
 		AddColumnClause* clause, SSHORT position,
-		const Firebird::ObjectsArray<MetaName>* pkcols);
+		const Firebird::ObjectsArray<MetaName>* pkcols, DeferredDefaults* defaults = nullptr);
 	bool defineDefault(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
 		ValueSourceClause* clause, Firebird::string& source, BlrDebugWriter::BlrData& value);
+	void checkFieldDefault(thread_db* tdbb, jrd_tra* transaction, const MetaName& fieldName,
+		const BlrDebugWriter::BlrData& value, const dsc& fieldDesc) const;
 	void makeConstraint(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, jrd_tra* transaction,
 		AddConstraintClause* clause, Firebird::ObjectsArray<CreateDropConstraint>& constraints,
 		bool* notNull = NULL);
@@ -1861,7 +1870,8 @@ protected:
 
 private:
 	void modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, jrd_tra* transaction,
-		AlterColTypeClause* clause);
+		AlterColTypeClause* clause, DeferredDefaults& defaults);
+	void checkDeferredDefaults(thread_db* tdbb, jrd_tra* transaction, const DeferredDefaults& defaults) const;
 	void alterLocalTempTable(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, jrd_tra* transaction);
 };
 

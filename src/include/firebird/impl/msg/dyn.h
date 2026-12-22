@@ -326,3 +326,7 @@ FB_IMPL_MSG(DYN, 333, dyn_cant_set_ts_table, -901, "42", "000", "Cannot set tabl
 FB_IMPL_MSG(DYN, 334, dyn_cant_set_ts_index, -901, "42", "000", "Cannot set tablespace for temporary index @1")
 FB_IMPL_MSG(DYN, 335, dyn_dup_tablespace, -901, "42", "000", "Tablespace @1 already exists")
 FB_IMPL_MSG(DYN, 336, dyn_cannot_mod_sys_ts, -901, "42", "000", "Cannot ALTER or DROP system tablespace @1")
+FB_IMPL_MSG(DYN, 337, dyn_invalid_default_value, -204, "42", "000", "Invalid DEFAULT value for column @1 of table @2")
+FB_IMPL_MSG(DYN, 338, dyn_invalid_domain_default_value, -204, "42", "000", "Invalid DEFAULT value for domain @1")
+FB_IMPL_MSG(DYN, 339, dyn_invalid_param_default_value, -204, "42", "000", "Invalid DEFAULT value for parameter @1 of @2")
+FB_IMPL_MSG(DYN, 340, dyn_invalid_var_default_value, -204, "42", "000", "Invalid DEFAULT value for variable @1")
