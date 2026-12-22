@@ -435,8 +435,9 @@ const UCHAR CNCT_client_crypt		= 11;	// Client encryption level (DISABLED/ENABLE
 const UCHAR CNCT_wirecrypt_version	= 12;	// Supported by client version of wirecrypt handshake
 
 // Wirecrypt handshake protocol versions
-const signed char WIRECRYPT_VERSION1	= 1;	// Initially released
-const signed char WIRECRYPT_VERSION2	= 2;	// Dual keys derivation
+const signed char WIRECRYPT_VERSION1		= 1;	// Initially released
+const signed char WIRECRYPT_VERSION2		= 2;	// Dual keys derivation
+const signed char CURRENT_WIRECRYPT_VERSION	= WIRECRYPT_VERSION2;
 
 // Accept Block (Server response to connect block)
 

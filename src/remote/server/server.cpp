@@ -1931,7 +1931,7 @@ bool wireEncryption(rem_port* port, ClumpletReader& id)
 	}
 
 	if (id.find(CNCT_wirecrypt_version))
-		port->port_wirecrypt_version = id.getInt();
+		port->port_wirecrypt_version = MIN(id.getInt(), CURRENT_WIRECRYPT_VERSION);
 
 	int clientCrypt = id.find(CNCT_client_crypt) ? id.getInt() : WIRE_CRYPT_ENABLED;
 	switch(clientCrypt)
@@ -6720,7 +6720,10 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 		if (port_wirecrypt_version >= WIRECRYPT_VERSION2)
 			key->makeDual(true);
 		if (getPortConfig()->getDualWireKeys() && !key->isDual())
-			(Arg::Gds(isc_random) << "Use of dual wire encryption key is required").raise();
+		{
+			(Arg::Gds(isc_wirecrypt_incompatible) << Arg::Gds(isc_random) <<
+				"Use of dual wire encryption key is required").raise();
+		}
 
 		// Initialize crypt key
 		cp.plugin()->setKey(&st, key);

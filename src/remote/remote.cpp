@@ -1314,13 +1314,14 @@ void rem_port::checkResponse(IStatus* warning, PACKET* packet, bool checkKeys, C
 		int wcLevel = (*cBlock->getConfig())->getWireCrypt(WC_CLIENT);
 		if (wcLevel == WIRE_CRYPT_REQUIRED)
 		{
-			(Arg::Gds(isc_random) << "Server does not support required wire encryption").raise();
+			(Arg::Gds(pktErr) << Arg::Gds(isc_random) <<
+				"Server does not support required wire encryption").raise();
 		}
 
 		if (wcLevel != WIRE_CRYPT_DISABLED && (*cBlock->getConfig())->getDualWireKeys() &&
 			port_wirecrypt_version < WIRECRYPT_VERSION2)
 		{
-			(Arg::Gds(isc_random) <<
+			(Arg::Gds(pktErr) << Arg::Gds(isc_random) <<
 				"Server does not support derivation of wire encryption keys to dual form").raise();
 		}
 	}
@@ -1377,7 +1378,7 @@ void rem_port::addServerKeys(const CSTRING* passedStr)
 			}
 			break;
 		case TAG_WIRECRYPT_VERSION:
-			port_wirecrypt_version = newKeys.getInt();
+			port_wirecrypt_version = MIN(newKeys.getInt(), CURRENT_WIRECRYPT_VERSION);
 			break;
 		}
 	}
