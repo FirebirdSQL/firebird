@@ -103,7 +103,7 @@ static void cleanupRpb(thread_db* tdbb, record_param* rpb);
 static void forceWriteLock(thread_db* tdbb, record_param* rpb, jrd_tra* transaction);
 static Triggers& getStoreTriggers(jrd_rel* relation);
 static bool hasUserStoreTriggers(jrd_rel* relation);
-static jrd_fld* getIdentityField(thread_db* tdbb, jrd_rel* relation, USHORT fieldId);
+static jrd_fld* getBaseField(thread_db* tdbb, jrd_rel* relation, USHORT fieldId);
 static void makeValidation(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
 	Array<ValidateInfo>& validations);
 static StmtNode* pass1ExpandView(thread_db* tdbb, CompilerScratch* csb, StreamType orgStream,
@@ -10569,9 +10569,10 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 			viewNode->statement2 = node->statement2;
 			node->statement2 = nullptr;
 
-			// Generate in the view the values of the identity fields not assigned in it, so the
-			// check option is verified with the same values passed to the underlying relation.
-			// When the view exposes the same identity field more than once, a single value is
+			// Generate in the view the values of the identity fields and fields with default not
+			// assigned in it, so the check option is verified with the same values passed to the
+			// underlying relation.
+			// When the view exposes the same base field more than once, a single value is
 			// generated for it, and its non-assigned view fields receive the value of the one
 			// that is assigned (the last one, as it's what the underlying relation receives)
 			// or generated.
@@ -10584,19 +10585,19 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 				jrd_rel* const newRelation = csb->csb_rpt[newStream].csb_relation(tdbb);
 				SortedArray<USHORT> newAssignedFields;
 
-				// Identity fields and the view fields from which they receive their values.
+				// Base fields and the view fields from which they receive their values.
 				struct ValueSource
 				{
-					const jrd_fld* identityField;
+					const jrd_fld* baseField;
 					USHORT viewFieldId;
 				};
 
 				HalfStaticArray<ValueSource, 16> valueSources;
 
-				const auto findValueSource = [&](const jrd_fld* identityField) -> ValueSource* {
+				const auto findValueSource = [&](const jrd_fld* baseField) -> ValueSource* {
 					for (auto& valueSource : valueSources)
 					{
-						if (valueSource.identityField == identityField)
+						if (valueSource.baseField == baseField)
 							return &valueSource;
 					}
 
@@ -10612,12 +10613,12 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 
 					if (assignedFields->exist(assignFromField->fieldId))
 					{
-						if (const auto identityField = getIdentityField(tdbb, newRelation, assignToField->fieldId))
+						if (const auto baseField = getBaseField(tdbb, newRelation, assignToField->fieldId))
 						{
-							if (const auto valueSource = findValueSource(identityField))
+							if (const auto valueSource = findValueSource(baseField))
 								valueSource->viewFieldId = assignFromField->fieldId;
 							else
-								valueSources.add({identityField, assignFromField->fieldId});
+								valueSources.add({baseField, assignFromField->fieldId});
 						}
 					}
 				}
@@ -10630,22 +10631,27 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 
 					if (!assignedFields->exist(assignFromField->fieldId))
 					{
-						if (const auto identityField = getIdentityField(tdbb, newRelation, assignToField->fieldId))
+						if (const auto baseField = getBaseField(tdbb, newRelation, assignToField->fieldId))
 						{
-							const auto identityAssign = FB_NEW_POOL(*tdbb->getDefaultPool()) AssignmentNode(
-								*tdbb->getDefaultPool());
-							identityAssign->asgnTo = PAR_gen_field(tdbb, stream, assignFromField->fieldId);
+							ValueExprNode* value = nullptr;
 
-							if (const auto valueSource = findValueSource(identityField))
-								identityAssign->asgnFrom = PAR_gen_field(tdbb, stream, valueSource->viewFieldId);
-							else
+							if (const auto valueSource = findValueSource(baseField))
+								value = PAR_gen_field(tdbb, stream, valueSource->viewFieldId);
+							else if (baseField->fld_generator_name.object.hasData() || baseField->fld_default_value)
 							{
-								identityAssign->asgnFrom = DefaultNode::createFromField(
-									tdbb, csb, nullptr, identityField);
-								valueSources.add({identityField, assignFromField->fieldId});
+								value = DefaultNode::createFromField(tdbb, csb, nullptr, baseField);
+								valueSources.add({baseField, assignFromField->fieldId});
 							}
 
-							compoundNode->statements.add(identityAssign);
+							if (value)
+							{
+								const auto valueAssign = FB_NEW_POOL(*tdbb->getDefaultPool()) AssignmentNode(
+									*tdbb->getDefaultPool());
+								valueAssign->asgnFrom = value;
+								valueAssign->asgnTo = PAR_gen_field(tdbb, stream, assignFromField->fieldId);
+
+								compoundNode->statements.add(valueAssign);
+							}
 						}
 					}
 
@@ -13936,24 +13942,18 @@ static bool hasUserStoreTriggers(jrd_rel* relation)
 	return false;
 }
 
-// Get the identity column a field of a relation is, or is based on (for views).
-// Like in preprocessAssignments, a view with user-defined insert triggers has no identity columns.
-static jrd_fld* getIdentityField(thread_db* tdbb, jrd_rel* relation, USHORT fieldId)
+// Get the field that receives the value stored in a field of a relation. For views, that's the field
+// of its underlying table, or of the first view with user-defined insert triggers found.
+static jrd_fld* getBaseField(thread_db* tdbb, jrd_rel* relation, USHORT fieldId)
 {
 	while (relation)
 	{
-		if (relation->isView() && hasUserStoreTriggers(relation))
-			return nullptr;
-
 		jrd_fld* const fld = MET_get_field(relation, fieldId);
 
-		if (!fld)
-			return nullptr;
-
-		if (fld->fld_identity_type.has_value())
+		if (!fld || !relation->isView() || hasUserStoreTriggers(relation))
 			return fld;
 
-		if (!relation->isView() || !fld->fld_source_rel_field.first.hasData())
+		if (!fld->fld_source_rel_field.first.hasData())
 			return nullptr;
 
 		relation = MetadataCache::getVersioned<Cached::Relation>(tdbb,
