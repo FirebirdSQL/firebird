@@ -9477,7 +9477,7 @@ const StmtNode* ModifyNode::execute(thread_db* tdbb, Request* request, ExeState*
 			exeState->topNode = NULL;
 			exeState->whichModTrig = ALL_TRIGS;
 		}
-		else
+		else if (retNode == subMod)
 			request->req_operation = Request::req_evaluate;
 	}
 	else
@@ -10743,7 +10743,11 @@ void StoreNode::makeDefaults(thread_db* tdbb, CompilerScratch* csb)
 					const FieldNode* fieldNode = nodeAs<FieldNode>(assign->asgnTo);
 					fb_assert(fieldNode);
 
-					if (fieldNode && fieldNode->fieldStream == stream && fieldNode->fieldId == fieldId)
+					if (fieldNode &&
+						(fieldNode->fieldStream == stream ?
+							fieldNode->fieldId == fieldId :
+							getBaseField(tdbb, csb->csb_rpt[fieldNode->fieldStream].csb_relation(tdbb),
+								fieldNode->fieldId) == *ptr1))
 					{
 						inList = true;
 						break;
@@ -10825,7 +10829,7 @@ const StmtNode* StoreNode::execute(thread_db* tdbb, Request* request, ExeState* 
 			exeState->topNode = NULL;
 			exeState->whichStoTrig = ALL_TRIGS;
 		}
-		else
+		else if (retNode == subStore)
 			request->req_operation = Request::req_evaluate;
 	}
 	else
