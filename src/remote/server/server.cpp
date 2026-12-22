@@ -699,6 +699,7 @@ public:
 
 		if (authPort->port_srv_auth_block->authCompleted())
 		{
+			authPort->port_auth_started = 0;
 			accept(send, &authPort->port_srv_auth_block->authBlockWriter);
 			return true;
 		}
@@ -760,6 +761,7 @@ public:
 				loginSuccess(userName, authPort->getRemoteId());
 				authServer = NULL;
 				authPort->port_srv_auth_block->authCompleted(true);
+				authPort->port_auth_started = 0;
 				accept(send, &authPort->port_srv_auth_block->authBlockWriter);
 				return true;
 
