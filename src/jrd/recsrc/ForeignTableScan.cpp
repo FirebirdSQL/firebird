@@ -458,14 +458,19 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 		const dsc* desc = &literalNode->litDesc;
 		string value;
 
-		getDescString(tdbb, desc, value, getServerCharset(tdbb));
-		if (desc->isNumeric())
-			appendFilterValue(value, conjunctSql);
+		if (desc->isNull())
+			appendFilterValue("null", conjunctSql);
 		else
 		{
-			appendFilterValue("'", conjunctSql);
-			appendFilterValue(escapeValue(value), conjunctSql);
-			appendFilterValue("'", conjunctSql);
+			getDescString(tdbb, desc, value, getServerCharset(tdbb));
+			if (desc->isNumeric())
+				appendFilterValue(value, conjunctSql);
+			else
+			{
+				appendFilterValue("'", conjunctSql);
+				appendFilterValue(escapeValue(value), conjunctSql);
+				appendFilterValue("'", conjunctSql);
+			}
 		}
 	}
 	else if (const auto parameterNode = nodeAs<ParameterNode>(node))
@@ -480,10 +485,15 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 
 		desc.dsc_address = message->getBuffer(paramRequest) + (IPTR) desc.dsc_address;
 
-		getDescString(tdbb, &desc, value, getServerCharset(tdbb));
-		appendFilterValue("'", conjunctSql);
-		appendFilterValue(escapeValue(value), conjunctSql);
-		appendFilterValue("'", conjunctSql);
+		if (desc.isNull())
+			appendFilterValue("null", conjunctSql);
+		else
+		{
+			getDescString(tdbb, &desc, value, getServerCharset(tdbb));
+			appendFilterValue("'", conjunctSql);
+			appendFilterValue(escapeValue(value), conjunctSql);
+			appendFilterValue("'", conjunctSql);
+		}
 	}
 	else if (nodeIs<NullNode>(node))
 		appendFilterValue("null", conjunctSql);
@@ -496,10 +506,15 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 		string value;
 		const auto desc = impure->vlu_desc;
 
-		getDescString(tdbb, &desc, value, getServerCharset(tdbb));
-		appendFilterValue("'", conjunctSql);
-		appendFilterValue(escapeValue(value), conjunctSql);
-		appendFilterValue("'", conjunctSql);
+		if (desc.isNull())
+			appendFilterValue("null", conjunctSql);
+		else
+		{
+			getDescString(tdbb, &desc, value, getServerCharset(tdbb));
+			appendFilterValue("'", conjunctSql);
+			appendFilterValue(escapeValue(value), conjunctSql);
+			appendFilterValue("'", conjunctSql);
+		}
 	}
 }
 
