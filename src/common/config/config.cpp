@@ -385,8 +385,7 @@ void Config::checkValues()
 	if (strVal)
 	{
 		NoCaseString wireCrypt(strVal);
-		if (wireCrypt != "DISABLED" && wireCrypt != "ENABLED" &&
-			wireCrypt != "REQUIRED" && wireCrypt != "ASYMMETRIC")
+		if (wireCrypt != "DISABLED" && wireCrypt != "ENABLED" && wireCrypt != "REQUIRED")
 		{
 			// user-provided value is invalid - fail to default
 			values[KEY_WIRE_CRYPT] = defaults[KEY_WIRE_CRYPT];
@@ -720,15 +719,12 @@ int Config::getWireCrypt(WireCryptMode wcMode) const
 			return WIRE_CRYPT_ENABLED;
 		if (wireCrypt == "REQUIRED")
 			return WIRE_CRYPT_REQUIRED;
-		if (wireCrypt == "ASYMMETRIC")
-			return WIRE_CRYPT_ASYMMETRIC;
 
 		// wrong user value, fail to default
 		// should not happens, see checkValues()
 		fb_assert(false);
 	}
 
-	// server default to be changed to WIRE_CRYPT_ASYMMETRIC in the future
 	return wcMode == WC_CLIENT ? WIRE_CRYPT_ENABLED : WIRE_CRYPT_REQUIRED;
 }
 

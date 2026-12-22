@@ -662,7 +662,7 @@ rem_port* INET_analyze(ClntAuthBlock& cBlock,
 
 	// Pick up some user identification information
 	ClumpletWriter user_id(ClumpletReader::UnTagged, 64000);
-	bool asymmCryptRequired = cBlock.extractDataFromPluginTo(user_id);
+	cBlock.extractDataFromPluginTo(user_id);
 
 	string buffer;
 	int eff_gid;
@@ -732,8 +732,6 @@ rem_port* INET_analyze(ClntAuthBlock& cBlock,
 	}
 
 	rem_port* port = inet_try_connect(packet, rdb, file_name, node_name, dpb, config, ref_db_name, af);
-	if (!asymmCryptRequired)
-		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;	// Set here to NO auto asymmetric support
 
 	P_ACPT* accept;
 

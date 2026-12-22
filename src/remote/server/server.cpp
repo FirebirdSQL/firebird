@@ -1930,6 +1930,9 @@ bool wireEncryption(rem_port* port, ClumpletReader& id)
 		return false;
 	}
 
+	if (id.find(CNCT_wirecrypt_version))
+		port->port_wirecrypt_version = id.getInt();
+
 	int clientCrypt = id.find(CNCT_client_crypt) ? id.getInt() : WIRE_CRYPT_ENABLED;
 	switch(clientCrypt)
 	{
@@ -1943,15 +1946,6 @@ bool wireEncryption(rem_port* port, ClumpletReader& id)
 	}
 
 	int serverCrypt = port->getPortConfig()->getWireCrypt(WC_SERVER);
-	if (serverCrypt == WIRE_CRYPT_ASYMMETRIC)
-		serverCrypt = WIRE_CRYPT_REQUIRED;
-	else
-		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;
-
-	bool clientAsymmSupport = id.find(CNCT_asymm_crypt);
-	if (clientAsymmSupport)
-		port->port_crypt_asymmetric = WIRECRYPT_ASYMMETRIC;
-
 	if (wcCompatible[clientCrypt][serverCrypt] == WIRECRYPT_BROKEN)
 	{
 		Arg::Gds(isc_wirecrypt_incompatible).raise();
@@ -2536,11 +2530,6 @@ static void attach_database(rem_port* port, P_OP operation, P_ATCH* attach, PACK
 	WIRECRYPT_DEBUG(fprintf(stderr, "Line encryption %sabled on attach\n", port->port_crypt_complete ? "en" : "dis"));
 	if (port->port_crypt_level == WIRECRYPT_REQUIRED && !port->port_crypt_complete)
 	{
-		if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
-		{
-			(Arg::Gds(isc_random) <<
-				"Client attempted to attach unencrypted but asymmetric wire encryption is required").raise();
-		}
 		Arg::Gds(isc_miss_wirecrypt).raise();
 	}
 
@@ -6447,11 +6436,6 @@ static void attach_service(rem_port* port, P_ATCH* attach, PACKET* sendL)
 	WIRECRYPT_DEBUG(fprintf(stderr, "Line encryption %sabled on attach svc\n", port->port_crypt_complete ? "en" : "dis"));
 	if (port->port_crypt_level == WIRECRYPT_REQUIRED && !port->port_crypt_complete)
 	{
-		if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
-		{
-			(Arg::Gds(isc_random) <<
-				"Client attempted to attach unencrypted but asymmetric wire encryption is required").raise();
-		}
 		Arg::Gds(isc_miss_wirecrypt).raise();
 	}
 
@@ -6732,11 +6716,11 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 			check(&st, isc_wish_list);
 		}
 
-		// Check asymmetric support
-		if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC)
-			key->makeAsymmetric(true);
-		if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED && !key->isAsymmetric())
-			(Arg::Gds(isc_random) << "Asymmetric wire encryption required").raise();
+		// Check dual key derivation support
+		if (port_wirecrypt_version >= WIRECRYPT_VERSION2)
+			key->makeDual(true);
+		if (getPortConfig()->getDualWireKeys() && !key->isDual())
+			(Arg::Gds(isc_random) << "Use of dual wire encryption key is required").raise();
 
 		// Initialize crypt key
 		cp.plugin()->setKey(&st, key);
@@ -6746,7 +6730,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 		port_crypt_plugin = cp.plugin();
 		port_crypt_plugin->addRef();
 		port_crypt_complete = true;
-		port_asymmetric_wire = key->isAsymmetric();
+		port_dual_wire = key->isDual();
 		port_crypt_name = cp.name();
 
 		send_response(sendL, 0, 0, &st, false);
@@ -7763,8 +7747,11 @@ bool SrvAuthBlock::extractNewKeys(CSTRING* to, ULONG flags)
 		for (unsigned n = 0; n < newKeys.getCount(); ++n)
 		{
 			// Skip incompatible keys
-			if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED && !newKeys[n]->isAsymmetric())
+			if (port->getPortConfig()->getDualWireKeys() &&
+				!(newKeys[n]->isDual() || port->port_wirecrypt_version >= WIRECRYPT_VERSION2))
+			{
 				continue;
+			}
 
 			const PathName& t = newKeys[n]->keyName;
 			PathName plugins = knownCryptKeyTypes()[t];
@@ -7772,8 +7759,8 @@ bool SrvAuthBlock::extractNewKeys(CSTRING* to, ULONG flags)
 			{
 				lastExtractedKeys.insertString(TAG_KEY_TYPE, t);
 				lastExtractedKeys.insertString(TAG_KEY_PLUGINS, plugins);
-				if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC)	// i.e. client ready for asymmetric mode
-					lastExtractedKeys.insertInt(TAG_ASYMMETRIC, 1);
+				if (port->port_wirecrypt_version > WIRECRYPT_VERSION1)		// This check is for FB3 compatibility
+					lastExtractedKeys.insertInt(TAG_WIRECRYPT_VERSION, WIRECRYPT_VERSION2);
 
 				if (port->port_protocol < PROTOCOL_VERSION16)
 					continue;

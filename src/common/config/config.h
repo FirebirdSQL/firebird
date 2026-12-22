@@ -81,7 +81,6 @@ extern const char*	GCPolicyCombined;
 const int WIRE_CRYPT_DISABLED = 0;
 const int WIRE_CRYPT_ENABLED = 1;
 const int WIRE_CRYPT_REQUIRED = 2;
-const int WIRE_CRYPT_ASYMMETRIC = 3;
 
 enum WireCryptMode {WC_CLIENT, WC_SERVER};		// Have different defaults
 
@@ -196,6 +195,7 @@ enum ConfigKey
 	KEY_OUTER_JOIN_CONVERSION,
 	KEY_SUBQUERY_CONVERSION,
 	KEY_ALLOW_UPDATE_OVERWRITE,
+	KEY_DUAL_WIRE_KEYS,
 	MAX_CONFIG_KEY		// keep it last
 };
 
@@ -317,7 +317,8 @@ constexpr ConfigEntry entries[MAX_CONFIG_KEY] =
 	{TYPE_BOOLEAN,	"OptimizeForFirstRows",		false,	false},
 	{TYPE_BOOLEAN,	"OuterJoinConversion",		false,	true},
 	{TYPE_BOOLEAN,	"SubQueryConversion",		false,	false},
-	{TYPE_BOOLEAN,	"AllowUpdateOverwrite",		false,	true}
+	{TYPE_BOOLEAN,	"AllowUpdateOverwrite",		false,	true},
+	{TYPE_BOOLEAN,	"WireCryptDualKeyOnly",		false,	false}
 };
 
 
@@ -657,6 +658,8 @@ public:
 	CONFIG_GET_PER_DB_BOOL(getSubQueryConversion, KEY_SUBQUERY_CONVERSION);
 
 	CONFIG_GET_PER_DB_BOOL(getAllowUpdateOverwrite, KEY_ALLOW_UPDATE_OVERWRITE);
+
+	CONFIG_GET_PER_DB_BOOL(getDualWireKeys, KEY_DUAL_WIRE_KEYS);
 };
 
 // Implementation of interface to access master configuration file
