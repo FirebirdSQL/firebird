@@ -1,3 +1,4 @@
+
 -----------------------------------------
 Generic user and system context variables
 -----------------------------------------
@@ -65,6 +66,14 @@ Usage:
                                 |
    WIRE_CRYPT_PLUGIN            | If connection is encrypted - returns name of current plugin,
                                 | otherwise NULL.
+                                |
+   WIRE_TLS                     | TLS status of current connection (Tls in firebird.conf).
+                                | Value is the same as for compression status above.
+                                |
+   WIRE_TLS_SUBJECT             | The client certificate of current TLS connection, when the
+   WIRE_TLS_ISSUER              | server verified one (TlsCaFile, TlsClientCertificate): its
+   WIRE_TLS_SERIAL              | subject and issuer in RFC 2253 form ("CN=ALICE,O=Site") and
+                                | its serial number in hex. NULL without a client certificate.
                                 |
    CLIENT_ADDRESS               | The wire protocol address and port number of remote client
                                 | represented as string. Value is IP address concatenated with

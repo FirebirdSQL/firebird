@@ -210,6 +210,7 @@
   <ItemGroup>
     <ClCompile Include="..\..\..\src\auth\SecureRemotePassword\srp.cpp" />
     <ClCompile Include="..\..\..\src\remote\inet.cpp" />
+    <ClCompile Include="..\..\..\src\remote\tls.cpp" />
     <ClCompile Include="..\..\..\src\remote\merge.cpp" />
     <ClCompile Include="..\..\..\src\remote\os\win32\xnet.cpp" />
     <ClCompile Include="..\..\..\src\remote\parser.cpp" />
@@ -235,4 +236,11 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <!-- Tls: OpenSSL 3 headers (OPENSSL_DIR = an OpenSSL 3 install); not set = built without TLS -->
+  <ItemDefinitionGroup Condition="'$(OPENSSL_DIR)'!=''">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(OPENSSL_DIR)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>HAVE_OPENSSL_SSL_H;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
 </Project>

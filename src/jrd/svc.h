@@ -342,6 +342,7 @@ private:
 
 	Firebird::string	svc_network_protocol;
 	Firebird::string	svc_remote_address;
+	Firebird::string	svc_tls_user;		// Tls: the verified client certificate's Common Name
 	Firebird::string	svc_remote_process;
 	SLONG				svc_remote_pid;
 
@@ -433,6 +434,13 @@ private:
 	bool svc_debug;
 #endif
 };
+
+// Tls, TlsCertificateUser = Match: may this login go ahead? Over TCP the login must be the user its verified client
+// certificate names (the certificate's Common Name: as given, or in upper case). XNET and Unix domain sockets are local
+// IPC and carry no certificate: not checked, as a local login without a network protocol is not. One rule for database
+// and services manager logins. false = refused, with the reason in why.
+bool tlsCertificateUserAllowed(const Firebird::string& login, const Firebird::string& certUser,
+	const Firebird::string& protocol, Firebird::string& why);
 
 } //namespace Jrd
 

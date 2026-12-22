@@ -47,6 +47,7 @@
 #include "../common/ThreadStart.h"
 #include "../jrd/license.h"
 #include "../remote/inet_proto.h"
+#include "../remote/tls.h"
 #include "../remote/merge_proto.h"
 #include "../remote/parse_proto.h"
 #include "../remote/remot_proto.h"
@@ -7957,6 +7958,9 @@ static rem_port* analyze(ClntAuthBlock& cBlock, PathName& attach_name, unsigned 
 
 	cBlock.loadClnt(pb, &parSet);
 	pb.deleteWithTag(parSet.auth_block);
+
+	// Tls: the login being connected, for a client certificate per login (TlsCertificateFile with %u)
+	Tls::setConnectUser(cBlock.getLogin());
 
 	bool needFile = !(flags & ANALYZE_EMP_NAME);
 	const PathName save_attach_name(attach_name);

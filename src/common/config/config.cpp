@@ -29,6 +29,7 @@
 #include "../common/os/fbsyslog.h"
 #include "../common/os/path_utils.h"
 #include "../common/utils_proto.h"
+#include "../yvalve/gds_proto.h"
 #include "../jrd/constants.h"
 #include "firebird/Interface.h"
 #include "../common/db_alias.h"
@@ -36,6 +37,7 @@
 
 #ifdef HAVE_STDLIB_H
 #include <stdlib.h>
+#include <initializer_list>
 #endif
 
 // NS 2014-07-23 FIXME: Rework error handling
@@ -355,6 +357,27 @@ void Config::checkIntForHiBound(ConfigKey key, SINT64 hiBound, bool setDefault)
 		values[key].intVal = setDefault ? defaults[key].intVal : hiBound;
 }
 
+void Config::checkTlsChoice(ConfigKey key, std::initializer_list<const char*> allowed, const char* strictest)
+{
+	fb_assert(entries[key].data_type == TYPE_STRING);
+	const char* const strVal = values[key].strVal;
+	if (!strVal)
+		return;
+	const NoCaseString value(strVal);
+	for (const char* a : allowed)
+	{
+		if (value == a)
+			return;
+	}
+	gds__log("Config: %s = \"%s\" is not a valid value -- %s is used", entries[key].key, strVal, strictest);
+	// a value read from a file is this Config's own copy (loadValues), freed by ~Config: replaced by another copy
+	char* const dst = FB_NEW_POOL(getPool()) char[strlen(strictest) + 1];
+	strcpy(dst, strictest);
+	if (values[key] != defaults[key])
+		delete[] values[key].strVal;
+	values[key].strVal = dst;
+}
+
 void Config::checkValues()
 {
 	checkIntForLoBound(KEY_TEMP_CACHE_LIMIT, 0, true);
@@ -390,6 +413,13 @@ void Config::checkValues()
 			values[KEY_WIRE_CRYPT] = defaults[KEY_WIRE_CRYPT];
 		}
 	}
+
+	// Tls keys: a value that is not one of the allowed ones fails CLOSED -- the strictest setting, with a log line --
+	// never to the default: a mistyped "Tls = Requird" must not leave the server without TLS
+	checkTlsChoice(KEY_TLS, {"DISABLED", "ENABLED", "REQUIRED"}, "Required");
+	checkTlsChoice(KEY_TLS_CLIENT_CERTIFICATE, {"OPTIONAL", "REQUIRED"}, "Required");
+	checkTlsChoice(KEY_TLS_CERTIFICATE_USER, {"ANY", "MATCH"}, "Match");
+	checkTlsChoice(KEY_TLS_MIN_VERSION, {"1.2", "1.3"}, "1.3");
 
 	strVal = values[KEY_SERVER_MODE].strVal;
 	if (strVal && !fb_utils::bootBuild())
@@ -726,6 +756,47 @@ int Config::getWireCrypt(WireCryptMode wcMode) const
 
 	// server default to be changed to WIRE_CRYPT_ASYMMETRIC in the future
 	return wcMode == WC_CLIENT ? WIRE_CRYPT_ENABLED : WIRE_CRYPT_REQUIRED;
+}
+
+int Config::getTls() const
+{
+	DECLARE_PER_DB_KEY(KEY_TLS);
+
+	const char* wt = getStr(key);
+	if (wt)
+	{
+		NoCaseString tlsMode(wt);
+		if (tlsMode == "ENABLED")
+			return TLS_ENABLED;
+		if (tlsMode == "REQUIRED")
+			return TLS_REQUIRED;
+	}
+
+	return TLS_DISABLED;
+}
+
+bool Config::getTlsClientCertificateRequired() const
+{
+	DECLARE_PER_DB_KEY(KEY_TLS_CLIENT_CERTIFICATE);
+
+	const char* v = getStr(key);
+	return v && NoCaseString(v) == "REQUIRED";
+}
+
+bool Config::getTlsCertificateUserMatch() const
+{
+	DECLARE_PER_DB_KEY(KEY_TLS_CERTIFICATE_USER);
+
+	const char* v = getStr(key);
+	return v && NoCaseString(v) == "MATCH";
+}
+
+bool Config::getTlsAllow12() const
+{
+	DECLARE_PER_DB_KEY(KEY_TLS_MIN_VERSION);
+
+	const char* v = getStr(key);
+	return v && strcmp(v, "1.2") == 0;
 }
 
 

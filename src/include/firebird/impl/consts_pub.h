@@ -139,6 +139,13 @@
 #define isc_dpb_blr_request_search_path	 106
 #define isc_dpb_gbak_restore_has_schema	 107
 
+/* the verified client certificate of a TLS connection (Tls). Set by the remote server only -- it removes
+   any a client sends, as it does isc_dpb_address_path. High numbers, clear of the upstream tags. */
+#define isc_dpb_tls_subject			 240
+#define isc_dpb_tls_issuer			 241
+#define isc_dpb_tls_serial			 242
+#define isc_dpb_tls_user			 243
+
 
 /**************************************************/
 /* clumplet tags used inside isc_dpb_address_path */
@@ -198,6 +205,8 @@
 /* possible addr flags */
 #define isc_dpb_addr_flag_conn_compressed	0x01
 #define isc_dpb_addr_flag_conn_encrypted	0x02
+/* the connection runs inside TLS (Tls); a high bit, clear of the upstream flags */
+#define isc_dpb_addr_flag_conn_tls		0x40
 
 /*********************************/
 /* isc_dpb_verify specific flags */
@@ -329,6 +338,11 @@
 #define isc_spb_os_user                   122
 #define isc_spb_config					  123
 #define isc_spb_expected_db				  124
+/* as isc_dpb_tls_* (Tls client certificate; remote server only) */
+#define isc_spb_tls_subject			  240
+#define isc_spb_tls_issuer			  241
+#define isc_spb_tls_serial			  242
+#define isc_spb_tls_user			  243
 
 #define isc_spb_connect_timeout           isc_dpb_connect_timeout
 #define isc_spb_dummy_packet_interval     isc_dpb_dummy_packet_interval
