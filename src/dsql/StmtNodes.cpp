@@ -111,6 +111,8 @@ static StmtNode* pass1ExpandView(thread_db* tdbb, CompilerScratch* csb, StreamTy
 static RelationSourceNode* pass1Update(thread_db* tdbb, CompilerScratch* csb, jrd_rel* relation,
 	const Triggers& triggers, StreamType stream, StreamType updateStream, SecurityClass::flags_t priv,
 	jrd_rel* view, StreamType viewStream, StreamType viewUpdateStream);
+static void pass1Returning(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+	NestConst<StmtNode>& statement);
 static void pass1Validations(thread_db* tdbb, CompilerScratch* csb, Array<ValidateInfo>& validations);
 static ForNode* pass2FindForNode(StmtNode* node, StreamType stream);
 static void postTriggerAccess(CompilerScratch* csb, jrd_rel* ownerRelation,
@@ -9259,9 +9261,7 @@ ModifyNode* ModifyNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	doPass1(tdbb, csb, subMod.getAddress());
 	pass1Validations(tdbb, csb, validations);
 	doPass1(tdbb, csb, mapView.getAddress());
-
-	AutoSetRestore<bool> autoReturningExpr(&csb->csb_returning_expr, true);
-	doPass1(tdbb, csb, statement2.getAddress());
+	pass1Returning(tdbb, csb, newStream, statement2);
 
 	return this;
 }
@@ -9382,6 +9382,10 @@ void ModifyNode::pass1Modify(thread_db* tdbb, CompilerScratch* csb, ModifyNode* 
 			ModifyNode* viewNode = FB_NEW_POOL(*tdbb->getDefaultPool()) ModifyNode(*tdbb->getDefaultPool());
 			viewNode->statement = pass1ExpandView(tdbb, csb, viewStream, newStream, true);
 			viewNode->marks = node->marks & (StmtNode::MARK_POSITIONED | StmtNode::MARK_MERGE);
+
+			// RETURNING should be evaluated only after the underlying relation is modified.
+			viewNode->statement2 = node->statement2;
+			node->statement2 = nullptr;
 
 			node->subMod = viewNode;
 
@@ -10428,12 +10432,7 @@ StoreNode* StoreNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 		makeDefaults(tdbb, csb);
 
 	doPass1(tdbb, csb, statement.getAddress());
-
-	{ // scope
-		AutoSetRestore<bool> autoReturningExpr(&csb->csb_returning_expr, true);
-		doPass1(tdbb, csb, statement2.getAddress());
-	}
-
+	pass1Returning(tdbb, csb, target->getStream(), statement2);
 	doPass1(tdbb, csb, subStore.getAddress());
 	pass1Validations(tdbb, csb, validations);
 
@@ -10565,6 +10564,10 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 			viewNode->target = relSource;
 			viewNode->statement = pass1ExpandView(tdbb, csb, stream, newStream, true);
 			viewNode->internalViewStore = true;
+
+			// RETURNING should be evaluated only after the underlying relation is stored.
+			viewNode->statement2 = node->statement2;
+			node->statement2 = nullptr;
 
 			// Generate in the view the values of the identity fields not assigned in it, so the
 			// check option is verified with the same values passed to the underlying relation.
@@ -13774,6 +13777,39 @@ static RelationSourceNode* pass1Update(thread_db* tdbb, CompilerScratch* csb, jr
 	csb->csb_rpt[updateStream].csb_flags |= csb_view_update;
 
 	return static_cast<RelationSourceNode*>(rse->rse_relations[0].getObject());
+}
+
+// Process the RETURNING of a store or modify whose target is the given stream.
+//
+// When the target is the underlying relation of views with check option, RETURNING still references
+// the fields of the outermost view. Let them be expanded to the fields of the target, as it happens
+// with naturally updatable views, so the values that were really written are returned.
+static void pass1Returning(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+	NestConst<StmtNode>& statement)
+{
+	if (!statement)
+		return;
+
+	HalfStaticArray<StreamType, 8> viewStreams;
+
+	while (csb->csb_rpt[stream].csb_view)
+	{
+		stream = csb->csb_rpt[stream].csb_view_stream;
+
+		if (csb->csb_rpt[stream].csb_flags & csb_view_update)
+		{
+			csb->csb_rpt[stream].csb_flags &= ~csb_view_update;
+			viewStreams.add(stream);
+		}
+	}
+
+	{ // scope
+		AutoSetRestore<bool> autoReturningExpr(&csb->csb_returning_expr, true);
+		DmlNode::doPass1(tdbb, csb, statement.getAddress());
+	}
+
+	for (const auto viewStream : viewStreams)
+		csb->csb_rpt[viewStream].csb_flags |= csb_view_update;
 }
 
 // The csb->csb_validate_expr becomes true if an ancestor of the current node (the one being
