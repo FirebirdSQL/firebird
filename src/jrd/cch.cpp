@@ -2360,7 +2360,6 @@ bool CCH_try_write(thread_db* tdbb, WIN* window)
 	fb_assert(bdb->bdb_writers == 1);
 	fb_assert(bdb->ourExclusiveLock());
 	fb_assert(bdb->ourIOLock());
-	fb_assert(QUE_EMPTY(bdb->bdb_higher));
 
 	bdb->bdb_flags &= ~CLEAR_FLAGS;
 

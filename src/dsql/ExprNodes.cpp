@@ -9962,7 +9962,7 @@ dsc* ParameterNode::execute(thread_db* tdbb, Request* request) const
 				EngineCallbacks::instance->validateData(charSet, len, p);
 				EngineCallbacks::instance->validateLength(charSet, DSC_GET_CHARSET(retDesc), len, p, maxLen);
 			}
-			else if (retDesc->isBlob())
+			else if (DTYPE_IS_BLOB_OR_QUAD(retDesc->dsc_dtype))
 			{
 				const bid* const blobId = reinterpret_cast<bid*>(retDesc->dsc_address);
 
