@@ -416,9 +416,11 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 {
 	if (const auto arithmeticNone = nodeAs<ArithmeticNode>(node))
 	{
+		appendFilterValue("(", conjunctSql);
 		processArgument(tdbb, conjunctSql, arithmeticNone->arg1, isNotBoolNode);
 		processOperation(tdbb, conjunctSql, arithmeticNone->blrOp, isNotBoolNode);
 		processArgument(tdbb, conjunctSql, arithmeticNone->arg2, isNotBoolNode);
+		appendFilterValue(")", conjunctSql);
 	}
 	else if (const auto concatenateNode = nodeAs<ConcatenateNode>(node))
 	{
