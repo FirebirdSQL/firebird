@@ -3443,6 +3443,15 @@ RseNode* RseNode::processPossibleJoins(thread_db* tdbb, CompilerScratch* csb)
 	const auto projection = rse_projection;
 	rse_projection = nullptr;
 
+	// If the DISTINCT projection is moved outside the semi-join, the sort node
+	// has to follow it: the unique-sort reorders the rows, so an ORDER BY
+	// satisfied inside the wrapped stream would be destroyed by it
+
+	const auto sorted = projection ? rse_sorted : nullptr;
+
+	if (projection)
+		rse_sorted = nullptr;
+
 	const auto orgFlags = flags;
 	flags = 0;
 
@@ -3472,6 +3481,7 @@ RseNode* RseNode::processPossibleJoins(thread_db* tdbb, CompilerScratch* csb)
 		newRse->rse_first = first;
 		newRse->rse_skip = skip;
 		newRse->rse_projection = projection;
+		newRse->rse_sorted = sorted;
 
 		rse = newRse;
 	}

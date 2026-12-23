@@ -125,10 +125,10 @@ public:
 	template <typename T>
 	static T* doDsqlPass(DsqlCompilerScratch* dsqlScratch, NestConst<T>& node)
 	{
-		fb_utils::checkThreadStackDepth();
-
 		if (!node)
 			return NULL;
+
+		fb_utils::checkThreadStackDepth();
 
 		return node->dsqlPass(dsqlScratch);
 	}
@@ -337,10 +337,10 @@ public:
 	// Merge missing values, computed values, validation expressions, and views into a parsed request.
 	template <typename T> static void doPass1(thread_db* tdbb, CompilerScratch* csb, T** node)
 	{
-		fb_utils::checkThreadStackDepth();
-
 		if (!*node)
 			return;
+
+		fb_utils::checkThreadStackDepth();
 
 		*node = (*node)->pass1(tdbb, csb);
 	}
@@ -568,6 +568,8 @@ public:
 	{
 		if (!*node)
 			return;
+
+		fb_utils::checkThreadStackDepth();
 
 		*node = (*node)->pass2(tdbb, csb);
 	}
@@ -1542,6 +1544,8 @@ public:
 	{
 		if (!*node)
 			return;
+
+		fb_utils::checkThreadStackDepth();
 
 		if (parentStmt)
 			(*node)->parentStmt = parentStmt;
