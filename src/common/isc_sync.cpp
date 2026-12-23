@@ -132,6 +132,10 @@ static size_t getpagesize()
 
 #endif
 
+#if defined(UNIX) && defined(FILELOCK_DEBUG)
+#include <stdarg.h>
+#endif
+
 namespace Firebird
 {
 
@@ -142,8 +146,6 @@ static bool		event_blocked(const event_t* event, const SLONG value);
 #ifdef UNIX
 
 #ifdef FILELOCK_DEBUG
-
-#include <stdarg.h>
 
 void DEB_FLOCK(const char* format, ...)
 {

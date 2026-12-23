@@ -101,7 +101,7 @@ BOOST_AUTO_TEST_CASE(FatalRangeTest)
 	catch(fatal_exception& ex)
 	{
 		std::string_view what = ex.what();
-		BOOST_TEST(what == "string - pos out of range");
+		BOOST_TEST(what == "Firebird::string - pos out of range");
 	}
 	catch(...)
 	{

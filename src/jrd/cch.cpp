@@ -76,6 +76,10 @@
 #include "../jrd/InitCDSLib.h"
 #endif
 
+#ifdef CCH_DEBUG
+#include <stdarg.h>
+#endif
+
 namespace Firebird::Jrd
 {
 
@@ -86,7 +90,6 @@ namespace Firebird::Jrd
 // any undesirable side-effects.  The following defines help us achieve that.
 
 #ifdef CCH_DEBUG
-#include <stdarg.h>
 IMPLEMENT_TRACE_ROUTINE(cch_trace, "CCH")
 #endif
 

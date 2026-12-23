@@ -318,14 +318,14 @@ public:
 	{
 		switch (rpt.getState())
 		{
-		case Ods::irt_in_progress: return "Ods::irt_in_progress";
-		case Ods::irt_commit: return "Ods::irt_commit";
-		case Ods::irt_drop: return "Ods::irt_drop";
-		case Ods::irt_rollback: return "Ods::irt_rollback";
-		case Ods::irt_normal: return "Ods::irt_normal";
-		case Ods::irt_kill: return "Ods::irt_kill";
-		case Ods::irt_migrate: return "Ods::irt_migrate";
-		case Ods::irt_unused: return "Ods::irt_unused";
+		case Ods::irt_in_progress: return "irt_in_progress";
+		case Ods::irt_commit: return "irt_commit";
+		case Ods::irt_drop: return "irt_drop";
+		case Ods::irt_rollback: return "irt_rollback";
+		case Ods::irt_normal: return "irt_normal";
+		case Ods::irt_kill: return "irt_kill";
+		case Ods::irt_migrate: return "irt_migrate";
+		case Ods::irt_unused: return "irt_unused";
 		}
 
 		return "** UNKNOWN **";
@@ -1645,7 +1645,7 @@ void BTR_mark_index_for_delete(thread_db* tdbb, RelationPermanent* relation, Met
 			case Ods::irt_in_progress:
 			case Ods::irt_concurrently:
 			case Ods::irt_kill:
-				badState(irt_desc, "not Ods::irt_rollback/Ods::irt_normal", msg);
+				badState(irt_desc, "not irt_rollback/irt_normal", msg);
 
 			case Ods::irt_rollback:			// created not long ago
 				checkTransactionNumber(irt_desc, traNumber, msg);
@@ -1736,7 +1736,7 @@ bool BTR_activate_index(thread_db* tdbb, jrd_rel* relation, MetaId id)
 			case Ods::irt_rollback:
 			case Ods::irt_normal:
 			case Ods::irt_migrate:
-				badState(irt_desc, "Ods::irt_in_progress/Ods::irt_concurrently/Ods::irt_rollback/Ods::irt_normal/Ods::irt_migrate", msg);
+				badState(irt_desc, "irt_in_progress/irt_concurrently/irt_rollback/irt_normal/irt_migrate", msg);
 
 			case Ods::irt_commit:		// removed not long ago
 				checkTransactionNumber(irt_desc, tra->tra_number, msg);

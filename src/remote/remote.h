@@ -1111,7 +1111,7 @@ private:
  	private:
 		typedef GetPlugins<IKeyHolderPlugin> KeyHolderItr;
 		KeyHolderItr pluginItr;
- 		ICryptKeyCallback* currentIface;
+		ICryptKeyCallback* currentIface;
 		ICryptKeyCallback* afterIface;
 
 		class TriedPlugins

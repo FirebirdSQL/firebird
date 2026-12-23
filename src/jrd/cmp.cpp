@@ -92,12 +92,15 @@
 #include "../dsql/ExprNodes.h"
 #include "../dsql/StmtNodes.h"
 
+#ifdef CMP_DEBUG
+#include <stdarg.h>
+#endif
+
 namespace Firebird::Jrd
 {
 
 
 #ifdef CMP_DEBUG
-#include <stdarg.h>
 IMPLEMENT_TRACE_ROUTINE(cmp_trace, "CMP")
 #endif
 

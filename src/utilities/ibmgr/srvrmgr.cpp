@@ -45,6 +45,8 @@
 #include "../utilities/ibmgr/srvrmgr_proto.h"
 #include "../common/utils_proto.h"
 
+using namespace Firebird;
+
 const int SPB_BUFLEN		= 128;	// service params buffer length
 //#define SEND_BUFLEN             32	// length of send and resp
 //#define RESP_BUFLEN             128	// used by isc_service_query

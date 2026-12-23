@@ -49,6 +49,8 @@
 #include "../utilities/ibmgr/srvrmgr_proto.h"
 #include "../common/utils_proto.h"
 
+using namespace Firebird;
+
 
 const int MAXARGS		= 20;		// max number of args allowed on command line
 const USHORT MAXSTUFF	= 1000;		// longest interactive command line

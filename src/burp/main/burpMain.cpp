@@ -67,7 +67,7 @@ int CLIB_ROUTINE main(int argc, char* argv[])
  	}
 	catch (const Exception& ex)
  	{
- 		StaticStatusVector st;
+		StaticStatusVector st;
 		ex.stuffException(st);
 		isc_print_status(st.begin());
  	}

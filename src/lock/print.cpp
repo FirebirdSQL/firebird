@@ -1023,13 +1023,13 @@ static void prt_lock_activity(OUTFILE outfile,
 			FPRINTF(outfile, "%9" UQUADFORMAT" %9" UQUADFORMAT" %9" UQUADFORMAT
 					" %9" UQUADFORMAT" %9" UQUADFORMAT" %9" UQUADFORMAT" ",
 					(LOCK_header->lhb_operations[LCK_database] -
-					 	prior.lhb_operations[LCK_database]) / seconds,
+						prior.lhb_operations[LCK_database]) / seconds,
 					(LOCK_header->lhb_operations[LCK_relation] -
-					 	prior.lhb_operations[LCK_relation]) / seconds,
+						prior.lhb_operations[LCK_relation]) / seconds,
 					(LOCK_header->lhb_operations[LCK_bdb] -
-					 	prior.lhb_operations[LCK_bdb]) / seconds,
+						prior.lhb_operations[LCK_bdb]) / seconds,
 					(LOCK_header->lhb_operations[LCK_tra] -
-					 	prior.lhb_operations[LCK_tra]) / seconds,
+						prior.lhb_operations[LCK_tra]) / seconds,
 					(LOCK_header->lhb_operations[LCK_attachment] -
 						prior.lhb_operations[LCK_attachment]) / seconds,
 					(LOCK_header->lhb_operations[0] - prior.lhb_operations[0]) / seconds);
@@ -1105,13 +1105,13 @@ static void prt_lock_activity(OUTFILE outfile,
 		FPRINTF(outfile, "%9" UQUADFORMAT" %9" UQUADFORMAT" %9" UQUADFORMAT
 				" %9" UQUADFORMAT" %9" UQUADFORMAT" %9" UQUADFORMAT" ",
 				(LOCK_header->lhb_operations[LCK_database] -
-				 	base.lhb_operations[LCK_database]) / factor,
+					base.lhb_operations[LCK_database]) / factor,
 				(LOCK_header->lhb_operations[LCK_relation] -
-				 	base.lhb_operations[LCK_relation]) / factor,
+					base.lhb_operations[LCK_relation]) / factor,
 				(LOCK_header->lhb_operations[LCK_bdb] -
-				 	base.lhb_operations[LCK_bdb]) / factor,
+					base.lhb_operations[LCK_bdb]) / factor,
 				(LOCK_header->lhb_operations[LCK_tra] -
-				 	base.lhb_operations[LCK_tra]) / factor,
+					base.lhb_operations[LCK_tra]) / factor,
 				(LOCK_header->lhb_operations[LCK_attachment] -
 					base.lhb_operations[LCK_attachment]) / factor,
 				(LOCK_header->lhb_operations[0] - base.lhb_operations[0]) / factor);

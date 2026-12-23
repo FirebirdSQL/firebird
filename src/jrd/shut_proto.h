@@ -30,7 +30,7 @@ namespace Firebird {
 
 namespace Firebird::Jrd {
 	class Database;
- 	class thread_db;
+	class thread_db;
 
 	bool SHUT_blocking_ast(thread_db*, bool);
 	void SHUT_database(thread_db*, SSHORT, SSHORT, Sync*);

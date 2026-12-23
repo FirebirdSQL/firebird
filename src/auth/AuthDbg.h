@@ -55,7 +55,7 @@ public:
 	explicit DebugServer(IPluginConfig*);
 
     int authenticate(CheckStatusWrapper* status, IServerBlock* sBlock,
-    				 IWriter* writerInterface);
+					 IWriter* writerInterface);
 	void setDbCryptCallback(CheckStatusWrapper*, ICryptKeyCallback*);
 
 private:
