@@ -78,6 +78,7 @@
 #include "../jrd/cch_proto.h"
 #include "../jrd/btr_proto.h"
 #include "../jrd/tra_proto.h"
+#include "../jrd/cvt_proto.h"
 #include "../jrd/mov_proto.h"
 #include "../jrd/ini.h"
 #include "../jrd/GarbageCollector.h"
@@ -102,6 +103,7 @@ static const UCHAR nonnull_validation_blr[] =
 	blr_eoc
 };
 
+static void checkDefaultValue(thread_db* tdbb, const ValueExprNode* node, const dsc& target);
 static void checkDeferredDdlInReadOnlyReplica(thread_db* tdbb);
 static void checkForeignKeyTempScope(thread_db* tdbb,
 	const QualifiedName&	childRelName, const QualifiedName& masterIndexName);
@@ -182,6 +184,97 @@ void ExecInSecurityDb::executeInSecurityDb(jrd_tra* localTransaction)
 
 //----------------------
 
+
+// Check that a constant DEFAULT value can be stored in its column, domain or parameter, so a
+// value that can't is rejected when it's defined and not by every statement that uses it.
+static void checkDefaultValue(thread_db* tdbb, const ValueExprNode* node, const dsc& target)
+{
+	const auto negate = nodeAs<NegateNode>(node);
+	const auto literal = nodeAs<LiteralNode>(negate ? negate->arg.getObject() : node);
+
+	if (!literal || target.isUnknown() || target.isBlob())
+		return;
+
+	dsc source = literal->litDesc;
+	impure_value value;
+	string text;
+
+	if (literal->litNumStringLength)
+	{
+		// DSQL still holds this numeric literal as text (see MAKE_constant). Convert it to a
+		// number with its sign, as LiteralNode::parse does when the engine reads it.
+		if (negate)
+			text = "-";
+
+		text.append((const char*) literal->litDesc.dsc_address, literal->litNumStringLength);
+
+		// CVT_get_numeric() may reset the status vector, which holds the statement's warnings
+		// while a routine is prepared.
+		SSHORT scale = 0;
+		UCHAR dtype;
+		{
+			ThreadStatusGuard tempStatus(tdbb);
+			dtype = CVT_get_numeric((const UCHAR*) text.c_str(),
+				static_cast<USHORT>(text.length()), &scale, &value.vlu_misc);
+		}
+
+		source.clear();
+		source.dsc_dtype = dtype;
+		source.dsc_scale = static_cast<SCHAR>(scale);
+		source.dsc_address = (UCHAR*) &value.vlu_misc;
+
+		switch (dtype)
+		{
+			case dtype_double:
+				source.dsc_length = sizeof(double);
+				break;
+			case dtype_dec128:
+				source.dsc_length = sizeof(Decimal128);
+				break;
+			case dtype_int128:
+				source.dsc_length = sizeof(Int128);
+				break;
+			case dtype_long:
+				source.dsc_length = sizeof(SLONG);
+				break;
+			default:
+				source.dsc_length = sizeof(SINT64);
+		}
+	}
+	else if (negate)
+	{
+		EVL_make_value(tdbb, &source, &value);
+
+		// Double, DECFLOAT and INT128 literals are held as text and converted above. The checks
+		// for the minimum only keep the negation below from overflowing.
+		switch (value.vlu_desc.dsc_dtype)
+		{
+			case dtype_long:
+				if (value.vlu_misc.vlu_long == MIN_SLONG)
+					return;
+				value.vlu_misc.vlu_long = -value.vlu_misc.vlu_long;
+				break;
+
+			case dtype_int64:
+				if (value.vlu_misc.vlu_int64 == MIN_SINT64)
+					return;
+				value.vlu_misc.vlu_int64 = -value.vlu_misc.vlu_int64;
+				break;
+
+			default:
+				return;
+		}
+
+		source = value.vlu_desc;
+	}
+
+	dsc desc = target;
+	HalfStaticArray<UCHAR, BUFFER_SMALL> buffer;
+	desc.dsc_address = buffer.getBuffer(desc.dsc_length + FB_DOUBLE_ALIGN);
+	desc.dsc_address = FB_ALIGN(desc.dsc_address, FB_DOUBLE_ALIGN);
+
+	MOV_move(tdbb, &source, &desc);
+}
 
 // Check if we are trying to execute prohibited DDL in read-only replica and raise an error if so.
 static void checkDeferredDdlInReadOnlyReplica(thread_db* tdbb)
@@ -1961,8 +2054,20 @@ DdlNode* CreateAlterFunctionNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		}
 	}
 
+	thread_db* tdbb = JRD_get_thread_data();
+
 	for (unsigned i = 0; i < parameters.getCount(); ++i)
-		parameters[i]->type->resolve(dsqlScratch);
+	{
+		ParameterClause* parameter = parameters[i];
+		parameter->type->resolve(dsqlScratch);
+
+		if (parameter->defaultClause)
+		{
+			dsc target;
+			DsqlDescMaker::fromField(&target, parameter->type);
+			checkDefaultValue(tdbb, parameter->defaultClause->value, target);
+		}
+	}
 
 	if (returnType && returnType->type)
 		returnType->type->resolve(dsqlScratch);
@@ -3076,8 +3181,20 @@ DdlNode* CreateAlterProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		}
 	}
 
+	thread_db* tdbb = JRD_get_thread_data();
+
 	for (unsigned i = 0; i < parameters.getCount(); ++i)
-		parameters[i]->type->resolve(dsqlScratch);
+	{
+		ParameterClause* parameter = parameters[i];
+		parameter->type->resolve(dsqlScratch);
+
+		if (parameter->defaultClause)
+		{
+			dsc target;
+			DsqlDescMaker::fromField(&target, parameter->type);
+			checkDefaultValue(tdbb, parameter->defaultClause->value, target);
+		}
+	}
 
 	for (unsigned i = 0; i < returns.getCount(); ++i)
 		returns[i]->type->resolve(dsqlScratch);
@@ -4939,6 +5056,7 @@ void CreateDomainNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 					dsqlScratch->appendUChar(dsqlScratch->isVersion4() ? blr_version4 : blr_version5);
 
 					ValueExprNode* node = doDsqlPass(dsqlScratch, defaultClause->value);
+					checkDefaultValue(tdbb, node, dsqlScratch->domainValue);
 
 					GEN_expr(dsqlScratch, node);
 
@@ -5748,6 +5866,8 @@ void AlterDomainNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 				"domain" << name.toQuotedString());
 		}
 
+		ValueExprNode* newDefault = nullptr;
+
 		MODIFY FLD
 			if (dropConstraint)
 			{
@@ -5826,6 +5946,7 @@ void AlterDomainNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 				dsqlScratch->appendUChar(dsqlScratch->isVersion4() ? blr_version4 : blr_version5);
 
 				ValueExprNode* node = doDsqlPass(dsqlScratch, setDefault->value);
+				newDefault = node;
 
 				GEN_expr(dsqlScratch, node);
 
@@ -5971,6 +6092,16 @@ void AlterDomainNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 					FLD.RDB$FIELD_PRECISION.NULL, FLD.RDB$FIELD_PRECISION,
 					FLD.RDB$COLLATION_ID.NULL, FLD.RDB$COLLATION_ID,
 					FLD.RDB$SEGMENT_LENGTH.NULL, FLD.RDB$SEGMENT_LENGTH);
+			}
+
+			if (newDefault)
+			{
+				// Check the new default against the type the domain has after this statement.
+				dsc target;
+				DSC_make_descriptor(&target, FLD.RDB$FIELD_TYPE, FLD.RDB$FIELD_SCALE,
+					FLD.RDB$FIELD_LENGTH, FLD.RDB$FIELD_SUB_TYPE, CSetId(FLD.RDB$CHARACTER_SET_ID),
+					CollId(FLD.RDB$COLLATION_ID));
+				checkDefaultValue(tdbb, newDefault, target);
 			}
 
 			if (renameTo.hasData())
@@ -7633,10 +7764,11 @@ void RelationNode::defineField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 }
 
 // Define a DEFAULT clause. Return true for DEFAULT NULL.
-bool RelationNode::defineDefault(thread_db* /*tdbb*/, DsqlCompilerScratch* dsqlScratch,
-	dsql_fld* /*field*/, ValueSourceClause* clause, string& source, BlrDebugWriter::BlrData& value)
+bool RelationNode::defineDefault(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
+	dsql_fld* field, ValueSourceClause* clause, string& source, BlrDebugWriter::BlrData& value)
 {
 	ValueExprNode* input = doDsqlPass(dsqlScratch, clause->value);
+	checkFieldDefault(tdbb, field, input);
 
 	// Generate the blr expression.
 
@@ -7653,6 +7785,45 @@ bool RelationNode::defineDefault(thread_db* /*tdbb*/, DsqlCompilerScratch* dsqlS
 	value.assign(dsqlScratch->getBlrData());
 
 	return nodeIs<NullNode>(input);
+}
+
+// Check a column's literal default against its type: at once in CREATE TABLE, and in ALTER TABLE
+// once all its clauses are done, since a later one may change, rename or drop the column.
+void RelationNode::checkFieldDefault(thread_db* tdbb, dsql_fld* field, ValueExprNode* value)
+{
+	if (deferredDefaults)
+	{
+		dropDeferredDefault(field->fld_name);
+
+		DeferredDefault& deferred = deferredDefaults->add();
+		deferred.fieldName = field->fld_name;
+		deferred.value = value;
+		return;
+	}
+
+	// an array column's default isn't converted to its element type, so it's not checked
+	if (field->dimensions)
+		return;
+
+	dsc target;
+	DsqlDescMaker::fromField(&target, field);
+	checkDefaultValue(tdbb, value, target);
+}
+
+// Forget the deferred default of a column: it's replaced, dropped or its column is gone.
+void RelationNode::dropDeferredDefault(const MetaName& fieldName)
+{
+	if (!deferredDefaults)
+		return;
+
+	for (FB_SIZE_T i = 0; i < deferredDefaults->getCount(); ++i)
+	{
+		if ((*deferredDefaults)[i].fieldName == fieldName)
+		{
+			deferredDefaults->remove(i);
+			break;
+		}
+	}
 }
 
 // Make a constraint object from a legacy node.
@@ -10529,6 +10700,9 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 
 		std::optional<ULONG> pageSpaceId;
 
+		ObjectsArray<DeferredDefault> defaults;
+		AutoSetRestore<ObjectsArray<DeferredDefault>*> autoDefaults(&deferredDefaults, &defaults);
+
 		for (NestConst<Clause>* i = clauses.begin(); i != clauses.end(); ++i)
 		{
 			switch ((*i)->type)
@@ -10575,6 +10749,14 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 
 					const AlterColNameClause* clause =
 						static_cast<const AlterColNameClause*>(i->getObject());
+
+					// a default deferred under the old name follows the column
+					for (auto& deferred : defaults)
+					{
+						if (deferred.fieldName == clause->fromName)
+							deferred.fieldName = clause->toName;
+					}
+
 					AutoRequest request;
 					bool found = false;
 
@@ -10734,6 +10916,8 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 
 					const DropColumnClause* clause =
 						static_cast<const DropColumnClause*>(i->getObject());
+
+					dropDeferredDefault(clause->name);
 
 					if (clause->cascade)
 					{
@@ -10909,6 +11093,34 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 					fb_assert(false);
 					break;
 			}
+		}
+
+		// Check the literal defaults set by this statement against their columns' final types.
+		AutoRequest defaultsRequest;
+
+		for (const auto& deferred : defaults)
+		{
+			FOR(REQUEST_HANDLE defaultsRequest TRANSACTION_HANDLE transaction)
+				RFR IN RDB$RELATION_FIELDS CROSS
+				FLD IN RDB$FIELDS
+				WITH RFR.RDB$SCHEMA_NAME = name.schema.c_str() AND
+					 RFR.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
+					 RFR.RDB$RELATION_NAME = name.object.c_str() AND
+					 RFR.RDB$FIELD_NAME = deferred.fieldName.c_str() AND
+					 FLD.RDB$SCHEMA_NAME = RFR.RDB$FIELD_SOURCE_SCHEMA_NAME AND
+					 FLD.RDB$FIELD_NAME = RFR.RDB$FIELD_SOURCE
+			{
+				// an array column's default isn't converted to its element type, so it's not checked
+				if (FLD.RDB$DIMENSIONS.NULL || FLD.RDB$DIMENSIONS == 0)
+				{
+					dsc target;
+					DSC_make_descriptor(&target, FLD.RDB$FIELD_TYPE, FLD.RDB$FIELD_SCALE,
+						FLD.RDB$FIELD_LENGTH, FLD.RDB$FIELD_SUB_TYPE, CSetId(FLD.RDB$CHARACTER_SET_ID),
+						CollId(FLD.RDB$COLLATION_ID));
+					checkDefaultValue(tdbb, deferred.value, target);
+				}
+			}
+			END_FOR
 		}
 
 		for (ObjectsArray<CreateDropConstraint>::iterator constraint(constraints.begin());
@@ -11160,6 +11372,8 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 			}
 			else if (clause->dropDefault)
 			{
+				dropDeferredDefault(field->fld_name);
+
 				MODIFY RFR
 					if (RFR.RDB$DEFAULT_VALUE.NULL)
 					{
