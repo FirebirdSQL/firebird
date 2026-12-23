@@ -3022,10 +3022,9 @@ void write_foreign_mapping_options(const MetaString& userName, const MetaString&
  *	Write a record in the burp file for each foreign user mapping option.
  *
  **************************************/
-	IRequest* req_handle = nullptr;
 	BurpGlobals* tdgbl = BurpGlobals::getSpecific();
 
-	FOR (REQUEST_HANDLE req_handle)
+	FOR (REQUEST_HANDLE tdgbl->handles_put_foreign_mapping_options1)
 		X IN RDB$FOREIGN_MAPPING_OPTIONS
 			WITH X.RDB$USER EQ userName.c_str() AND
 			X.RDB$FOREIGN_SERVER_NAME EQ serverName.c_str()
@@ -3052,8 +3051,6 @@ void write_foreign_mapping_options(const MetaString& userName, const MetaString&
 	ON_ERROR
 		general_on_error();
 	END_ERROR
-
-	MISC_release_request_silent(req_handle);
 }
 
 
@@ -3069,10 +3066,9 @@ void write_foreign_table_options(const QualifiedMetaString& table)
  *	Write a record in the burp file for foreign table option.
  *
  **************************************/
-	IRequest* req_handle = nullptr;
 	BurpGlobals* tdgbl = BurpGlobals::getSpecific();
 
-	FOR (REQUEST_HANDLE req_handle)
+	FOR (REQUEST_HANDLE tdgbl->handles_put_foreign_table_options1)
 		X IN RDB$FOREIGN_TABLE_OPTIONS
 			WITH X.RDB$SCHEMA_NAME EQ table.schema.c_str() AND
 			X.RDB$TABLE_NAME EQ table.object.c_str()
@@ -3100,8 +3096,6 @@ void write_foreign_table_options(const QualifiedMetaString& table)
 	ON_ERROR
 		general_on_error();
 	END_ERROR
-
-	MISC_release_request_silent(req_handle);
 }
 
 
@@ -3117,10 +3111,9 @@ void write_foreign_table_field_options(const QualifiedMetaString& table, const M
  *	Write a record in the burp file for each foreign table field option.
  *
  **************************************/
-	IRequest* req_handle = nullptr;
 	BurpGlobals* tdgbl = BurpGlobals::getSpecific();
 
-	FOR (REQUEST_HANDLE req_handle)
+	FOR (REQUEST_HANDLE tdgbl->handles_put_foreign_table_field_options1)
 		X IN RDB$FOREIGN_TABLE_FIELD_OPTIONS
 			WITH X.RDB$SCHEMA_NAME EQ table.schema.c_str() AND
 			X.RDB$TABLE_NAME EQ table.object.c_str() AND
@@ -3147,8 +3140,6 @@ void write_foreign_table_field_options(const QualifiedMetaString& table, const M
 	ON_ERROR
 		general_on_error();
 	END_ERROR
-
-	MISC_release_request_silent(req_handle);
 }
 
 

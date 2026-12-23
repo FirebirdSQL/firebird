@@ -1327,6 +1327,9 @@ public:
 	Firebird::IRequest*	handles_write_function_args_req_handle2;
 	Firebird::IRequest*	handles_write_procedure_prms_req_handle1;
 	Firebird::IRequest*	handles_fix_security_class_name_req_handle1;
+	Firebird::IRequest*	handles_put_foreign_table_options1;
+	Firebird::IRequest*	handles_put_foreign_table_field_options1;
+	Firebird::IRequest*	handles_put_foreign_mapping_options1;
 
 	bool			hdr_forced_writes;
 	TEXT			database_security_class[GDS_NAME_LEN]; // To save database security class for deferred update
