@@ -37,8 +37,9 @@
 
 #include "RecordSource.h"
 
-using namespace Firebird;
-using namespace Jrd;
+namespace Firebird::Jrd
+{
+
 
 //#define PRINT_HASH_TABLE
 
@@ -882,3 +883,6 @@ bool HashJoin::fetchRecord(thread_db* tdbb, Impure* impure, FB_SIZE_T stream) co
 		}
 	}
 }
+
+
+}	// namespace Firebird::Jrd

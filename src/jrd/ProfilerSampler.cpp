@@ -35,8 +35,8 @@
 #include <time.h>
 #endif
 
-using namespace Jrd;
-using namespace Firebird;
+namespace Firebird::Jrd
+{
 
 
 namespace
@@ -542,3 +542,6 @@ void ProfilerSampler::shutdown()
 {
 	samplerThread->shutdown();
 }
+
+
+}	// namespace Firebird::Jrd

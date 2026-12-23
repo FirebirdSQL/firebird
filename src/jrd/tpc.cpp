@@ -36,9 +36,9 @@
 
 #include <sys/stat.h>
 
-using namespace Firebird;
+namespace Firebird::Jrd
+{
 
-namespace Jrd {
 
 static int stateFromCommitNumber(CommitNumber stateCn)
 {
@@ -787,7 +787,7 @@ CommitNumber TipCache::lockedState(thread_db* tdbb, TraNumber number)
 	{
 		// We already know for sure that this transaction cannot be active,
 		// so mark it dead now to avoid more work in the future
-		REPL_trans_cleanup(tdbb, number);
+		Replication::REPL_trans_cleanup(tdbb, number);
 		TRA_set_state(tdbb, 0, number, tra_dead); // This will update TIP cache
 		return CN_DEAD;
 	}
@@ -1435,7 +1435,7 @@ int TPC_locked_state(thread_db* tdbb, TraNumber number)
 		if (state == tra_active)
 		{
 			// The caller holds the transaction lock, so this transaction has no owner
-			REPL_trans_cleanup(tdbb, number);
+			Replication::REPL_trans_cleanup(tdbb, number);
 			TRA_set_state(tdbb, 0, number, tra_dead);
 			state = tra_dead;
 		}
@@ -1446,4 +1446,4 @@ int TPC_locked_state(thread_db* tdbb, TraNumber number)
 	return stateFromCommitNumber(cache->lockedState(tdbb, number));
 }
 
-} // namespace Jrd
+} // namespace Firebird::Jrd

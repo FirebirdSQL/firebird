@@ -29,7 +29,7 @@
 #include "../common/classes/File.h"
 #include "../jrd/TempSpace.h"
 
-namespace Jrd {
+namespace Firebird::Jrd {
 
 class Database;
 class Format;
@@ -38,7 +38,7 @@ class thread_db;
 
 // Not thread-safe. fetch() changes the cache, so the same buffer cannot be read concurrently,
 // even when it's already filled.
-class RecordBuffer : public Firebird::PermanentStorage
+class RecordBuffer : public PermanentStorage
 {
 public:
 	RecordBuffer(MemoryPool&, const Format*);
@@ -82,7 +82,7 @@ private:
 	offset_t count = 0;
 	// Cached chunks followed by the records not yet written (when batching writes), allocated after
 	// the space spilled to disk and counted in the temp cache usage.
-	Firebird::Array<UCHAR> cache;
+	Array<UCHAR> cache;
 	CacheChunk cacheChunks[CACHE_CHUNKS];
 	// Chunks of the latest records read alone from disk, to detect the start of a sequential read.
 	offset_t missChunks[CACHE_CHUNKS];
@@ -97,8 +97,8 @@ private:
 	offset_t pendingCount = 0;		// records not yet written
 	offset_t written = 0;
 	bool spilled = false;
-	Firebird::AutoPtr<Record> record;
-	Firebird::AutoPtr<TempSpace> space;
+	AutoPtr<Record> record;
+	AutoPtr<TempSpace> space;
 };
 
 } // namespace

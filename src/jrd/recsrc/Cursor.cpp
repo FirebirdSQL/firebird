@@ -29,8 +29,9 @@
 #include "RecordSource.h"
 #include "Cursor.h"
 
-using namespace Firebird;
-using namespace Jrd;
+namespace Firebird::Jrd
+{
+
 
 namespace
 {
@@ -107,7 +108,7 @@ void Select::initializeInvariants(Request* request) const
 	}
 }
 
-void Select::getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const
+void Select::getLegacyPlan(thread_db* tdbb, string& plan, unsigned level) const
 {
 	if (m_line || m_column)
 	{
@@ -479,9 +480,13 @@ void Cursor::checkState(Request* request) const
 	}
 }
 
+
 // Check if the cursor is not being opened or fetched.
 void Cursor::checkNotBusy(Request* request) const
 {
 	if (request->getImpure<Impure>(m_impure)->irsb_busy)
 		status_exception::raise(Arg::Gds(isc_cursor_busy) << getName().toQuotedString());
 }
+
+
+}	// namespace Firebird::Jrd

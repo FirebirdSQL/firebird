@@ -28,6 +28,9 @@
 #include "../yvalve/gds_proto.h"
 #include "../common/utils_proto.h"
 
+using namespace Firebird;
+using namespace Firebird::Jrd;
+
 #define isc_print_status gds__print_status
 
 

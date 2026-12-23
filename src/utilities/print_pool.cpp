@@ -63,7 +63,7 @@ int CLIB_ROUTINE main( int argc, char **argv)
 	}
 	else
 	{
-		fb_utils::copy_terminate(fname, argv[1], sizeof(fname));
+		Firebird::fb_utils::copy_terminate(fname, argv[1], sizeof(fname));
 		if (!fname[0])
 			return 1;
 	}

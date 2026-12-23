@@ -139,16 +139,27 @@ constexpr int INET_RETRY_CALL = 5;
 extern int h_errno;
 #endif
 
-using namespace Firebird;
-
-
 #ifdef WIN_NT
-
 #include <fcntl.h>
 #include <process.h>
 #include <signal.h>
 #include "../utilities/install/install_nt.h"
 #include <mstcpip.h>
+#endif
+
+//
+//#define DEBUG	1
+//
+
+#if defined(DEBUG) && defined(HAVE_SYS_TIMEB_H)
+#include <sys/timeb.h>
+#endif
+
+namespace Firebird::Remote
+{
+
+
+#ifdef WIN_NT
 
 #ifndef SIO_LOOPBACK_FAST_PATH
 #define SIO_LOOPBACK_FAST_PATH              _WSAIOW(IOC_VENDOR,16)
@@ -197,14 +208,7 @@ static void SOCLOSE(SOCKET& socket)
 #define FB_SETOPT_FLAGS 0
 #endif
 
-//
-//#define DEBUG	1
-//
-
 #ifdef DEBUG
-#ifdef HAVE_SYS_TIMEB_H
-# include <sys/timeb.h>
-#endif
 constexpr int TRACE_packets		= 1 << 0;	// bit 0
 constexpr int TRACE_operations	= 1 << 1;	// bit 1
 constexpr int TRACE_summary		= 1 << 2;	// bit 2
@@ -3881,7 +3885,11 @@ void setStopMainThread(FPTR_INT func)
 	tryStopMainThread = func;
 }
 
-namespace os_utils
+} // namespace Firebird::Remote
+
+
+// FIXME: Move this part to src/common/os
+namespace Firebird::os_utils
 {
 
 // force socket descriptor to have SOCK_CLOEXEC set

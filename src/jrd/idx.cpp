@@ -71,9 +71,9 @@
 #include "../common/Task.h"
 #include "../jrd/WorkerAttachment.h"
 
-using namespace Jrd;
-using namespace Ods;
-using namespace Firebird;
+namespace Firebird::Jrd
+{
+
 
 static idx_e check_duplicates(thread_db*, Record*, index_desc*, index_insertion*, jrd_rel*);
 static idx_e check_foreign_key(thread_db*, Record*, jrd_rel*, jrd_tra*, index_desc*, IndexErrorContext&);
@@ -133,8 +133,6 @@ bool IDX_check_master_types(thread_db* tdbb, index_desc& idx, jrd_rel* partner_r
 	return true;
 }
 
-
-namespace Jrd {
 
 // class IndexKeySet serves two purposes:
 // - collect a set of distinct keys
@@ -303,7 +301,7 @@ public:
 			if (m_snapNumber)
 				releaseSnapshot();
 
-			if (m_tempRoot.getPageNum() && !(m_creation.index->idx_flags & irt_complementary))
+			if (m_tempRoot.getPageNum() && !(m_creation.index->idx_flags & Ods::irt_complementary))
 				BTR_delete_tree(m_tdbb, m_creation.relation->getId(), m_creation.index->idx_id, m_tempRoot);
 		}
 		m_creation.helper = nullptr;
@@ -381,8 +379,8 @@ public:
 		fb_assert(rootPage);
 
 		WIN window(rootPage.value());
-		index_root_page* const root = BTR_fetch_root_for_update(FB_FUNCTION, m_tdbb, &window);
-		index_root_page::irt_repeat* const irt_desc = root->irt_rpt + m_creation.index->idx_id;
+		Ods::index_root_page* const root = BTR_fetch_root_for_update(FB_FUNCTION, m_tdbb, &window);
+		Ods::index_root_page::irt_repeat* const irt_desc = root->irt_rpt + m_creation.index->idx_id;
 
 		CCH_MARK(m_tdbb, &window);
 
@@ -764,7 +762,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 		fb_assert(!m_exprBlob.isEmpty());
 
 		CompilerScratch* csb = NULL;
-		Jrd::ContextPoolHolder context(tdbb, dbb->createPool());
+		JrdContextPoolHolder context(tdbb, dbb->createPool());
 
 		idx->idx_expression_node = static_cast<ValueExprNode*> (MET_parse_blob(tdbb, &relation->getName().schema,
 			getPermanent(relation), &m_exprBlob, &csb, &idx->idx_expression_statement, false, false));
@@ -777,7 +775,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 		fb_assert(!m_condBlob.isEmpty());
 
 		CompilerScratch* csb = NULL;
-		Jrd::ContextPoolHolder context(tdbb, dbb->createPool());
+		JrdContextPoolHolder context(tdbb, dbb->createPool());
 
 		idx->idx_condition_node = static_cast<BoolExprNode*> (MET_parse_blob(tdbb, &relation->getName().schema,
 			getPermanent(relation), &m_condBlob, &csb, &idx->idx_condition_statement, false, false));
@@ -1073,8 +1071,6 @@ int IndexCreateTask::getMaxWorkers()
 	return MIN(parWorkers, m_countPP);
 }
 
-}; // namespace Jrd
-
 
 void IDX_create_index(thread_db* tdbb,
 					  IndexCreation& creation,
@@ -1160,7 +1156,7 @@ void IDX_create_index(thread_db* tdbb,
 
 		const auto rootPage = relation->getIndexRootPage(tdbb);
 		WIN window(rootPage.value());
-		index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+		Ods::index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
 		BTR_delete_index(tdbb, &window, idx->idx_id, false);
 	});
 
@@ -1260,7 +1256,7 @@ bool IDX_mark_index(thread_db* tdbb, jrd_rel* relation, MetaId id)
 		return false;
 
 	WIN window(rootPage.value());
-		index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+	Ods::index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
 
 	BTR_mark_index_for_delete(tdbb, relation->getPermanent(), id, &window, root, 0);
 	return true;
@@ -1338,7 +1334,7 @@ void IDX_delete_indices(thread_db* tdbb, const PageNumber& rootPage, bool withCl
 
 	WIN window(rootPage);
 
-	index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+	Ods::index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
 
 	for (USHORT i = 0; i < root->irt_count; i++)
 	{
@@ -1428,7 +1424,7 @@ void IDX_garbage_collect(thread_db* tdbb, record_param* rpb, RecordStack& going,
 	{
 		if (BTR_description(tdbb, getPermanent(rpb->rpb_relation), root, &idx, id))
 		{
-			const bool isComplementary = (idx.idx_flags & irt_complementary) == irt_complementary;
+			const bool isComplementary = (idx.idx_flags & Ods::irt_complementary) == Ods::irt_complementary;
 			const IndexCreation* creation = tdbb->tdbb_indexCreation;
 
 			// The current thread is creating an index
@@ -2413,7 +2409,7 @@ static idx_e insert_key(thread_db* tdbb,
 
 	// Insert the key into the index.  If the index is unique, btr will keep track of duplicates.
 
-	const bool isComplementary = (idx->idx_flags & irt_complementary);
+	const bool isComplementary = (idx->idx_flags & Ods::irt_complementary);
 	const FB_UINT64 recno = insertion->iib_number.getValue();
 
 	// Complementary index uses lower bit of record number to mark deleted nodes
@@ -2451,3 +2447,6 @@ static idx_e insert_key(thread_db* tdbb,
 
 	return result;
 }
+
+
+} // namespace Firebird::Jrd

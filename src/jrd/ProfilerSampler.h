@@ -30,13 +30,13 @@
 #include "../common/classes/RefCounted.h"
 #include <atomic>
 
-namespace Jrd {
+namespace Firebird::Jrd {
 
 
 // Where an attachment is executing, published by the attachment thread (the only writer) and read
 // by the sampler thread. The writer pays a few plain stores per event, protected by a seqlock.
 // The sampler charges the wall time elapsed since its previous sample to every frame it sees.
-class ProfilerSampleState final : public Firebird::RefCounted, public Firebird::GlobalStorage
+class ProfilerSampleState final : public RefCounted, public GlobalStorage
 {
 public:
 	enum class FrameKind : UCHAR
@@ -96,7 +96,7 @@ public:
 		}
 	};
 
-	using SampleMap = Firebird::NonPooledMap<Key, FB_UINT64>;
+	using SampleMap = NonPooledMap<Key, FB_UINT64>;
 
 	static constexpr unsigned MAX_DEPTH = 256;
 
@@ -231,7 +231,7 @@ private:
 	SINT64 lastSampleTicks = 0;
 	ULONG jitterState = 0x9E3779B9;	// xorshift32 state of nextInterval(), any non-zero seed
 
-	Firebird::Mutex samplesMutex;
+	Mutex samplesMutex;
 	SampleMap samples;
 	std::atomic<bool> samplesPending = false;	// set before a snapshot, cleared when samples are taken
 };
@@ -249,6 +249,6 @@ public:
 };
 
 
-}	// namespace Jrd
+}	// namespace Firebird::Jrd
 
 #endif	// JRD_PROFILER_SAMPLER_H

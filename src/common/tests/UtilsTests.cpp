@@ -7,6 +7,8 @@
 #include <sys/resource.h>
 #endif
 
+using namespace Firebird;
+
 
 BOOST_AUTO_TEST_SUITE(UtilsSuite)
 BOOST_AUTO_TEST_SUITE(RecursionChecks)
@@ -38,8 +40,8 @@ void recursionTest(const FB_UINT64 remaining)
 BOOST_AUTO_TEST_CASE(StackSizeTest)
 {
 	counter = 0;
-	BOOST_CHECK_EXCEPTION(recursionTest(std::numeric_limits<ULONG>::max()), Firebird::status_exception,
-	[](const Firebird::status_exception& ex)
+	BOOST_CHECK_EXCEPTION(recursionTest(std::numeric_limits<ULONG>::max()), status_exception,
+	[](const status_exception& ex)
 	{
 		return ex.value()[1] == isc_stack_size_limit;
 	});

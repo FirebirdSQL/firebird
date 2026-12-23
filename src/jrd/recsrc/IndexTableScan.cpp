@@ -32,8 +32,9 @@
 
 #include "RecordSource.h"
 
-using namespace Firebird;
-using namespace Jrd;
+namespace Firebird::Jrd
+{
+
 
 bool IndexTableScan::isDependent(const StreamList& streams) const
 {
@@ -786,3 +787,6 @@ bool IndexTableScan::setupBitmaps(thread_db* tdbb, Impure* impure) const
 
 	return true;
 }
+
+
+}	// namespace Firebird::Jrd

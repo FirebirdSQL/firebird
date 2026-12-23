@@ -26,7 +26,7 @@
 #include "firebird.h"
 #include "../common/classes/Hash.h"
 
-namespace Jrd
+namespace Firebird::Jrd
 {
 	// Per-attachment cache of relation data page numbers. It is shared by all relations
 	// used by the attachment, therefore the map key is {pageSetId, sequence}.
@@ -75,7 +75,7 @@ namespace Jrd
 
 	private:
 		struct Item;
-		typedef Firebird::HashTable<Item, HASH_SIZE, Key, Item, Item> ItemMap;
+		typedef HashTable<Item, HASH_SIZE, Key, Item, Item> ItemMap;
 
 		// One cache slot. Slots are stored in the preallocated array below and are
 		// either linked into the hash table (linked == true) or waiting on the free
@@ -272,6 +272,6 @@ namespace Jrd
 		FB_SIZE_T m_hand = 0;		// clock hand, position preserved between evictions
 	};
 
-} // namespace Jrd
+} // namespace Firebird::Jrd
 
 #endif // JRD_DATAPAGENUMBERCACHE_H

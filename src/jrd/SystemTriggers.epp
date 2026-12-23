@@ -25,7 +25,7 @@
 #include "firebird/Interface.h"
 #include "../jrd/SystemTriggers.h"
 #include "../jrd/acl.h"
-#include "../jrd/constants.h"
+#include "../common/constants.h"
 #include "../jrd/ids.h"
 #include "../jrd/ini.h"
 #include "../jrd/req.h"
@@ -48,8 +48,8 @@
 
 DATABASE DB = FILENAME "ODS.RDB";
 
-using namespace Firebird;
-using namespace Jrd;
+namespace Firebird::Jrd
+{
 
 
 namespace
@@ -2005,3 +2005,5 @@ void SystemTriggers::executeAfterUpdateTriggers(thread_db* tdbb, jrd_rel* relati
 			break;
 	}
 }
+
+} // namespace Firebird::Jrd
