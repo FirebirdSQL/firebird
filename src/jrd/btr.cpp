@@ -7923,8 +7923,11 @@ static INT64_KEY make_int64_key(SINT64 q, SSHORT scale)
 	// declared scale of the column was different, actually wind up
 	// being mapped to the same key.
 
+	// Negate as unsigned: -q overflows for MIN_SINT64. This is undefined behaviour,
+	// gcc took the wrong factor because of it and made the key of 0.
+
 	int n = 0;
-	const FB_UINT64 uq = (FB_UINT64) ((q >= 0) ? q : -q);	// absolute value
+	const FB_UINT64 uq = (q >= 0) ? (FB_UINT64) q : 0 - (FB_UINT64) q;	// absolute value
 
 	while (uq < int64_scale_control[n].limit)
 		n++;
