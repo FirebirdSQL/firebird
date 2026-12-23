@@ -672,12 +672,31 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 			}
 			MAP(xdr_short, reinterpret_cast<SSHORT&>(sqldata->p_sqldata_out_message_number));
 		}
+
+		// Request packets are recycled between connections, so fields not sent by
+		// older protocols should be reset to not keep values of previous requests.
+
 		if (port->port_protocol >= PROTOCOL_STMT_TOUT)
+		{
 			MAP(xdr_u_long, sqldata->p_sqldata_timeout);
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			sqldata->p_sqldata_timeout = 0;
+
 		if (port->port_protocol >= PROTOCOL_FETCH_SCROLL)
+		{
 			MAP(xdr_u_long, sqldata->p_sqldata_cursor_flags);
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			sqldata->p_sqldata_cursor_flags = 0;
+
 		if (port->port_protocol >= PROTOCOL_INLINE_BLOB)
+		{
 			MAP(xdr_u_long, sqldata->p_sqldata_inline_blob_size);
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			sqldata->p_sqldata_inline_blob_size = 0;
+
 		DEBUG_PRINTSIZE(xdrs, p->p_operation);
 		return P_TRUE(xdrs, p);
 
@@ -701,7 +720,11 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 		MAP(xdr_short, reinterpret_cast<SSHORT&>(prep_stmt->p_sqlst_out_message_number));
 
 		if (port->port_protocol >= PROTOCOL_INLINE_BLOB)
+		{
 			MAP(xdr_u_long, prep_stmt->p_sqlst_inline_blob_size);
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			prep_stmt->p_sqlst_inline_blob_size = 0;
 
 		[[fallthrough]];
 
@@ -718,7 +741,11 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 		fixupLength(xdrs, prep_stmt->p_sqlst_buffer_length);
 
 		if (port->port_protocol >= PROTOCOL_PREPARE_FLAG)
+		{
 			MAP(xdr_short, reinterpret_cast<SSHORT&>(prep_stmt->p_sqlst_flags));
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			prep_stmt->p_sqlst_flags = 0;
 
 		DEBUG_PRINTSIZE(xdrs, p->p_operation);
 		return P_TRUE(xdrs, p);
