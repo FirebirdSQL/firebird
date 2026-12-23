@@ -554,14 +554,21 @@ blb* blb::get_array(thread_db* tdbb, jrd_tra* transaction, const bid* blob_id, B
 
 	blb* blob = open2(tdbb, transaction, blob_id, 0, 0);
 
-	if (blob->blb_length < sizeof(Ods::InternalArrayDesc) ||
-		blob->blb_length > BufferArrayDesc::CAPACITY)
+	if (blob->blb_length < sizeof(Ods::InternalArrayDesc))
 	{
 		blob->BLB_close(tdbb);
 		IBERROR(193);			// msg 193 null or invalid array
 	}
 
 	blob->BLB_get_segment(tdbb, desc, sizeof(Ods::InternalArrayDesc));
+
+	if (desc->iad_length < sizeof(Ods::InternalArrayDesc) ||
+		desc->iad_length > BufferArrayDesc::CAPACITY ||
+		desc->iad_length > blob->blb_length)
+	{
+		blob->BLB_close(tdbb);
+		IBERROR(193);			// msg 193 null or invalid array
+	}
 
 	const USHORT n = desc->iad_length - sizeof(Ods::InternalArrayDesc);
 	if (n) {
