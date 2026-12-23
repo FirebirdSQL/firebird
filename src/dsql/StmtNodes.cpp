@@ -5709,7 +5709,7 @@ const StmtNode* ExecStatementNode::execute(thread_db* tdbb, Request* request, Ex
 
 			Database* const dbb = tdbb->getDatabase();
 			Jrd::Attachment* attachment = tdbb->getAttachment();
-			const string currentUser = attachment->getUserName();
+			const string currentUser = attachment->getEffectiveUserName();
 			const string fServer = server.c_str();
 			Mapping mapping(Mapping::MAP_NO_FLAGS, NULL);
 
