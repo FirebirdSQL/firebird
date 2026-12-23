@@ -1317,13 +1317,6 @@ void rem_port::checkResponse(IStatus* warning, PACKET* packet, bool checkKeys, C
 			(Arg::Gds(pktErr) << Arg::Gds(isc_random) <<
 				"Server does not support required wire encryption").raise();
 		}
-
-		if (wcLevel != WIRE_CRYPT_DISABLED && (*cBlock->getConfig())->getDualWireKeys() &&
-			port_wirecrypt_version < WIRECRYPT_VERSION2)
-		{
-			(Arg::Gds(pktErr) << Arg::Gds(isc_random) <<
-				"Server does not support derivation of wire encryption keys to dual form").raise();
-		}
 	}
 
 	HANDSHAKE_DEBUG(fprintf(stderr, "Raising exception %d in checkResponse\n", pktErr ? pktErr : isc_net_read_err));
