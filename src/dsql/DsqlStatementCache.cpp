@@ -26,6 +26,7 @@
 #include "../jrd/Attachment.h"
 #include "../jrd/Statement.h"
 #include "../jrd/lck.h"
+#include "../jrd/tra.h"
 
 namespace Firebird::Jrd
 {
@@ -307,6 +308,34 @@ void DsqlStatementCache::buildVerifyKey(thread_db* tdbb, string& key, bool isInt
 	for (const auto& role : roles)
 	{
 		roleStr.printf("%d,%s,", int(role.length()), role.c_str());
+		key += roleStr;
+	}
+
+	// Access is verified against the effective (SQL SECURITY) user and, for EXECUTE STATEMENT
+	// WITH CALLER PRIVILEGES, against the caller object. Both must be part of the key,
+	// otherwise a verification done in an elevated context could be reused without it.
+
+	key += '|';
+
+	if (const auto ssUser = attachment->att_ss_user)
+	{
+		const auto& userName = ssUser->getUserName();
+		roleStr.printf("%d,%s,", int(userName.length()), userName.c_str());
+		key += roleStr;
+	}
+
+	key += '|';
+
+	const auto transaction = tdbb->getTransaction();
+
+	if (transaction && transaction->tra_callback_count)
+	{
+		const auto& callerName = transaction->tra_caller_name;
+		const auto objName = callerName.name.toQuotedString();
+
+		roleStr.printf("%d,%d,%s,%d,%s,", callerName.type,
+			int(objName.length()), objName.c_str(),
+			int(callerName.userName.length()), callerName.userName.c_str());
 		key += roleStr;
 	}
 }

@@ -83,6 +83,7 @@ struct index_desc;
 class Format;
 class ForNode;
 class Cursor;
+class DeclareCursorNode;
 class DeclareSubFuncNode;
 class DeclareSubProcNode;
 class DeclareVariableNode;
@@ -494,6 +495,8 @@ public:
 		outerMessagesMap(p),
 		outerVarsMap(p),
 		outerLocalTablesMap(p),
+		outerCursorsMap(p),
+		csb_cursors(p),
 		csb_schema(p),
 		csb_currentForNode(NULL),
 		csb_currentDMLNode(NULL),
@@ -619,6 +622,9 @@ public:
 	NonPooledMap<USHORT, USHORT> outerMessagesMap;	// <inner, outer>
 	NonPooledMap<USHORT, USHORT> outerVarsMap;		// <inner, outer>
 	NonPooledMap<USHORT, USHORT> outerLocalTablesMap;	// <inner, outer>
+	NonPooledMap<USHORT, USHORT> outerCursorsMap;		// <inner, outer>
+	Array<DeclareCursorNode*> csb_cursors;			// explicit cursors by number
+	bool outerMapsProcessed = false;	// blr_outer_map nodes processed by pass1
 
 	MetaName csb_schema;
 
@@ -643,6 +649,7 @@ public:
 		std::optional<USHORT> csb_cursor_number;	// Cursor number for this stream
 		std::optional<USHORT> csb_local_table_number;	// Local table number for this stream
 		bool csb_outer_local_table = false;	// Local table belongs to an outer PSQL scope
+		std::optional<StreamType> csb_outer_stream;	// Stream of the main routine (blr_outer_map_context)
 		StreamType csb_stream;			// Map user context to internal stream
 		StreamType csb_view_stream;		// stream number for view relation, below
 		USHORT csb_flags;

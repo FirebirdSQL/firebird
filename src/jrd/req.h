@@ -381,6 +381,7 @@ public:
 		return statement;
 	}
 
+	Request* getMainRequest();
 	Request* getLocalTableRequest(bool outerDecl);
 	jrd_tra* getLocalTableTransaction() const;
 	FB_UINT64 getLocalTableInstanceId(thread_db* tdbb) const;

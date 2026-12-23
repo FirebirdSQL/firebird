@@ -782,9 +782,11 @@ namespace
 
 		explicit PluginLoadInfo(const char* pluginName)
 		{
+			PathName plugName(pluginName);
 			// check for directories in pluginName
+			PathUtils::fixupSeparators(plugName);
 			PathName path, file;
-			PathUtils::splitLastComponent(path, file, pluginName);
+			PathUtils::splitLastComponent(path, file, plugName);
 			if (path.hasData())
 				(Arg::Gds(isc_pman_plugin_dirname) << pluginName).raise();
 

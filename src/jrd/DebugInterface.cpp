@@ -24,6 +24,7 @@
 #include "../jrd/Attachment.h"
 #include "../jrd/DebugInterface.h"
 #include "../jrd/blb_proto.h"
+#include "../common/utils_proto.h"
 
 
 namespace Firebird::Jrd
@@ -46,6 +47,8 @@ void DBG_parse_debug_info(thread_db* tdbb, bid* blob_id, DbgInfo& dbgInfo)
 
 void DBG_parse_debug_info(ULONG length, const UCHAR* data, DbgInfo& dbgInfo)
 {
+	fb_utils::checkThreadStackDepth();
+
 	const UCHAR* const end = data + length;
 	bool bad_format = false;
 

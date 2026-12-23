@@ -122,9 +122,25 @@ namespace Firebird::Jrd {
 			bool irsb_active;
 			State irsb_state;
 			FB_UINT64 irsb_position;
+			bool irsb_busy;
 		};
 
 	public:
+		// Marks the cursor as busy during OPEN and FETCH, raising an error if it's already busy.
+		// This prevents a subroutine called by the cursor query to reenter the cursor.
+		class BusyGuard
+		{
+		public:
+			BusyGuard(Request* request, const Cursor* cursor);
+			~BusyGuard();
+
+			BusyGuard(const BusyGuard&) = delete;
+			BusyGuard& operator=(const BusyGuard&) = delete;
+
+		private:
+			Impure* impure;
+		};
+
 		Cursor(CompilerScratch* csb, const RecordSource* rsb, const RseNode* rse,
 			   bool updateCounters, ULONG line, ULONG column, const MetaName& name);
 
@@ -139,6 +155,7 @@ namespace Firebird::Jrd {
 		bool fetchRelative(thread_db* tdbb, SINT64 offset) const;
 
 		void checkState(Request* request) const;
+		void checkNotBusy(Request* request) const;
 
 		bool isUpdateCounters() const
 		{

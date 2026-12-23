@@ -566,6 +566,19 @@ static void getMultiPartConnectParameter(T& putTo, ClumpletReader& id, UCHAR par
 
 // delayed authentication block for auth callback
 
+const FB_SIZE_T MAX_AUTH_HANDSHAKE_BYTES = 8 * MAX_DPB_SIZE;
+
+static void addHandshakeBytes(rem_port* port, FB_SIZE_T length)
+{
+	if (length > MAX_AUTH_HANDSHAKE_BYTES ||
+		port->port_auth_recv_bytes > MAX_AUTH_HANDSHAKE_BYTES - length)
+	{
+		(Arg::Gds(isc_login) << Arg::Gds(isc_auth_handshake_limit)).raise();
+	}
+
+	port->port_auth_recv_bytes += length;
+}
+
 class ServerAuth : public GlobalStorage, public ServerAuthBase
 {
 public:
@@ -580,6 +593,9 @@ public:
 		  hopsCount(0),
 		  authPort(port)
 	{
+		authPort->port_auth_started = time(NULL);
+		authPort->port_auth_recv_bytes = 0;
+
 		if (!authPort->port_srv_auth_block)
 		{
 			authPort->port_srv_auth_block = FB_NEW SrvAuthBlock(authPort);
@@ -625,6 +641,7 @@ public:
 					getMultiPartConnectParameter(u, *aPb, tags->specific_data);
 				else
 					aPb->getData(u);
+				addHandshakeBytes(authPort, u.getCount());
 				authPort->port_srv_auth_block->setDataForPlugin(u);
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: ServerAuth(): plugin data is %u len\n", static_cast<unsigned>(u.getCount())));
 			}
@@ -647,6 +664,7 @@ public:
 				memcpy(u.getBuffer(len), &pwt[2], len);
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: ServerAuth(): CALLED des locally\n"));
 			}
+			addHandshakeBytes(authPort, u.getCount());
 			authPort->port_srv_auth_block->setDataForPlugin(u);
 		}
 #ifdef WIN_NT
@@ -655,6 +673,7 @@ public:
 			authPort->port_srv_auth_block->setPluginName("Win_Sspi");
 			authPort->port_srv_auth_block->setPluginList("Win_Sspi");
 			aPb->getData(u);
+			addHandshakeBytes(authPort, u.getCount());
 			authPort->port_srv_auth_block->setDataForPlugin(u);
 		}
 #endif
@@ -681,6 +700,7 @@ public:
 
 		if (authPort->port_srv_auth_block->authCompleted())
 		{
+			authPort->port_auth_started = 0;
 			accept(send, &authPort->port_srv_auth_block->authBlockWriter);
 			return true;
 		}
@@ -742,6 +762,7 @@ public:
 				loginSuccess(userName, authPort->getRemoteId());
 				authServer = NULL;
 				authPort->port_srv_auth_block->authCompleted(true);
+				authPort->port_auth_started = 0;
 				accept(send, &authPort->port_srv_auth_block->authBlockWriter);
 				return true;
 
@@ -1799,6 +1820,7 @@ void SRVR_multi_thread( rem_port* main_port, USHORT flags)
 							port->setRecvState(recvState);
 							portGuard.leave();
 
+							REMOTE_free_packet(port, &request->req_receive);
 							free_request(request);
 							request = 0;
 							port = 0;
@@ -1950,6 +1972,15 @@ bool wireEncryption(rem_port* port, ClumpletReader& id)
 	}
 
 	int serverCrypt = port->getPortConfig()->getWireCrypt(WC_SERVER);
+	if (serverCrypt == WIRE_CRYPT_ASYMMETRIC)
+		serverCrypt = WIRE_CRYPT_REQUIRED;
+	else
+		port->port_crypt_asymmetric = WIRECRYPT_SYMMETRIC;
+
+	bool clientAsymmSupport = id.find(CNCT_asymm_crypt);
+	if (clientAsymmSupport)
+		port->port_crypt_asymmetric = WIRECRYPT_ASYMMETRIC;
+
 	if (wcCompatible[clientCrypt][serverCrypt] == WIRECRYPT_BROKEN)
 	{
 		Arg::Gds(isc_wirecrypt_incompatible).raise();
@@ -2534,6 +2565,11 @@ static void attach_database(rem_port* port, P_OP operation, P_ATCH* attach, PACK
 	WIRECRYPT_DEBUG(fprintf(stderr, "Line encryption %sabled on attach\n", port->port_crypt_complete ? "en" : "dis"));
 	if (port->port_crypt_level == WIRECRYPT_REQUIRED && !port->port_crypt_complete)
 	{
+		if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
+		{
+			(Arg::Gds(isc_random) <<
+				"Client attempted to attach unencrypted but asymmetric wire encryption is required").raise();
+		}
 		Arg::Gds(isc_miss_wirecrypt).raise();
 	}
 
@@ -5427,6 +5463,26 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 }
 
 
+static FB_SIZE_T auth_packet_bytes(const PACKET* receive)
+{
+	switch (receive->p_operation)
+	{
+	case op_trusted_auth:
+		return receive->p_trau.p_trau_data.cstr_length;
+
+	case op_cont_auth:
+		return static_cast<FB_SIZE_T>(receive->p_auth_cont.p_data.cstr_length) +
+			receive->p_auth_cont.p_name.cstr_length +
+			receive->p_auth_cont.p_list.cstr_length +
+			receive->p_auth_cont.p_keys.cstr_length;
+
+	default:
+		fb_assert(false);
+		return 0;
+	}
+}
+
+
 static bool continue_authentication(rem_port* port, PACKET* send, PACKET* receive)
 {
 /**************************************
@@ -5455,6 +5511,8 @@ static bool continue_authentication(rem_port* port, PACKET* send, PACKET* receiv
 	{
 		try
 		{
+			addHandshakeBytes(port, auth_packet_bytes(receive));
+
 			if (receive->p_operation == op_trusted_auth)
 			{
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: trusted_auth\n"));
@@ -5526,13 +5584,22 @@ ISC_STATUS rem_port::put_segment(P_OP op, P_SGMT * segment, PACKET* sendL)
 
 	while (p < end)
 	{
-		length = *p++;
-		length += *p++ << 8;
-		const ULONG max_length = end - p;
-		if (length > max_length)
+		ULONG remaining = end - p;
+		ULONG needed = sizeof(USHORT);
+
+		if (remaining >= needed)
+		{
+			length = *p++;
+			length += *p++ << 8;
+
+			remaining -= needed;
+			needed = length;
+		}
+
+		if (needed > remaining)
 		{
 			return send_error(this, sendL,
-				Arg::Gds(isc_batch_big_seg2) << Arg::Num(length) << Arg::Num(max_length));
+				Arg::Gds(isc_batch_big_seg2) << Arg::Num(needed) << Arg::Num(remaining));
 		}
 
 		blob->rbl_iface->putSegment(&status_vector, length, p);
@@ -6428,6 +6495,11 @@ static void attach_service(rem_port* port, P_ATCH* attach, PACKET* sendL)
 	WIRECRYPT_DEBUG(fprintf(stderr, "Line encryption %sabled on attach svc\n", port->port_crypt_complete ? "en" : "dis"));
 	if (port->port_crypt_level == WIRECRYPT_REQUIRED && !port->port_crypt_complete)
 	{
+		if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED)
+		{
+			(Arg::Gds(isc_random) <<
+				"Client attempted to attach unencrypted but asymmetric wire encryption is required").raise();
+		}
 		Arg::Gds(isc_miss_wirecrypt).raise();
 	}
 
@@ -6654,7 +6726,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 {
 	try
 	{
-		ICryptKey* key = NULL;
+		InternalCryptKey* key = NULL;
 		PathName keyName(crypt->p_key.cstr_address, crypt->p_key.cstr_length);
 		if (getPortConfig()->getWireCrypt(WC_SERVER) != WIRE_CRYPT_DISABLED)
 		{
@@ -6699,7 +6771,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 			(Arg::Gds(isc_wirecrypt_plugin) << plugName).raise();
 		}
 
-		// Initialize crypt key
+		// Set initialization vector
 		LocalStatus ls;
 		CheckStatusWrapper st(&ls);
 		const UCharBuffer* specificData = this->findSpecificData(keyName, plugName);
@@ -6708,6 +6780,14 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 			cp.plugin()->setSpecificData(&st, keyName.c_str(), specificData->getCount(), specificData->begin());
 			check(&st, isc_wish_list);
 		}
+
+		// Check asymmetric support
+		if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC)
+			key->makeAsymmetric(true);
+		if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED && !key->isAsymmetric())
+			(Arg::Gds(isc_random) << "Asymmetric wire encryption required").raise();
+
+		// Initialize crypt key
 		cp.plugin()->setKey(&st, key);
 		check(&st);
 
@@ -6715,6 +6795,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 		port_crypt_plugin = cp.plugin();
 		port_crypt_plugin->addRef();
 		port_crypt_complete = true;
+		port_asymmetric_wire = key->isAsymmetric();
 		port_crypt_name = cp.name();
 
 		send_response(sendL, 0, 0, &st, false);
@@ -7043,6 +7124,7 @@ static THREAD_ENTRY_DECLARE loopThread(THREAD_ENTRY_PARAM)
 
 							if (new_request->req_receive.p_operation == op_partial)
 							{
+								REMOTE_free_packet(port, &new_request->req_receive);
 								free_request(new_request);
 								port->setRecvState(recvState);
 							}
@@ -7729,12 +7811,18 @@ bool SrvAuthBlock::extractNewKeys(CSTRING* to, ULONG flags)
 	{
 		for (unsigned n = 0; n < newKeys.getCount(); ++n)
 		{
+			// Skip incompatible keys
+			if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED && !newKeys[n]->isAsymmetric())
+				continue;
+
 			const PathName& t = newKeys[n]->keyName;
 			PathName plugins = knownCryptKeyTypes()[t];
 			if (plugins.hasData())
 			{
 				lastExtractedKeys.insertString(TAG_KEY_TYPE, t);
 				lastExtractedKeys.insertString(TAG_KEY_PLUGINS, plugins);
+				if (port->port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC)	// i.e. client ready for asymmetric mode
+					lastExtractedKeys.insertInt(TAG_ASYMMETRIC, 1);
 
 				if (port->port_protocol < PROTOCOL_VERSION16)
 					continue;

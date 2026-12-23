@@ -29,6 +29,7 @@
 #include "../common/classes/array.h"
 #include "../common/classes/NestConst.h"
 #include "../common/classes/TriState.h"
+#include "../common/utils_proto.h"
 #include <functional>
 #include <initializer_list>
 #include <type_traits>
@@ -128,6 +129,8 @@ public:
 	{
 		if (!node)
 			return NULL;
+
+		fb_utils::checkThreadStackDepth();
 
 		return node->dsqlPass(dsqlScratch);
 	}
@@ -370,6 +373,8 @@ public:
 		if (!*node)
 			return;
 
+		fb_utils::checkThreadStackDepth();
+
 		*node = (*node)->pass1(tdbb, csb);
 	}
 
@@ -507,6 +512,7 @@ public:
 		TYPE_CURRENT_ROLE,
 		TYPE_CURRENT_SCHEMA,
 		TYPE_CURRENT_USER,
+		TYPE_OUTER_CURSOR_FIELD,
 		TYPE_DERIVED_EXPR,
 		TYPE_DECODE,
 		TYPE_DEFAULT,
@@ -600,6 +606,8 @@ public:
 		if (!*node)
 			return;
 
+		fb_utils::checkThreadStackDepth();
+
 		*node = (*node)->pass2(tdbb, csb);
 	}
 
@@ -609,6 +617,8 @@ public:
 
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor)
 	{
+		fb_utils::checkThreadStackDepth();
+
 		bool ret = false;
 
 		NodeRefsHolder holder(visitor.getPool());
@@ -1686,6 +1696,8 @@ public:
 	{
 		if (!*node)
 			return;
+
+		fb_utils::checkThreadStackDepth();
 
 		if (parentStmt)
 			(*node)->parentStmt = parentStmt;

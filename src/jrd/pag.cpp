@@ -1909,7 +1909,7 @@ ULONG PageSpace::usedPages()
 
 		used += pip->pip_min & (~7);
 		const UCHAR* bytes = pip->pip_bits + pip->pip_min / 8;
-		const UCHAR* const end = pip->pip_bits + pip->pip_used / 8;
+		const UCHAR* const end = pip->pip_bits + (pip->pip_used + 7) / 8;
 		for (; bytes < end; bytes++)
 		{
 			used += 8 - bitsInByte[*bytes];

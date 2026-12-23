@@ -33,6 +33,7 @@ namespace Firebird::Jrd
 
 	bool    CVT2_get_binary_comparable_desc(dsc*, const dsc*, const dsc*);
 	int		CVT2_compare(const dsc*, const dsc*, DecimalStatus);
+	bool	CVT2_same_strings(const dsc*, const dsc*, DecimalStatus);
 	int		CVT2_blob_compare(const dsc*, const dsc*, DecimalStatus);
 	USHORT	CVT2_make_string2(const dsc*, TTypeId, UCHAR**, Jrd::MoveBuffer&, DecimalStatus);
 	void	CVT2_make_metaname(const dsc* desc, Jrd::MetaName& name, DecimalStatus);

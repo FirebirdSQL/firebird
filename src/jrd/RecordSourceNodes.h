@@ -744,7 +744,8 @@ public:
 		FLAG_DSQL_COMPARATIVE	= 0x10,		// transformed from DSQL ComparativeBoolNode
 		FLAG_LATERAL			= 0x20,		// lateral derived table
 		FLAG_SKIP_LOCKED		= 0x40,		// skip locked
-		FLAG_SUB_QUERY			= 0x80		// sub-query
+		FLAG_SUB_QUERY			= 0x80,		// sub-query
+		FLAG_ORDER_DEPENDENT	= 0x100		// order of the leading stream must be preserved
 	};
 
 	bool isInnerJoin() const

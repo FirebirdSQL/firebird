@@ -173,6 +173,8 @@ namespace
 
 		void parseExpr(int* parseFlagOut)
 		{
+			fb_utils::checkThreadStackDepth();
+
 			while (true)
 			{
 				int parseFlags;

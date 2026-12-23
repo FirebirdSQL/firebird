@@ -4624,6 +4624,7 @@ const
 	isc_spb_num_db = byte(6);
 	isc_spb_sts_table = byte(64);
 	isc_spb_sts_schema = byte(65);
+	isc_spb_sts_tablespace = byte(66);
 	isc_spb_sts_data_pages = $01;
 	isc_spb_sts_db_log = $02;
 	isc_spb_sts_hdr_pages = $04;
@@ -4632,6 +4633,7 @@ const
 	isc_spb_sts_record_versions = $20;
 	isc_spb_sts_nocreation = $80;
 	isc_spb_sts_encryption = $100;
+	isc_spb_sts_user_tablespaces = $200;
 	isc_spb_nbk_level = byte(5);
 	isc_spb_nbk_file = byte(6);
 	isc_spb_nbk_direct = byte(7);
@@ -6098,6 +6100,9 @@ const
 	 isc_tablespace_name = 335545345;
 	 isc_ts_file_not_exists = 335545346;
 	 isc_ts_file_dup = 335545347;
+	 isc_stack_size_limit = 335545348;
+	 isc_too_long_format_string = 335545349;
+	 isc_cursor_busy = 335545350;
 	 isc_gfix_db_name = 335740929;
 	 isc_gfix_invalid_sw = 335740930;
 	 isc_gfix_incmp_sw = 335740932;
@@ -6167,6 +6172,10 @@ const
 	 isc_upd_ins_cannot_default = 336003113;
 	 isc_dsql_ltt_invalid_reference = 336003114;
 	 isc_dsql_using_statement_must_contain_clause = 336003115;
+	 isc_dsql_mixed_named_positional_params = 336003116;
+	 isc_dsql_param_datatype_unknown = 336003117;
+	 isc_dsql_named_param_output_conflict = 336003118;
+	 isc_dsql_merge_unreachable_when = 336003119;
 	 isc_dyn_filter_not_found = 336068645;
 	 isc_dyn_func_not_found = 336068649;
 	 isc_dyn_index_not_found = 336068656;

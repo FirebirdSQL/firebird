@@ -381,6 +381,8 @@ namespace Firebird::fb_utils {
 		T* m_value;
 	};
 
+	void checkThreadStackDepth();
+
 } // namespace fb_utils
 
 #endif // INCLUDE_UTILS_PROTO_H

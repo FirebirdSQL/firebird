@@ -73,6 +73,26 @@ public:
 	{
 	}
 
+	class BufferArrayDesc
+	{
+	public:
+		static constexpr USHORT MAX_DIMENSIONS = 16;
+		static constexpr USHORT CAPACITY = IAD_LEN(MAX_DIMENSIONS);
+
+		Ods::InternalArrayDesc* operator->() { return &desc; }
+		const Ods::InternalArrayDesc* operator->() const { return &desc; }
+
+		operator Ods::InternalArrayDesc*() { return &desc; }
+		explicit operator char*() { return memory; }
+
+	private:
+		union
+		{
+			char memory[CAPACITY];
+			Ods::InternalArrayDesc desc;
+		};
+	};
+
 	jrd_rel* blb_relation = nullptr; // Relation, if known
 	JBlob* blb_interface = nullptr;
 
@@ -103,7 +123,7 @@ public:
 	bool	BLB_close(thread_db*);
 	static blb*	create(thread_db*, jrd_tra*, bid*);
 	static blb* create2(thread_db*, jrd_tra*, bid*, USHORT, const UCHAR*, bool = false);
-	static blb* get_array(thread_db*, jrd_tra*, const bid*, Ods::InternalArrayDesc*);
+	static blb* get_array(thread_db*, jrd_tra*, const bid*, BufferArrayDesc&);
 	ULONG	BLB_get_data(thread_db*, UCHAR*, SLONG, bool = true);
 	USHORT	BLB_get_segment(thread_db*, void*, USHORT);
 	static SLONG get_slice(thread_db*, jrd_tra*, const bid*, const UCHAR*, USHORT,

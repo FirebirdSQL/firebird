@@ -716,7 +716,8 @@ public:
 	explicit DerivedExprNode(MemoryPool& pool)
 		: TypedNode<ValueExprNode, ExprNode::TYPE_DERIVED_EXPR>(pool),
 		  arg(NULL),
-		  internalStreamList(pool)
+		  internalStreamList(pool),
+		  outerStreamList(pool)
 	{
 	}
 
@@ -773,6 +774,7 @@ public:
 public:
 	NestConst<ValueExprNode> arg;
 	Array<StreamType> internalStreamList;
+	Array<StreamType> outerStreamList;	// main routine streams, when used in a sub-routine
 	std::optional<USHORT> cursorNumber;
 };
 
@@ -916,6 +918,7 @@ public:
 private:
 	static dsql_fld* resolveContext(DsqlCompilerScratch* dsqlScratch,
 		const QualifiedName& qualifier, dsql_ctx* context);
+	ValueExprNode* resolveOuterCursorField(DsqlCompilerScratch* dsqlScratch);
 
 public:
 	QualifiedName dsqlQualifier;
@@ -926,6 +929,7 @@ public:
 	const Format* format;
 	const StreamType fieldStream;
 	std::optional<USHORT> cursorNumber;
+	std::optional<StreamType> outerStream;	// main routine stream, when used in a sub-routine
 	const USHORT fieldId;
 	const bool byId;
 	bool dsqlCursorField;
@@ -1124,6 +1128,54 @@ public:
 	const MetaName name;
 	NestConst<ValueExprNode> value;
 	NestConst<ImplicitJoin> implicitJoin;
+};
+
+
+// Reference to <cursor>.<field> of an explicit cursor declared in the main routine,
+// used in sub-routines. The main routine select list item is generated in the sub-routine BLR
+// with the cursor contexts mapped to inner ones (blr_outer_map_context).
+class DsqlOuterCursorFieldNode final : public TypedNode<ValueExprNode, ExprNode::TYPE_OUTER_CURSOR_FIELD>
+{
+public:
+	DsqlOuterCursorFieldNode(MemoryPool& pool, ValueExprNode* aItem)
+		: TypedNode<ValueExprNode, ExprNode::TYPE_OUTER_CURSOR_FIELD>(pool),
+		  item(aItem)
+	{
+	}
+
+public:
+	string internalPrint(NodePrinter& printer) const override;
+	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
+	void setParameterName(dsql_par* parameter) const override;
+	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
+	void make(DsqlCompilerScratch* dsqlScratch, dsc* desc) override;
+	bool dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const override;
+
+	static DsqlOuterCursorFieldNode* create(DsqlCompilerScratch* dsqlScratch,
+		const DeclareCursorNode* cursor, ValueExprNode* item);
+
+	void putOuterReferences(DsqlCompilerScratch* dsqlScratch);
+
+	void getDesc(thread_db* /*tdbb*/, CompilerScratch* /*csb*/, dsc* /*desc*/) override
+	{
+		fb_assert(false);
+	}
+
+	ValueExprNode* copy(thread_db* /*tdbb*/, NodeCopier& /*copier*/) const override
+	{
+		fb_assert(false);
+		return nullptr;
+	}
+
+	dsc* execute(thread_db* /*tdbb*/, Request* /*request*/) const override
+	{
+		fb_assert(false);
+		return nullptr;
+	}
+
+public:
+	NestConst<ValueExprNode> item;	// select list item of the cursor (main routine node)
+	dsc dsqlDesc{};
 };
 
 
@@ -1747,6 +1799,7 @@ public:
 	dsc* execute(thread_db* tdbb, Request* request) const override;
 
 public:
+	MetaName dsqlName;
 	dsql_par* dsqlParameter = nullptr;
 	NestConst<MessageNode> message;
 	NestConst<ParameterNode> argFlag;
@@ -1844,6 +1897,8 @@ public:
 	QualifiedName dsqlQualifier;
 	NestConst<RecordSourceNode> dsqlRelation;
 	StreamType recStream;
+	std::optional<StreamType> outerStream;	// main routine stream, when used in a sub-routine
+	std::optional<USHORT> cursorNumber;
 	const UCHAR blrOp;
 	bool aggregate;
 };
@@ -2437,6 +2492,7 @@ public:
 	NestConst<DeclareVariableNode> varDecl;
 	NestConst<ItemInfo> varInfo;
 	USHORT varId = 0;
+	USHORT dsqlNamedParamIndex = 0;
 	bool outerDecl = false;
 };
 

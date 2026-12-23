@@ -880,7 +880,13 @@ bool LocalTableSourceNode::dsqlMatch(DsqlCompilerScratch* /*dsqlScratch*/, const
 void LocalTableSourceNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
 	dsqlScratch->appendUChar(blr_local_table_id);
-	dsqlScratch->appendUShort(tableNumber);
+
+	// A main routine local table referenced by a main routine node generated in a sub-routine.
+	// It's registered by DsqlOuterCursorFieldNode::putOuterReferences.
+	if (dsqlScratch->outerContextsRemap && !outerDecl)
+		dsqlScratch->appendUShort(dsqlScratch->getOuterLocalTableNumber(tableNumber));
+	else
+		dsqlScratch->appendUShort(tableNumber);
 	appendContextAlias(dsqlScratch, alias); // dsqlContext->ctx_alias?
 
 	GEN_stuff_context(dsqlScratch, dsqlContext);
@@ -3981,6 +3987,15 @@ RseNode* RseNode::processPossibleJoins(thread_db* tdbb, CompilerScratch* csb)
 	const auto projection = rse_projection;
 	rse_projection = nullptr;
 
+	// If the DISTINCT projection is moved outside the semi-join, the sort node
+	// has to follow it: the unique-sort reorders the rows, so an ORDER BY
+	// satisfied inside the wrapped stream would be destroyed by it
+
+	const auto sorted = projection ? rse_sorted : nullptr;
+
+	if (projection)
+		rse_sorted = nullptr;
+
 	const auto orgFlags = flags;
 	flags = 0;
 
@@ -3998,6 +4013,18 @@ RseNode* RseNode::processPossibleJoins(thread_db* tdbb, CompilerScratch* csb)
 		newRse->rse_jointype = item.semiJoin ? SEMI_JOIN : ANTI_JOIN;
 		newRse->rse_boolean = item.boolean;
 
+		// Unless the sort node was moved together with the projection, the
+		// ORDER BY is satisfied inside the wrapped relation, so the plans of
+		// all the special joins on top of it must preserve the order of their
+		// outer (leading) stream, otherwise the sorted output gets destroyed.
+		// Currently the flag is set but not used: both loop and hash joins
+		// produce output in the order of their outer stream. Algorithms that
+		// reorder the rows (e.g. a merge join sorting by the join keys) must
+		// either honor the flag or get disabled for such joins.
+
+		if (rse_sorted)
+			newRse->flags |= FLAG_ORDER_DEPENDENT;
+
 		rse = newRse;
 	}
 
@@ -4011,6 +4038,7 @@ RseNode* RseNode::processPossibleJoins(thread_db* tdbb, CompilerScratch* csb)
 		newRse->rse_first = first;
 		newRse->rse_skip = skip;
 		newRse->rse_projection = projection;
+		newRse->rse_sorted = sorted;
 
 		rse = newRse;
 	}

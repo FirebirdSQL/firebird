@@ -42,7 +42,8 @@ namespace Firebird::Jrd
 	bool PASS1_compare_alias(const ObjectsArray<QualifiedName>& contextAlias,
 		const ObjectsArray<QualifiedName>& lookupAlias);
 	BoolExprNode* PASS1_compose(BoolExprNode*, BoolExprNode*, UCHAR);
-	DeclareCursorNode* PASS1_cursor_name(DsqlCompilerScratch*, const MetaName&, USHORT, bool);
+	DeclareCursorNode* PASS1_cursor_name(DsqlCompilerScratch*, const MetaName&, USHORT, bool,
+		bool* outerDecl = nullptr);
 	RseNode* PASS1_derived_table(DsqlCompilerScratch*, SelectExprNode*, const char*,
 		const SelectNode* = nullptr);
 	void PASS1_expand_contexts(DsqlContextStack& contexts, dsql_ctx* context);
@@ -63,6 +64,5 @@ namespace Firebird::Jrd
 	bool PASS1_set_parameter_type(DsqlCompilerScratch*, ValueExprNode*, NestConst<ValueExprNode>, bool);
 	ValueListNode* PASS1_sort(DsqlCompilerScratch*, ValueListNode*, ValueListNode*);
 } // namespace Firebird::Jrd
-
 
 #endif // DSQL_PASS1_PROTO_H

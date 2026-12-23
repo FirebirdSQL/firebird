@@ -81,6 +81,7 @@ extern const char*	GCPolicyCombined;
 inline constexpr int WIRE_CRYPT_DISABLED = 0;
 inline constexpr int WIRE_CRYPT_ENABLED = 1;
 inline constexpr int WIRE_CRYPT_REQUIRED = 2;
+inline constexpr int WIRE_CRYPT_ASYMMETRIC = 3;
 
 enum WireCryptMode {WC_CLIENT, WC_SERVER};		// Have different defaults
 

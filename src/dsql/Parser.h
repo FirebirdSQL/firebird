@@ -239,6 +239,8 @@ private:
 	void transformString(const char* start, unsigned length, string& dest);
 	string makeParseStr(const Position& p1, const Position& p2);
 	ParameterNode* make_parameter();
+	ParameterNode* makeNamedParameter(const MetaName& name);
+	USHORT getNamedParamIndex(const MetaName& name);
 
 	// Set the value of a clause, checking if it was already specified.
 
@@ -398,6 +400,7 @@ private:
 	CharSet* metadataCharSet;
 	string transformedString;
 	GenericMap<NonPooled<IntlString*, StrMark> > strMarks;
+	LeftPooledMap<MetaName, USHORT> namedParams;
 	bool stmt_ambiguous;
 	DsqlStatement* parsedStatement = nullptr;
 

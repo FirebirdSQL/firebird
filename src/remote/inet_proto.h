@@ -35,7 +35,7 @@ namespace Firebird
 
 namespace Firebird::Remote
 {
-	rem_port*	INET_analyze(ClntAuthBlock*, const PathName&, const TEXT*,
+	rem_port*	INET_analyze(ClntAuthBlock&, const PathName&, const TEXT*,
 							 bool, ClumpletReader&, RefPtr<const Config>*,
 							 const PathName*, ICryptKeyCallback*, int af = AF_UNSPEC);
 	rem_port*	INET_connect(const TEXT*, struct packet*, USHORT, ClumpletReader*,
