@@ -11266,10 +11266,6 @@ bool get_foreign_table_option(BurpGlobals* tdgbl)
 		{
 			switch (attribute)
 			{
-				case rec_foreign_table_option:
-					eat_text(tdgbl);
-					break;
-
 				case att_foreign_table_option_schema_name:
 					eat_text(tdgbl);
 					break;
