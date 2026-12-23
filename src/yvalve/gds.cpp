@@ -443,6 +443,10 @@ static constexpr UCHAR
 				   op_pad, op_line, 0 },
 	list_function[] = { op_line, op_verb, op_verb, op_within_group_order, 0 },
 	agg_function[] = { op_byte, op_literal, op_byte, op_line, op_args, op_within_group_order, 0 },
+	package_reference[] = { op_byte, op_line, op_indent, op_byte, op_literal,
+				   op_line, op_indent, op_byte, op_literal,
+				   op_line, op_indent, op_byte, op_literal,
+				   op_line, 0 },
 	custom_agg_function[] = { op_custom_agg_function, 0 };
 
 
