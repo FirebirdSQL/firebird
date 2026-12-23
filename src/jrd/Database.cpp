@@ -507,9 +507,20 @@ namespace Jrd
 	{
 		if (dbb_ast_flags & DBB_repl_reset)
 		{
-			fb_assert(dbb_repl_set_lock->lck_logical == LCK_none);
-			LCK_lock(tdbb, dbb_repl_set_lock, LCK_SR, LCK_WAIT);
-			dbb_ast_flags &= ~DBB_repl_reset;
+			SyncLockGuard guard(&dbb_repl_sync, SYNC_EXCLUSIVE, FB_FUNCTION);
+
+			if (dbb_ast_flags & DBB_repl_reset)
+			{
+				if (!dbb_repl_set_lock)
+				{
+					dbb_repl_set_lock = FB_NEW_RPT(*dbb_permanent, 0)
+						Lock(tdbb, 0, LCK_repl_tables, this, blockingAstReplSet);
+				}
+
+				fb_assert(dbb_repl_set_lock->lck_logical == LCK_none);
+				LCK_lock(tdbb, dbb_repl_set_lock, LCK_SR, LCK_WAIT);
+				dbb_ast_flags &= ~DBB_repl_reset;
+			}
 		}
 	}
 
@@ -899,6 +910,12 @@ namespace Jrd
 
 		dbb_internal.grow(irq_MAX);
 		dbb_dyn_req.grow(drq_MAX);
+
+		// The replication set lock is not taken yet, so the first call of
+		// checkReplSetLock() must take it. Otherwise this process caches
+		// the replication state of relations without the lock and never gets
+		// the AST when another process changes the replication set.
+		dbb_ast_flags |= DBB_repl_reset;
 	}
 
 	bool Database::GlobalObjectHolder::incTempCacheUsage(FB_SIZE_T size)
