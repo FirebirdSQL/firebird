@@ -1299,7 +1299,7 @@ void Monitoring::putRequest(SnapshotData::DumpRecord& record, const Request* req
 	const Statement* const statement = request->getStatement();
 
 	// Since ODS 13.1 statement text and plan is put into mon$compiled_statements
-	if (dbb->getEncodedOdsVersion() < ODS_13_1)
+	if (dbb->getEncodedOdsVersion() < ODS_13_1 || !dbb->dbb_config->getFillMonCompiledStatements())
 	{
 		// sql text
 		if (statement->sqlText)
@@ -1567,25 +1567,28 @@ void Monitoring::dumpAttachment(thread_db* tdbb, Attachment* attachment, ULONG g
 
 	// Call stack information
 
-	for (transaction = attachment->att_transactions; transaction;
-		 transaction = transaction->tra_next)
+	if (dbb->dbb_config->getFillMonCallStack())
 	{
-		for (Request* request = transaction->tra_requests;
-			request && (request->req_flags & req_active) && (request->req_transaction == transaction);
-			request = request->req_caller)
+		for (transaction = attachment->att_transactions; transaction;
+			transaction = transaction->tra_next)
 		{
-			request->adjustCallerStats();
-
-			if (!(request->getStatement()->flags &
-					(Statement::FLAG_INTERNAL | Statement::FLAG_SYS_TRIGGER)) &&
-				request->req_caller)
+			for (Request* request = transaction->tra_requests;
+				request && (request->req_flags & req_active) && (request->req_transaction == transaction);
+				request = request->req_caller)
 			{
-				putCall(record, request);
+				request->adjustCallerStats();
+
+				if (!(request->getStatement()->flags &
+					(Statement::FLAG_INTERNAL | Statement::FLAG_SYS_TRIGGER)) &&
+					request->req_caller)
+				{
+					putCall(record, request);
+				}
 			}
 		}
 	}
 
-	if (dbb->getEncodedOdsVersion() >= ODS_13_1)
+	if (dbb->getEncodedOdsVersion() >= ODS_13_1 && dbb->dbb_config->getFillMonCompiledStatements())
 	{
 		// Statement information, must be put into dump before requests
 
@@ -1601,15 +1604,20 @@ void Monitoring::dumpAttachment(thread_db* tdbb, Attachment* attachment, ULONG g
 
 	// Request information
 
-	for (const auto request : attachment->att_requests)
+	if (dbb->dbb_config->getFillMonStatements())
 	{
-		const auto statement = request->getStatement();
-
-		if (!(statement->flags & (Statement::FLAG_INTERNAL | Statement::FLAG_SYS_TRIGGER)))
+		for (const auto request : attachment->att_requests)
 		{
-			const string plan = (dbb->getEncodedOdsVersion() >= ODS_13_1) ?
-				"" : Optimizer::getPlan(tdbb, statement, true);
-			putRequest(record, request, plan);
+			const auto statement = request->getStatement();
+
+			if (!(statement->flags & (Statement::FLAG_INTERNAL | Statement::FLAG_SYS_TRIGGER)))
+			{
+				const bool fillPlan = (dbb->getEncodedOdsVersion() < ODS_13_1) ||
+					!dbb->dbb_config->getFillMonCompiledStatements();
+
+				const string plan = fillPlan ? Optimizer::getPlan(tdbb, statement, true) : "";
+				putRequest(record, request, plan);
+			}
 		}
 	}
 }

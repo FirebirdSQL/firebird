@@ -196,6 +196,9 @@ enum ConfigKey
 	KEY_OUTER_JOIN_CONVERSION,
 	KEY_SUBQUERY_CONVERSION,
 	KEY_ALLOW_UPDATE_OVERWRITE,
+	KEY_FILL_MON_COMPILED_STATEMENTS,
+	KEY_FILL_MON_STATEMENTS,
+	KEY_FILL_MON_CALL_STACK,
 	MAX_CONFIG_KEY		// keep it last
 };
 
@@ -317,7 +320,10 @@ constexpr ConfigEntry entries[MAX_CONFIG_KEY] =
 	{TYPE_BOOLEAN,	"OptimizeForFirstRows",		false,	false},
 	{TYPE_BOOLEAN,	"OuterJoinConversion",		false,	true},
 	{TYPE_BOOLEAN,	"SubQueryConversion",		false,	false},
-	{TYPE_BOOLEAN,	"AllowUpdateOverwrite",		false,	true}
+	{TYPE_BOOLEAN,	"AllowUpdateOverwrite",		false,	true},
+	{TYPE_BOOLEAN,	"FillMonCompiledStatements",	false,	true},
+	{TYPE_BOOLEAN,	"FillMonStatements",		false,	true},
+	{TYPE_BOOLEAN,	"FillMonCallStack",			false,	true}
 };
 
 
@@ -657,6 +663,12 @@ public:
 	CONFIG_GET_PER_DB_BOOL(getSubQueryConversion, KEY_SUBQUERY_CONVERSION);
 
 	CONFIG_GET_PER_DB_BOOL(getAllowUpdateOverwrite, KEY_ALLOW_UPDATE_OVERWRITE);
+
+	CONFIG_GET_PER_DB_BOOL(getFillMonCompiledStatements, KEY_FILL_MON_COMPILED_STATEMENTS);
+
+	CONFIG_GET_PER_DB_BOOL(getFillMonStatements, KEY_FILL_MON_STATEMENTS);
+
+	CONFIG_GET_PER_DB_BOOL(getFillMonCallStack, KEY_FILL_MON_CALL_STACK);
 };
 
 // Implementation of interface to access master configuration file
