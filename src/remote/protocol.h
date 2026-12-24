@@ -441,7 +441,7 @@ inline constexpr UCHAR CNCT_plugin_name			= 8;	// Name of plugin, which generate
 inline constexpr UCHAR CNCT_login				= 9;	// Same data as isc_dpb_user_name
 inline constexpr UCHAR CNCT_plugin_list			= 10;	// List of plugins, available on client
 inline constexpr UCHAR CNCT_client_crypt		= 11;	// Client encryption level (DISABLED/ENABLED/REQUIRED)
-inline constexpr UCHAR CNCT_wirecrypt_version	= 12;	// Client asymmetric encryption (supported, only presence checked)
+inline constexpr UCHAR CNCT_wirecrypt_version	= 12;	// Supported by client version of wirecrypt handshake
 
 // Wirecrypt handshake protocol versions
 inline constexpr signed char WIRECRYPT_VERSION1			= 1;	// Initially released
