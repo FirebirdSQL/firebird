@@ -589,6 +589,7 @@ public:
 	bool		csb_validate_expr;
 	bool		csb_returning_expr;
 	bool		csb_implicit_cursor;
+	bool		csb_explicit_plan;
 
 	Firebird::LeftPooledMap<MetaName, DeclareSubFuncNode*> subFunctions;
 	Firebird::LeftPooledMap<MetaName, DeclareSubProcNode*> subProcedures;
