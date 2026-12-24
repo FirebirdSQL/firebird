@@ -7,6 +7,12 @@
 
 ## Improvements
 
+* [#9487](https://github.com/FirebirdSQL/firebird/pull/9487): Dual (per-direction) wire encryption keys  
+  Contributor(s): Alexander Peshkov
+
+* [#9478](https://github.com/FirebirdSQL/firebird/pull/9478): New per-database settings to skip populating certain monitoring tables  
+  Contributor(s): Vlad Khorsun
+
 * [#9283](https://github.com/FirebirdSQL/firebird/issues/9283): Cached number of data pages of a relation (`rel_data_pages`) is too low after an `INSERT` and underflows when pages are released, giving wrong cardinality estimates and plans  
   Contributor(s): Tomasz Dubiel
 
@@ -18,7 +24,13 @@
 
 ## Bugfixes
 
-* [#9449](https://github.com/FirebirdSQL/firebird/pull/9449): fix(pag): Fix incorrect calculation of `pip_bits` end in `usedPages()`  
+* [#9467](https://github.com/FirebirdSQL/firebird/pull/9467): Windows installer shows the help dialog and aborts when any argument contains "help" or "--"  
+  Contributor(s): Paul Reeves
+
+* [#9450](https://github.com/FirebirdSQL/firebird/pull/9450): Do not ignore version of installed time zone data  
+  Contributor(s): Paul Reeves
+
+* [#9449](https://github.com/FirebirdSQL/firebird/pull/9449): Fix incorrect calculation of `pip_bits` end in `usedPages()`  
   Contributor(s): Artyom Ivanov
 
 * [#9428](https://github.com/FirebirdSQL/firebird/issues/9428): Crash when negating a zero exact numeric literal with many fractional digits  
@@ -96,7 +108,7 @@
 * [#9247](https://github.com/FirebirdSQL/firebird/issues/9247): After a failed `COMMIT of ALTER TABLE ... ADD`, `SELECT ... WITH LOCK` stores an empty row and the next `ALTER TABLE` makes the table unreadable (wrong record length)  
   Contributor(s): Alexander Peshkov
 
-* [#9245](https://github.com/FirebirdSQL/firebird/pull/9245): fix(gstat): Use correct RHD, RHDE and RHDF based on header flags in gstat  
+* [#9245](https://github.com/FirebirdSQL/firebird/pull/9245): Use correct RHD, RHDE and RHDF based on header flags in _gstat_  
   Contributor(s): Artyom Ivanov
 
 * [#9243](https://github.com/FirebirdSQL/firebird/issues/9243): `COMMIT` of `ALTER TABLE ... ADD` fails twice in the same transaction, then `ROLLBACK`: orphan `RDB$FORMATS` record, later a duplicate format number and unreadable rows  
@@ -219,7 +231,7 @@
 * [#8993](https://github.com/FirebirdSQL/firebird/issues/8993): Japanese translation is corrupted (mojibake) in Windows installers  
   Contributor(s): Paul Reeves
 
-* [#8992](https://github.com/FirebirdSQL/firebird/pull/8992): fix(udr): Add cleanup of UDR objects from `Engine` on attachment disconnect  
+* [#8992](https://github.com/FirebirdSQL/firebird/pull/8992): Add cleanup of UDR objects from `Engine` on attachment disconnect  
   Contributor(s): Vlad Khorsun
 
 * [#8991](https://github.com/FirebirdSQL/firebird/pull/8991): Fix a possible use-after-free in EDS transaction rollback  
@@ -438,7 +450,7 @@
 * [#8881](https://github.com/FirebirdSQL/firebird/issues/8881): Large amount of unnecessary privileges in `RDB$USER_PRIVILEGES` for SYSDBA  
   Contributor(s): Dmitry Yemanov
 
-* [#8872](https://github.com/FirebirdSQL/firebird/pull/8872): fix(attachment): Avoid recursive lock of `Sync` object on worker detach  
+* [#8872](https://github.com/FirebirdSQL/firebird/pull/8872): Avoid recursive lock of `Sync` object on worker detach  
   Contributor(s): Vlad Khorsun
 
 * [#8871](https://github.com/FirebirdSQL/firebird/pull/8871): Fix locking error if `IN/EXISTS` is converted into a semi-join  
