@@ -953,7 +953,7 @@ static void addMultiPartConnectParameter(const T& dataToAdd,
 	}
 }
 
-bool ClntAuthBlock::extractDataFromPluginTo(Firebird::ClumpletWriter& user_id)
+void ClntAuthBlock::extractDataFromPluginTo(Firebird::ClumpletWriter& user_id)
 {
 	// Add user login name
 	if (cliOrigUserName.hasData())
@@ -984,18 +984,10 @@ bool ClntAuthBlock::extractDataFromPluginTo(Firebird::ClumpletWriter& user_id)
 	addMultiPartConnectParameter(dataFromPlugin, user_id, CNCT_specific_data);
 
 	// Client's wirecrypt requested level
-	bool asymmCryptRequired = true;
-	auto wireCrypt = clntConfig->getWireCrypt(Firebird::WC_CLIENT);
-	if (wireCrypt == Firebird::WIRE_CRYPT_ASYMMETRIC)
-		wireCrypt = Firebird::WIRE_CRYPT_REQUIRED;
-	else
-		asymmCryptRequired = false;
-
+	int wireCrypt = clntConfig->getWireCrypt(Firebird::WC_CLIENT);
 	user_id.insertInt(CNCT_client_crypt, wireCrypt);
 	if (wireCrypt != Firebird::WIRE_CRYPT_DISABLED)
-		user_id.insertInt(CNCT_asymm_crypt, 1);
-
-	return asymmCryptRequired;
+		user_id.insertInt(CNCT_wirecrypt_version, WIRECRYPT_VERSION2);
 }
 
 void ClntAuthBlock::resetClnt(const CSTRING* listStr)
@@ -1163,15 +1155,10 @@ void rem_port::checkResponse(Firebird::IStatus* warning, PACKET* packet, bool ch
 	if ((pktErr == isc_miss_wirecrypt || pktErr == isc_wirecrypt_incompatible) && cBlock && cBlock->getConfig())
 	{
 		int wcLevel = (*cBlock->getConfig())->getWireCrypt(Firebird::WC_CLIENT);
-		if (wcLevel >= Firebird::WIRE_CRYPT_REQUIRED)
+		if (wcLevel == Firebird::WIRE_CRYPT_REQUIRED)
 		{
-			if (wcLevel == Firebird::WIRE_CRYPT_ASYMMETRIC)
-			{
-				(Firebird::Arg::Gds(isc_random) <<
-					"Server does not support required asymmetric wire encryption").raise();
-			}
-
-			(Firebird::Arg::Gds(isc_random) << "Server does not support required wire encryption").raise();
+			(Firebird::Arg::Gds(pktErr) << Firebird::Arg::Gds(isc_random) <<
+				"Server does not support required wire encryption").raise();
 		}
 	}
 
@@ -1226,8 +1213,8 @@ void rem_port::addServerKeys(const CSTRING* passedStr)
 				currentKey->addSpecificData(plugin, len, data);
 			}
 			break;
-		case TAG_ASYMMETRIC:
-			port_crypt_asymmetric = WIRECRYPT_ASYMMETRIC;
+		case TAG_WIRECRYPT_VERSION:
+			port_wirecrypt_version = MIN(newKeys.getInt(), CURRENT_WIRECRYPT_VERSION);
 			break;
 		}
 	}
@@ -1260,7 +1247,7 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 		return false;
 	}
 
-	if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC_REQUIRED && !cryptKey->isAsymmetric())
+	if (getPortConfig()->getDualWireKeys() && !(port_wirecrypt_version >= WIRECRYPT_VERSION2 || cryptKey->isDual()))
 	{
 		return false;
 	}
@@ -1299,9 +1286,9 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 					check(&st, isc_wish_list);
 				}
 
-				// Check asymmetric support
-				if (port_crypt_asymmetric == WIRECRYPT_ASYMMETRIC)
-					cryptKey->makeAsymmetric(false);
+				// Check dual key derivation support
+				if (port_wirecrypt_version >= WIRECRYPT_VERSION2)
+					cryptKey->makeDual(false);
 
 				// Pass key to plugin
 				cp.plugin()->setKey(&statusWrapper, cryptKey);
@@ -1330,7 +1317,7 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 
 				// Complete port-crypt init
 				port_crypt_complete = true;
-				port_asymmetric_wire = cryptKey->isAsymmetric();
+				port_dual_wire = cryptKey->isDual();
 
 				REMOTE_free_packet(this, &crypt, true);
 
@@ -1398,8 +1385,8 @@ void rem_port::versionInfo(Firebird::string& version) const
 	if (port_crypt_plugin)
 	{
 		version += ":C";
-		if (port_asymmetric_wire)
-			version += 'a';
+		if (port_dual_wire)
+			version += 'd';
 	}
 #else
 	if (port_crypt_plugin || port_compressed)
@@ -1407,8 +1394,8 @@ void rem_port::versionInfo(Firebird::string& version) const
 	if (port_crypt_plugin)
 	{
 		version += 'C';
-		if (port_asymmetric_wire)
-			version += 'a';
+		if (port_dual_wire)
+			version += 'd';
 	}
 	if (port_compressed)
 		version += 'Z';
@@ -1717,12 +1704,12 @@ namespace
 	const char* const SALT_TO_CLIENT = "ClientDirection";
 }
 
-void InternalCryptKey::makeAsymmetric(bool onServer)
+void InternalCryptKey::makeDual(bool onServer)
 {
-	if (isAsymmetric())
+	if (isDual())
 		return;
 
-	HANDSHAKE_DEBUG(fprintf(stderr, "makeAsymmetric on %s\n", onServer ? "server" : "client"));
+	HANDSHAKE_DEBUG(fprintf(stderr, "makeDual on %s\n", onServer ? "server" : "client"));
 
 	// order is important - we use old encrypt key to build decrypt one
 	decrypt.rehash(onServer ? SALT_TO_SERVER : SALT_TO_CLIENT, encrypt);

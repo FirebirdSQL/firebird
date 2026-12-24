@@ -81,7 +81,6 @@ extern const char*	GCPolicyCombined;
 const int WIRE_CRYPT_DISABLED = 0;
 const int WIRE_CRYPT_ENABLED = 1;
 const int WIRE_CRYPT_REQUIRED = 2;
-const int WIRE_CRYPT_ASYMMETRIC = 3;
 
 enum WireCryptMode {WC_CLIENT, WC_SERVER};		// Have different defaults
 
@@ -192,6 +191,7 @@ enum ConfigKey
 	KEY_INLINE_SORT_THRESHOLD,
 	KEY_TEMP_PAGESPACE_DIR,
 	KEY_LEGACY_KERNEL_NAMES,
+	KEY_DUAL_WIRE_KEYS,
 	MAX_CONFIG_KEY		// keep it last
 };
 
@@ -309,7 +309,8 @@ constexpr ConfigEntry entries[MAX_CONFIG_KEY] =
 	{TYPE_BOOLEAN,	"UseFileSystemCache",		false,	true},
 	{TYPE_INTEGER,	"InlineSortThreshold",		false,	1000},		// bytes
 	{TYPE_STRING,	"TempTableDirectory",		false,	""},
-	{TYPE_BOOLEAN,	"UseLegacyKernelObjectsNames",		true,	false}
+	{TYPE_BOOLEAN,	"UseLegacyKernelObjectsNames",		true,	false},
+	{TYPE_BOOLEAN,	"WireCryptDualKeyOnly",		false,	false}
 };
 
 
@@ -645,6 +646,8 @@ public:
 	CONFIG_GET_PER_DB_STR(getTempPageSpaceDirectory, KEY_TEMP_PAGESPACE_DIR);
 
 	CONFIG_GET_GLOBAL_BOOL(getLegacyKernelNames, KEY_LEGACY_KERNEL_NAMES);
+
+	CONFIG_GET_PER_DB_BOOL(getDualWireKeys, KEY_DUAL_WIRE_KEYS);
 };
 
 // Implementation of interface to access master configuration file
