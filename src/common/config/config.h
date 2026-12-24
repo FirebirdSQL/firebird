@@ -81,7 +81,6 @@ extern const char*	GCPolicyCombined;
 inline constexpr int WIRE_CRYPT_DISABLED = 0;
 inline constexpr int WIRE_CRYPT_ENABLED = 1;
 inline constexpr int WIRE_CRYPT_REQUIRED = 2;
-inline constexpr int WIRE_CRYPT_ASYMMETRIC = 3;
 
 enum WireCryptMode {WC_CLIENT, WC_SERVER};		// Have different defaults
 
@@ -189,6 +188,7 @@ enum ConfigKey
 	KEY_MAX_PARALLEL_WORKERS,
 	KEY_OPTIMIZE_FOR_FIRST_ROWS,
 	KEY_ALLOW_UPDATE_OVERWRITE,
+	KEY_DUAL_WIRE_KEYS,
 	MAX_CONFIG_KEY		// keep it last
 };
 
@@ -303,7 +303,8 @@ inline constexpr ConfigEntry entries[MAX_CONFIG_KEY] =
 	{TYPE_INTEGER,	"ParallelWorkers",			true,	1},
 	{TYPE_INTEGER,	"MaxParallelWorkers",		true,	1},
 	{TYPE_BOOLEAN,	"OptimizeForFirstRows",		false,	false},
-	{TYPE_BOOLEAN,	"AllowUpdateOverwrite",		false,	true}
+	{TYPE_BOOLEAN,	"AllowUpdateOverwrite",		false,	true},
+	{TYPE_BOOLEAN,	"WireCryptDualKeyOnly",		false,	false}
 };
 
 
@@ -629,6 +630,8 @@ public:
 	CONFIG_GET_PER_DB_BOOL(getOptimizeForFirstRows, KEY_OPTIMIZE_FOR_FIRST_ROWS);
 
 	CONFIG_GET_PER_DB_BOOL(getAllowUpdateOverwrite, KEY_ALLOW_UPDATE_OVERWRITE);
+
+	CONFIG_GET_PER_DB_BOOL(getDualWireKeys, KEY_DUAL_WIRE_KEYS);
 };
 
 // Implementation of interface to access master configuration file
