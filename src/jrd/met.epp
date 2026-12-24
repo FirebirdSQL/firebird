@@ -3705,64 +3705,80 @@ jrd_prc* MET_procedure(thread_db* tdbb, USHORT id, bool noscan, USHORT flags)
 
 			if (external || !P.RDB$PROCEDURE_BLR.NULL)
 			{
-				MemoryPool* const csb_pool = attachment->createPool();
-				Jrd::ContextPoolHolder context(tdbb, csb_pool);
-
-				try
+				for (unsigned attempt = 0; ; ++attempt)
 				{
-					AutoPtr<CompilerScratch> csb(FB_NEW_POOL(*csb_pool) CompilerScratch(*csb_pool));
+					MemoryPool* const csb_pool = attachment->createPool();
+					Jrd::ContextPoolHolder context(tdbb, csb_pool);
 
-					if (external)
+					try
 					{
-						HalfStaticArray<char, 512> body;
+						AutoPtr<CompilerScratch> csb(FB_NEW_POOL(*csb_pool) CompilerScratch(*csb_pool));
 
-						if (!P.RDB$PROCEDURE_SOURCE.NULL)
+						if (external)
 						{
-							blb* blob = blb::open(tdbb, attachment->getSysTransaction(),
-								&P.RDB$PROCEDURE_SOURCE);
-							ULONG len = blob->BLB_get_data(tdbb,
-								(UCHAR*) body.getBuffer(blob->blb_length + 1), blob->blb_length + 1);
-							body.begin()[MIN(blob->blb_length, len)] = '\0';
+							HalfStaticArray<char, 512> body;
+
+							if (!P.RDB$PROCEDURE_SOURCE.NULL)
+							{
+								blb* blob = blb::open(tdbb, attachment->getSysTransaction(),
+									&P.RDB$PROCEDURE_SOURCE);
+								ULONG len = blob->BLB_get_data(tdbb,
+									(UCHAR*) body.getBuffer(blob->blb_length + 1), blob->blb_length + 1);
+								body.begin()[MIN(blob->blb_length, len)] = '\0';
+							}
+							else
+								body.getBuffer(1)[0] = '\0';
+
+							dbb->dbb_extManager->makeProcedure(tdbb, csb, procedure, P.RDB$ENGINE_NAME,
+								(P.RDB$ENTRYPOINT.NULL ? "" : P.RDB$ENTRYPOINT), body.begin());
+
+							if (!procedure->getExternal())
+								procedure->setDefined(false);
 						}
 						else
-							body.getBuffer(1)[0] = '\0';
+						{
+							const string name = procedure->getName().toString();
 
-						dbb->dbb_extManager->makeProcedure(tdbb, csb, procedure, P.RDB$ENGINE_NAME,
-							(P.RDB$ENTRYPOINT.NULL ? "" : P.RDB$ENTRYPOINT), body.begin());
+							try
+							{
+								TraceProcCompile trace(tdbb, name);
 
-						if (!procedure->getExternal())
-							procedure->setDefined(false);
+								procedure->parseBlr(tdbb, csb, &P.RDB$PROCEDURE_BLR,
+									P.RDB$DEBUG_INFO.NULL ? NULL : &P.RDB$DEBUG_INFO);
+
+								trace.finish(procedure->getStatement(), ITracePlugin::RESULT_SUCCESS);
+							}
+							catch (const Exception& ex)
+							{
+								StaticStatusVector temp_status;
+								ex.stuffException(temp_status);
+								(Arg::StatusVector(temp_status.begin()) <<
+									Arg::Gds(isc_bad_proc_BLR) << Arg::Str(name)).raise();
+							}
+						}
 					}
-					else
+					catch (const Exception&)
 					{
-						const string name = procedure->getName().toString();
+						if (procedure->getStatement())
+							procedure->releaseStatement(tdbb);
+						else
+							attachment->deletePool(csb_pool);
 
-						try
-						{
-							TraceProcCompile trace(tdbb, name);
-
-							procedure->parseBlr(tdbb, csb, &P.RDB$PROCEDURE_BLR,
-								P.RDB$DEBUG_INFO.NULL ? NULL : &P.RDB$DEBUG_INFO);
-
-							trace.finish(procedure->getStatement(), ITracePlugin::RESULT_SUCCESS);
-						}
-						catch (const Exception& ex)
-						{
-							StaticStatusVector temp_status;
-							ex.stuffException(temp_status);
-							(Arg::StatusVector(temp_status.begin()) <<
-								Arg::Gds(isc_bad_proc_BLR) << Arg::Str(name)).raise();
-						}
+						throw;
 					}
-				}
-				catch (const Exception&)
-				{
-					if (procedure->getStatement())
-						procedure->releaseStatement(tdbb);
-					else
-						attachment->deletePool(csb_pool);
 
-					throw;
+					// An index was dropped or changed after the optimizer has read its definition
+					// and before the statement got the index existence lock: compile again.
+					// Not if another statement refers to this procedure already (recursion):
+					// it can keep pointers into the memory pool of the released statement.
+					if (attempt < Statement::MAX_INDEX_RETRIES && !procedure->isUsed() &&
+						procedure->getStatement() && procedure->getStatement()->isIndexChanged())
+					{
+						procedure->releaseStatement(tdbb);
+						continue;
+					}
+
+					break;
 				}
 
 				fb_assert(!procedure->isDefined() || procedure->getStatement()->procedure == procedure);

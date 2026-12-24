@@ -30,6 +30,8 @@
 #include "../dsql/Nodes.h"
 #include "../dsql/StmtNodes.h"
 #include "../jrd/Function.h"
+#include "../jrd/btr.h"
+#include "../jrd/btr_proto.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/lck_proto.h"
 #include "../jrd/exe_proto.h"
@@ -121,14 +123,31 @@ Statement::Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb)
 				case Resource::rsc_index:
 				{
 					jrd_rel* relation = resource->rsc_rel;
+					bool checkIndex = false;
 					IndexLock* index = CMP_get_index_lock(tdbb, relation, resource->rsc_id);
 					if (index)
 					{
+						checkIndex = (resource->rsc_idx_root != 0);
 						++index->idl_count;
 						if (index->idl_count == 1) {
 							LCK_lock(tdbb, index->idl_lock, LCK_SR, LCK_WAIT);
 						}
 					}
+
+					// The existence lock protects the index from now on. But the optimizer has
+					// read the index root page before, without a lock. Check that the index
+					// was not dropped (and its slot was not used by a new index) in between.
+					if (checkIndex && !indexChanged)
+					{
+						index_desc idx;
+						if (!BTR_lookup(tdbb, relation, resource->rsc_id, &idx, relation->getPages(tdbb)) ||
+							idx.idx_root != resource->rsc_idx_root ||
+							CMP_index_stamp(&idx) != resource->rsc_idx_stamp)
+						{
+							indexChanged = true;
+						}
+					}
+
 					break;
 				}
 
@@ -228,6 +247,22 @@ Statement::Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb)
 
 		throw;
 	}
+}
+
+// True if an index of this statement (or of its sub statements) was dropped or changed
+// after the optimizer has read its definition.
+bool Statement::isIndexChanged() const
+{
+	if (indexChanged)
+		return true;
+
+	for (const auto subStatement : subStatements)
+	{
+		if (subStatement->isIndexChanged())
+			return true;
+	}
+
+	return false;
 }
 
 // Turn a parsed scratch into a statement.
