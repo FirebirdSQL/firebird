@@ -1496,7 +1496,7 @@ blb* blb::open2(thread_db* tdbb,
 						new_blob->BLB_cancel(tdbb);
 						// Copy data from foreign blob to new local blob
 						AutoPtr<EDS::Blob> edsBlob(foreignBlob.m_connection->createBlob());
-						edsBlob->open(tdbb, *foreignBlob.m_transaction, foreignBlob.m_descriptor, NULL);
+						edsBlob->open(tdbb, *foreignBlob.m_transaction, foreignBlob.getForeignDesc(), NULL);
 
 						new_blob = blb::create2(tdbb, transaction, &blobId, sizeof(bpb), bpb);
 						new_blob->blb_sub_type = foreignBlob.m_descriptor.getBlobSubType();

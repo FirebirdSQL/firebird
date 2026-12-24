@@ -163,13 +163,21 @@ struct ForeignBlob
 {
 	ForeignBlob() { }
 
-	ForeignBlob(EDS::Connection* conn, EDS::Transaction* tran, dsc desc) :
-		m_connection(conn), m_transaction(tran), m_descriptor(desc)
+	ForeignBlob(EDS::Connection* conn, EDS::Transaction* tran, dsc desc, bid* bid) :
+		m_connection(conn), m_transaction(tran), m_descriptor(desc), m_bid(bid)
 	{ }
 
 	EDS::Connection* m_connection;
 	EDS::Transaction* m_transaction;
 	dsc m_descriptor;
+	bid* m_bid = nullptr;
+
+	dsc getForeignDesc()
+	{
+		dsc res = m_descriptor;
+		res.dsc_address = (UCHAR*) m_bid;
+		return res;
+	}
 };
 
 typedef Firebird::GenericMap<Firebird::Pair<Firebird::NonPooled<SINT64, ForeignBlob> > > ForeignBlobMap;
