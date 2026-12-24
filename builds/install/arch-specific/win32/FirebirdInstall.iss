@@ -616,7 +616,7 @@ Source: {#WOW64Dir}\plugins\chacha*.dll; DestDir: {app}\WOW64\plugins; Component
 
 Source: {#FilesDir}\misc\*.*; DestDir: {app}\misc; Components: ServerComponent; Flags: ignoreversion createallsubdirs recursesubdirs ;
 
-Source: {#FilesDir}\tzdata\*.*; DestDir: {app}\tzdata; Components: ClientComponent; Flags: ignoreversion;
+Source: {#FilesDir}\tzdata\*.*; DestDir: {app}\tzdata; Components: ClientComponent;
 
 #endif /* files */
 
