@@ -1,8 +1,13 @@
 # v4.0.8
 
+## Improvements
+
+* [#9487](https://github.com/FirebirdSQL/firebird/pull/9487): Dual (per-direction) wire encryption keys  
+  Contributor(s): Alexander Peshkov
+
 ## Bugfixes
 
-* [#9449](https://github.com/FirebirdSQL/firebird/pull/9449): fix(pag): Fix incorrect calculation of `pip_bits` end in `usedPages()`  
+* [#9449](https://github.com/FirebirdSQL/firebird/pull/9449): Fix incorrect calculation of `pip_bits` end in `usedPages()`  
   Contributor(s): Artyom Ivanov
 
 * [#9428](https://github.com/FirebirdSQL/firebird/issues/9428): Crash when negating a zero exact numeric literal with many fractional digits  
@@ -38,7 +43,7 @@
 * [#9301](https://github.com/FirebirdSQL/firebird/issues/9301): SNAPSHOT transaction may miss rows or see later commits if another transaction commits while it is starting  
   Contributor(s): Vlad Khorsun
 
-* [#9244](https://github.com/FirebirdSQL/firebird/pull/9244): fix(dpm): Handle case where big record cannot be stored on single page with RHDE header, but with RHD it can be stored  
+* [#9244](https://github.com/FirebirdSQL/firebird/pull/9244): Handle case where big record cannot be stored on single page with RHDE header, but with RHD it can be stored  
   Contributor(s): Artyom Ivanov
 
 * [#9227](https://github.com/FirebirdSQL/firebird/issues/9227): Transaction started with `SNAPSHOT AT NUMBER` sees changes committed after that snapshot; parallel gbak backup is inconsistent (FK violation on restore)  
@@ -95,7 +100,7 @@
 * [#8993](https://github.com/FirebirdSQL/firebird/issues/8993): Japanese translation is corrupted (mojibake) in Windows installers  
   Contributor(s): Paul Reeves
 
-* [#8992](https://github.com/FirebirdSQL/firebird/pull/8992): fix(udr): Add cleanup of UDR objects from `Engine` on attachment disconnect  
+* [#8992](https://github.com/FirebirdSQL/firebird/pull/8992): Add cleanup of UDR objects from `Engine` on attachment disconnect  
   Contributor(s): Vlad Khorsun
 
 * [#8991](https://github.com/FirebirdSQL/firebird/pull/8991): Fix a possible use-after-free in EDS transaction rollback  
