@@ -260,7 +260,7 @@ public:
 	dsql_fld(MemoryPool& p, const dsc& desc, dsql_fld*** prev);
 
 public:
-	void resolve(DsqlCompilerScratch* dsqlScratch, bool modifying = false);
+	void resolve(DsqlCompilerScratch* dsqlScratch, const dsql_fld* storedField = nullptr);
 
 public:
 	dsql_fld* fld_next = nullptr;				// Next field in relation
