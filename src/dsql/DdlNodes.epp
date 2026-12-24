@@ -900,6 +900,81 @@ static dsql_rel* saveRelation(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 	return relation;
 }
 
+// Check that a DEFAULT value is convertible to the target datatype by evaluating
+// its BLR right now, the same way makeVersion does for NOT NULL columns.
+// The expression is a constant, NULL or a context value (USER, CURRENT_TIMESTAMP...),
+// so it needs no record source. On failure, "error" is raised with the conversion
+// error chained after it.
+// Access rights are not verified here: pass only the default_value grammar, which
+// references no database objects, never an arbitrary expression.
+void checkDefaultValue(thread_db* tdbb, jrd_tra* transaction, const MetaName& schema,
+	const BlrDebugWriter::BlrData& blr, const dsc* fieldDesc, const Arg::StatusVector& error)
+{
+	if (!fieldDesc || fieldDesc->isUnknown() || DTYPE_IS_BLOB_OR_QUAD(fieldDesc->dsc_dtype))
+		return;
+
+	const auto dbb = tdbb->getDatabase();
+	const auto pool = dbb->createPool();
+	Statement* statement = nullptr;
+
+	try
+	{
+		Jrd::ContextPoolHolder context(tdbb, pool);
+
+		// As MET_parse_blob in makeVersion: without csb_ptr PAR_blr deletes the scratch
+		// itself and makes a non-internal statement.
+		const auto node = static_cast<ValueExprNode*>(PAR_blr(tdbb, &schema, nullptr,
+			blr.begin(), (ULONG) blr.getCount(), nullptr, nullptr, &statement, false, 0));
+
+		AutoPtr<Request> request(statement->findRequest(tdbb));
+
+		// Attention: this is scoped to the end of this "try".
+		AutoSetRestore2<Request*, thread_db> autoRequest(tdbb,
+			&thread_db::getRequest, &thread_db::setRequest, request);
+
+		request->validateTimeStamp();
+
+		dsc* result = nullptr;
+		{
+			Firebird::Cleanup detach([&request] { TRA_detach_request(request); });
+			TRA_attach_request(transaction, request);
+			result = EVL_expr(tdbb, request, node);
+		}
+
+		// NULL fits any column; "DEFAULT NULL NOT NULL" is rejected by the caller.
+		if (result)
+		{
+			MoveBuffer buffer;
+			dsc to = *fieldDesc;
+			to.dsc_flags = 0;
+			to.dsc_address = buffer.getBuffer(to.dsc_length);
+
+			try
+			{
+				MOV_move(tdbb, result, &to);
+			}
+			catch (const status_exception& ex)
+			{
+				Arg::StatusVector newVector;
+				newVector << error;
+				newVector.append(Arg::StatusVector(ex.value()));
+				status_exception::raise(newVector);
+			}
+		}
+	}
+	catch (const Exception&)
+	{
+		if (statement)
+			statement->release(tdbb);
+		else
+			dbb->deletePool(pool);
+
+		throw;
+	}
+
+	statement->release(tdbb);
+}
+
 // Update RDB$FIELDS received by reference.
 void DdlNode::updateRdbFields(const TypeClause* type,
 	SSHORT& fieldType,
@@ -2592,6 +2667,9 @@ void CreateAlterFunctionNode::storeArgument(thread_db* tdbb, DsqlCompilerScratch
 					name.object.toQuotedString());
 			}
 
+			dsc paramDesc;
+			DsqlDescMaker::fromField(&paramDesc, parameter->type);
+
 			ARG.RDB$DEFAULT_VALUE.NULL = FALSE;
 			ARG.RDB$DEFAULT_SOURCE.NULL = FALSE;
 
@@ -2608,6 +2686,10 @@ void CreateAlterFunctionNode::storeArgument(thread_db* tdbb, DsqlCompilerScratch
 			GEN_expr(dsqlScratch, parameter->defaultClause->value);
 
 			dsqlScratch->appendUChar(blr_eoc);
+
+			checkDefaultValue(tdbb, transaction, name.schema, dsqlScratch->getBlrData(), &paramDesc,
+				Arg::Gds(isc_dyn_invalid_param_default_value) <<
+					parameter->name.toQuotedString() << name.toQuotedString());
 
 			attachment->storeBinaryBlob(tdbb, transaction, &ARG.RDB$DEFAULT_VALUE,
 				dsqlScratch->getBlrData());
@@ -3602,6 +3684,9 @@ void CreateAlterProcedureNode::storeParameter(thread_db* tdbb, DsqlCompilerScrat
 					name.object.toQuotedString());
 			}
 
+			dsc paramDesc;
+			DsqlDescMaker::fromField(&paramDesc, parameter->type);
+
 			attachment->storeMetaDataBlob(tdbb, transaction, &PRM.RDB$DEFAULT_SOURCE,
 				parameter->defaultClause->source);
 
@@ -3615,6 +3700,10 @@ void CreateAlterProcedureNode::storeParameter(thread_db* tdbb, DsqlCompilerScrat
 			GEN_expr(dsqlScratch, parameter->defaultClause->value);
 
 			dsqlScratch->appendUChar(blr_eoc);
+
+			checkDefaultValue(tdbb, transaction, name.schema, dsqlScratch->getBlrData(), &paramDesc,
+				Arg::Gds(isc_dyn_invalid_param_default_value) <<
+					parameter->name.toQuotedString() << name.toQuotedString());
 
 			attachment->storeBinaryBlob(tdbb, transaction, &PRM.RDB$DEFAULT_VALUE,
 				dsqlScratch->getBlrData());
@@ -4944,6 +5033,10 @@ void CreateDomainNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 
 					dsqlScratch->appendUChar(blr_eoc);
 
+					checkDefaultValue(tdbb, transaction, name.schema, dsqlScratch->getBlrData(),
+						&dsqlScratch->domainValue,
+						Arg::Gds(isc_dyn_invalid_domain_default_value) << name.toQuotedString());
+
 					FLD.RDB$DEFAULT_VALUE.NULL = FALSE;
 					attachment->storeBinaryBlob(tdbb, transaction, &FLD.RDB$DEFAULT_VALUE,
 						dsqlScratch->getBlrData());
@@ -5827,9 +5920,24 @@ void AlterDomainNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 
 				ValueExprNode* node = doDsqlPass(dsqlScratch, setDefault->value);
 
+				dsc domainDesc;
+
+				if (type)
+					DsqlDescMaker::fromField(&domainDesc, type);
+				else
+				{
+					DSC_make_descriptor(&domainDesc, FLD.RDB$FIELD_TYPE, FLD.RDB$FIELD_SCALE,
+						FLD.RDB$FIELD_LENGTH, FLD.RDB$FIELD_SUB_TYPE,
+						CSetId(FLD.RDB$CHARACTER_SET_ID), CollId(FLD.RDB$COLLATION_ID));
+				}
+
 				GEN_expr(dsqlScratch, node);
 
 				dsqlScratch->appendUChar(blr_eoc);
+
+				checkDefaultValue(tdbb, transaction, name.schema, dsqlScratch->getBlrData(),
+					&domainDesc,
+					Arg::Gds(isc_dyn_invalid_domain_default_value) << name.toQuotedString());
 
 				FLD.RDB$DEFAULT_VALUE.NULL = FALSE;
 				attachment->storeBinaryBlob(tdbb, transaction, &FLD.RDB$DEFAULT_VALUE,
@@ -7434,7 +7542,7 @@ void RelationNode::validateLttColumnClause(const AddColumnClause* addColumnClaus
 
 void RelationNode::defineField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
 	jrd_tra* transaction, AddColumnClause* clause, SSHORT position,
-	const ObjectsArray<MetaName>* pkCols)
+	const ObjectsArray<MetaName>* pkCols, DeferredDefaults* defaults)
 {
 	dsql_fld* field = clause->field;
 	dsql_rel* relation = dsqlScratch->relation;
@@ -7598,6 +7706,19 @@ void RelationNode::defineField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 					Arg::Gds(isc_bad_default_value) <<
 					Arg::Gds(isc_invalid_clause) << "default null not null");
 			}
+
+			// The field descriptor of an array describes an individual element.
+			if (!field->dimensions)
+			{
+				if (defaults)
+					defaults->put(field->fld_name, defaultValue);
+				else
+				{
+					dsc fieldDesc;
+					DsqlDescMaker::fromField(&fieldDesc, field);
+					checkFieldDefault(tdbb, transaction, field->fld_name, defaultValue, fieldDesc);
+				}
+			}
 		}
 
 		fieldDefinition.defaultValue = defaultValue;
@@ -7653,6 +7774,13 @@ bool RelationNode::defineDefault(thread_db* /*tdbb*/, DsqlCompilerScratch* dsqlS
 	value.assign(dsqlScratch->getBlrData());
 
 	return nodeIs<NullNode>(input);
+}
+
+void RelationNode::checkFieldDefault(thread_db* tdbb, jrd_tra* transaction, const MetaName& fieldName,
+	const BlrDebugWriter::BlrData& value, const dsc& fieldDesc) const
+{
+	checkDefaultValue(tdbb, transaction, name.schema, value, &fieldDesc,
+		Arg::Gds(isc_dyn_invalid_default_value) << fieldName.toQuotedString() << name.toQuotedString());
 }
 
 // Make a constraint object from a legacy node.
@@ -10529,6 +10657,10 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 
 		std::optional<ULONG> pageSpaceId;
 
+		// Keep the BLR of the last DEFAULT set for each column in this statement.
+		// A later clause may change its type, rename the column or remove the default.
+		DeferredDefaults defaults;
+
 		for (NestConst<Clause>* i = clauses.begin(); i != clauses.end(); ++i)
 		{
 			switch ((*i)->type)
@@ -10558,7 +10690,7 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 					if (createColumn)
 					{
 						executeBeforeTrigger();
-						defineField(tdbb, dsqlScratch, transaction, addColumnClause, -1, nullptr);
+						defineField(tdbb, dsqlScratch, transaction, addColumnClause, -1, nullptr, &defaults);
 					}
 
 					break;
@@ -10566,7 +10698,8 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 
 				case Clause::TYPE_ALTER_COL_TYPE:
 					executeBeforeTrigger();
-					modifyField(tdbb, dsqlScratch, transaction, static_cast<AlterColTypeClause*>(i->getObject()));
+					modifyField(tdbb, dsqlScratch, transaction,
+						static_cast<AlterColTypeClause*>(i->getObject()), defaults);
 					break;
 
 				case Clause::TYPE_ALTER_COL_NAME:
@@ -10612,6 +10745,12 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 					{
 						// msg 176: "column %s does not exist in table/view %s"
 						status_exception::raise(Arg::PrivateDyn(176) << clause->fromName << name.toQuotedString());
+					}
+
+					if (const auto value = defaults.get(clause->fromName))
+					{
+						defaults.put(clause->toName, *value);
+						defaults.remove(clause->fromName);
 					}
 
 					AutoRequest request2;
@@ -10744,7 +10883,12 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 							Arg::Gds(isc_dsql_construct_err));
 					}
 
-					deleteLocalField(tdbb, transaction, name, clause->name, clause->silent, executeBeforeTrigger);
+					if (deleteLocalField(tdbb, transaction, name, clause->name,
+							clause->silent, executeBeforeTrigger))
+					{
+						defaults.remove(clause->name);
+					}
+
 					break;
 				}
 
@@ -10911,6 +11055,8 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 			}
 		}
 
+		checkDeferredDefaults(tdbb, transaction, defaults);
+
 		for (ObjectsArray<CreateDropConstraint>::iterator constraint(constraints.begin());
 			 constraint != constraints.end();
 			 ++constraint)
@@ -11001,6 +11147,39 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 	}
 }
 
+// Read the final field source in the DDL transaction, including changes made by TYPE.
+void AlterRelationNode::checkDeferredDefaults(thread_db* tdbb, jrd_tra* transaction,
+	const DeferredDefaults& defaults) const
+{
+	AutoRequest request;
+
+	for (const auto& entry : defaults)
+	{
+		const auto& fieldName = entry.first;
+
+		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
+			RFR IN RDB$RELATION_FIELDS CROSS
+			FLD IN RDB$FIELDS
+			WITH RFR.RDB$SCHEMA_NAME = name.schema.c_str() AND
+				 RFR.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
+				 RFR.RDB$RELATION_NAME = name.object.c_str() AND
+				 RFR.RDB$FIELD_NAME = fieldName.c_str() AND
+				 FLD.RDB$SCHEMA_NAME = RFR.RDB$FIELD_SOURCE_SCHEMA_NAME AND
+				 FLD.RDB$FIELD_NAME = RFR.RDB$FIELD_SOURCE
+		{
+			if (FLD.RDB$DIMENSIONS.NULL || FLD.RDB$DIMENSIONS == 0)
+			{
+				dsc fieldDesc;
+				DSC_make_descriptor(&fieldDesc, FLD.RDB$FIELD_TYPE, FLD.RDB$FIELD_SCALE,
+					FLD.RDB$FIELD_LENGTH, FLD.RDB$FIELD_SUB_TYPE, CSetId(FLD.RDB$CHARACTER_SET_ID),
+					CollId(FLD.RDB$COLLATION_ID));
+				checkFieldDefault(tdbb, transaction, fieldName, entry.second, fieldDesc);
+			}
+		}
+		END_FOR
+	}
+}
+
 // Modify a field, as part of an alter table statement.
 //
 // If there are dependencies on the field, abort the operation
@@ -11029,7 +11208,7 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 //       Anything to Blob
 //       Anything to Array
 void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch,
-	jrd_tra* transaction, AlterColTypeClause* clause)
+	jrd_tra* transaction, AlterColTypeClause* clause, DeferredDefaults& defaults)
 {
 	Attachment* const attachment = transaction->tra_attachment;
 
@@ -11144,7 +11323,7 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 					}
 
 					string defaultSource;
-					BlrDebugWriter::BlrData defaultValue;
+					auto& defaultValue = *defaults.getOrPut(field->fld_name);
 
 					defineDefault(tdbb, dsqlScratch, field, clause->defaultValue,
 						defaultSource, defaultValue);
@@ -11183,6 +11362,8 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 						RFR.RDB$DEFAULT_VALUE.NULL = TRUE;
 					}
 				END_MODIFY
+
+				defaults.remove(field->fld_name);
 			}
 			else if (clause->dropIdentity)
 			{

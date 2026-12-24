@@ -435,8 +435,18 @@ void DsqlCompilerScratch::putLocalVariableDecl(dsql_var* variable, DeclareVariab
 
 	if (variable->type != dsql_var::TYPE_INPUT && hostParam && hostParam->dsqlDef->defaultClause)
 	{
-		hostParam->dsqlDef->defaultClause->value =
-			Node::doDsqlPass(this, hostParam->dsqlDef->defaultClause->value, true);
+		const auto value = Node::doDsqlPass(this, hostParam->dsqlDef->defaultClause->value, true);
+		hostParam->dsqlDef->defaultClause->value = value;
+
+		// The initializer is an arbitrary expression evaluated on execution. Only a constant
+		// one is checked here, it executes nothing and references no database objects.
+		const auto negate = nodeAs<NegateNode>(value);
+
+		if (nodeIs<LiteralNode>(negate ? negate->arg.getObject() : value))
+		{
+			checkPsqlDefaultValue(value, field,
+				Arg::Gds(isc_dyn_invalid_var_default_value) << field->fld_name.toQuotedString());
+		}
 	}
 
 	variable->initialized = true;
@@ -1100,6 +1110,30 @@ void DsqlCompilerScratch::putSubProcedure(DeclareSubProcNode* subProc, bool repl
 	}
 
 	subProcedures.put(subProc->name, subProc);
+}
+
+// Check a DEFAULT of a PSQL sub-routine parameter against its type. Only the default_value
+// grammar may come here, see checkDefaultValue. A local variable initializer comes here only
+// when it is a literal. The BLR of the enclosing body is being built in this scratch,
+// so the expression is generated into a throwaway one, allocated in the pool
+// like sub-routine scratches are.
+void DsqlCompilerScratch::checkPsqlDefaultValue(ValueExprNode* value, const TypeClause* type,
+	const Arg::StatusVector& error)
+{
+	thread_db* tdbb = JRD_get_thread_data();
+
+	dsc desc;
+	DsqlDescMaker::fromField(&desc, type);
+
+	const auto scratch = FB_NEW_POOL(getPool()) DsqlCompilerScratch(getPool(),
+		dbb, transaction, dsqlStatement, this);
+	scratch->clientDialect = clientDialect;
+
+	scratch->appendUChar(scratch->isVersion4() ? blr_version4 : blr_version5);
+	GEN_expr(scratch, value);
+	scratch->appendUChar(blr_eoc);
+
+	checkDefaultValue(tdbb, transaction, ddlSchema, scratch->getBlrData(), &desc, error);
 }
 
 // Process derived table which can be recursive CTE.
