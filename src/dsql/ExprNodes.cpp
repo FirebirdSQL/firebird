@@ -10695,7 +10695,7 @@ dsc* RecordKeyNode::execute(thread_db* /*tdbb*/, Request* request) const
 
 		// If it doesn't point to a valid record, return NULL.
 		if (!rpb->rpb_number.isValid() || !relation || relation->isVirtual() || relation->getExtFile() ||
-			relation->getForeignAdapter())
+			relation->isForeign())
 		{
 			return nullptr;
 		}

@@ -126,33 +126,47 @@ namespace Jrd
 		Firebird::GenericMap<MetaStringOptionPair> options;
 	};
 
-	class ForeignTableConnection : public EDS::IscConnection
+	class ForeignTableStatement;
+	class ForeignTableProvider;
+
+	class ForeignTableConnection final : public EDS::IscConnection
 	{
 	public:
-		void getProviderInfo(thread_db* tdbb);
+		void attach(thread_db* tdbb) override;
+
 		// Test specified SQL feature flag
-		bool testSqlFeature(info_sql_features value) const { return m_sqlFeatures[value]; }
+		bool testSqlFeature(info_sql_features value) const noexcept { return m_sqlFeatures[value]; }
 
 	private:
+		friend class ForeignTableProvider;
+
+		explicit ForeignTableConnection(ForeignTableProvider& provider);
+
+		void getProviderInfo(thread_db* tdbb);
 		// Set specified SQL feature flag
 		void setSqlFeature(info_sql_features value) { m_sqlFeatures[value] = true; }
+		EDS::Statement* doCreateStatement() override;
 
-		bool m_sqlFeatures[fb_feature_sql_max];
+		bool m_sqlFeatures[fb_feature_sql_max]{};
 	};
 
-	class ForeignTableProvider : public EDS::IscProvider
+	class ForeignTableProvider final : public EDS::FBProvider
 	{
 	public:
-		ForeignTableConnection* createForeignConnection(thread_db* tdbb, ForeignServer* server);
+		explicit ForeignTableProvider(const char* prvName);
+
+		ForeignTableConnection* createForeignConnection(thread_db* tdbb, const ForeignServer* server);
 		static void makeOptionsString(const Firebird::GenericMap<MetaStringOptionPair>& optionsMap,
 			Firebird::string& options);
 
 	private:
+		EDS::Connection* doCreateConnection() override;
+
 		// Test if an option is general
 		static bool isGenericOption(const MetaName& option);
 	};
 
-	class ForeignTableStatement : public EDS::IscStatement
+	class ForeignTableStatement final : public EDS::IscStatement
 	{
 	public:
 		void openInternal(thread_db* tdbb, EDS::IscTransaction* transaction);
@@ -162,6 +176,10 @@ namespace Jrd
 		bool fetchInternal(thread_db* tdbb, Record* record);
 
 	private:
+		friend class ForeignTableConnection;
+
+		explicit ForeignTableStatement(ForeignTableConnection& connection);
+
 		void addRecordDescs(DescList& outDescs,
 			Record* record,
 			const Firebird::SortedArray<int>* skippedParameters = nullptr,
@@ -173,7 +191,7 @@ namespace Jrd
 			const USHORT multiplier = 1);
 	};
 
-	class ForeignTableAdapter
+	class ForeignTableInfo final
 	{
 	public:
 		class ForeignField
@@ -189,74 +207,74 @@ namespace Jrd
 			Firebird::GenericMap<MetaStringOptionPair> options;
 		};
 
-		explicit ForeignTableAdapter(MemoryPool& pool, jrd_rel* relation, ForeignServer* server)
-			: m_relation(relation),
-			m_server(server),
-			m_tableOptions(pool),
-			m_foreignFields(pool),
-			m_foreignPKNames(pool),
-			m_readOnlyNames(pool),
-			m_skippedNewRpbIdx(pool),
-			m_skippedOrgRpbIdx(pool)
-		{ }
+		ForeignTableInfo(MemoryPool& pool, const jrd_rel* relation, ForeignServer* server);
+		~ForeignTableInfo();
 
-		~ForeignTableAdapter()
-		{
-			if (m_connection)
-				m_connection->setBoundForeignAdapter(nullptr);
-		}
-
-		void release(thread_db* tdbb)
-		{
-			Firebird::LeftPooledMap<Firebird::MetaString, ForeignField*>::Accessor accessor(&m_foreignFields);
-			for (bool found = accessor.getFirst(); found; found = accessor.getNext())
-			{
-				Firebird::AutoPtr<ForeignField> field(accessor.current()->second);
-			}
-			m_foreignFields.clear();
-		}
-
-		EDS::Statement* createStatement(thread_db* tdbb, record_param* org_rpb = NULL, record_param* new_rpb = NULL,
-			const Firebird::string& filter = "", const Firebird::string& order = "");
-		void execute(thread_db* tdbb, EDS::Statement* statement, record_param* org_rpb = NULL,
-			record_param* new_rpb = NULL);
-		bool fetch(thread_db* tdbb, EDS::Statement* statement, Record* record);
-		bool testSqlFeature(thread_db* tdbb, info_sql_features value);
+		void clearTableOptions();
 
 		void addTableOption(const MetaName& name, const Firebird::string& value,
 			const ExternalValueType type);
 		void addTableField(const MetaName& fieldName, const MetaName& optionName, const Firebird::string& value,
 			const ExternalValueType type);
+
 		const Firebird::string getOriginalTableName() const;
 		const Firebird::string getOriginalFieldName(const MetaName& name) const;
-
-		const ForeignServer* getServer() { return m_server; }
-
-		void releaseConnection()
+		bool isFieldReadOnlyOrComputed(const jrd_fld* field) const;
+		bool isPrimaryKey(const MetaName& name) const
 		{
-			if (m_connection)
-				m_connection = nullptr;
+			return m_foreignPKNames.exist(name);
+		}
+		bool hasPrimaryKeys() const noexcept
+		{
+			return m_foreignPKNames.hasData();
+		}
+		const Firebird::SortedArray<MetaName>& getPrimaryKeys() const noexcept
+		{
+			return m_foreignPKNames;
+		}
+		const ForeignServer* getServer() const noexcept
+		{
+			return m_server;
 		}
 
 	private:
-		void ensureConnect(thread_db* tdbb);
-		void getSql(Firebird::string& sql, const Firebird::string& filter, const Firebird::string& order,
-			record_param* org_rpb, record_param* new_rpb) const;
-		Firebird::string getRelationFieldsSql(bool select) const;
-		const Firebird::string getWhereClauseSql() const;
-		void processRecord(Firebird::SortedArray<int>& outSkippedRpbIdx, record_param* rpb, bool isNewRecord = false);
-		bool isFieldReadOnlyOrComputed(const jrd_fld* field) const;
-
-		jrd_rel* m_relation;
+		MemoryPool& m_pool;
+		const jrd_rel* m_relation;
 		Firebird::AutoPtr<ForeignServer> m_server;
-
-		ForeignTableProvider* m_provider = NULL;
-		ForeignTableConnection* m_connection = NULL;
 
 		Firebird::GenericMap<MetaStringOptionPair> m_tableOptions;
 		Firebird::LeftPooledMap<Firebird::MetaString, ForeignField*> m_foreignFields;
 		Firebird::SortedArray<MetaName> m_foreignPKNames;
 		Firebird::SortedArray<MetaName> m_readOnlyNames;
+	};
+
+	class ForeignTableAdapter
+	{
+	public:
+		ForeignTableAdapter(thread_db* tdbb, const jrd_rel* relation,
+			ForeignTableConnection* connection = nullptr);
+
+		EDS::Statement* createStatement(record_param* org_rpb = nullptr, record_param* new_rpb = nullptr,
+			const Firebird::string& filter = {}, const Firebird::string& order = {});
+		void execute(EDS::Statement* statement, record_param* org_rpb = nullptr,
+			record_param* new_rpb = nullptr);
+		static bool fetch(thread_db* tdbb, EDS::Statement* statement, Record* record);
+		bool testSqlFeature(info_sql_features value);
+
+	private:
+		void ensureConnect();
+		void getSql(Firebird::string& sql, const Firebird::string& filter, const Firebird::string& order,
+			record_param* org_rpb, record_param* new_rpb) const;
+		Firebird::string getRelationFieldsSql(bool select) const;
+		const Firebird::string getWhereClauseSql() const;
+		void processRecord(Firebird::SortedArray<int>& outSkippedRpbIdx, record_param* rpb,
+			bool isNewRecord = false);
+		bool isFieldReadOnlyOrComputed(const jrd_fld* field) const;
+
+		thread_db* m_tdbb;
+		const jrd_rel* m_relation;
+		const ForeignTableInfo* m_info;
+		ForeignTableConnection* m_connection;
 		Firebird::SortedArray<int> m_skippedNewRpbIdx;
 		Firebird::SortedArray<int> m_skippedOrgRpbIdx;
 	};

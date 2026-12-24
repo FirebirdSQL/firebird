@@ -12197,12 +12197,12 @@ void DropRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 	}
 	else if (foreign)
 	{
-		if (!relation || !relation->getForeignAdapter())
+		if (!relation || !relation->isForeign())
 			dsqlError = isc_dsql_foreign_table_not_found;
 	}
 	else
 	{
-		if (!relation || (relation && (relation->isView() || relation->getForeignAdapter())))
+		if (!relation || (relation && (relation->isView() || relation->isForeign())))
 			dsqlError = isc_dsql_table_not_found;
 	}
 

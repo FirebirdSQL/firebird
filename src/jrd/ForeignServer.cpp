@@ -127,7 +127,38 @@ const GenericMap<MetaStringOptionPair>& ForeignServer::getOptions() const
 	return options;
 }
 
-ForeignTableConnection* ForeignTableProvider::createForeignConnection(thread_db* tdbb, ForeignServer* server)
+ForeignTableProvider::ForeignTableProvider(const char* prvName)
+	: EDS::FBProvider(prvName)
+{
+}
+
+EDS::Connection* ForeignTableProvider::doCreateConnection()
+{
+	return FB_NEW ForeignTableConnection(*this);
+}
+
+ForeignTableConnection::ForeignTableConnection(ForeignTableProvider& provider)
+	: EDS::IscConnection(provider)
+{
+}
+
+EDS::Statement* ForeignTableConnection::doCreateStatement()
+{
+	return FB_NEW ForeignTableStatement(*this);
+}
+
+ForeignTableStatement::ForeignTableStatement(ForeignTableConnection& connection)
+	: EDS::IscStatement(connection)
+{
+}
+
+void ForeignTableConnection::attach(thread_db* tdbb)
+{
+	EDS::IscConnection::attach(tdbb);
+	getProviderInfo(tdbb);
+}
+
+ForeignTableConnection* ForeignTableProvider::createForeignConnection(thread_db* tdbb, const ForeignServer* server)
 {
 	Jrd::Attachment* attachment = tdbb->getAttachment();
 	const string& currentUser = attachment->getEffectiveUserName().c_str();
@@ -184,8 +215,6 @@ ForeignTableConnection* ForeignTableProvider::createForeignConnection(thread_db*
 			EDS::TraScope::traCommon));
 
 	fb_assert(connection != NULL);
-
-	connection->getProviderInfo(tdbb);
 
 	return connection;
 }
@@ -523,22 +552,33 @@ bool ForeignTableStatement::fetchInternal(thread_db* tdbb, Record* record)
 	return true;
 }
 
-void ForeignTableAdapter::ensureConnect(thread_db* tdbb)
+ForeignTableAdapter::ForeignTableAdapter(thread_db* tdbb, const jrd_rel* relation,
+	ForeignTableConnection* connection)
+	: m_tdbb(tdbb),
+	m_relation(relation),
+	m_info(relation->getForeignTable()),
+	m_connection(connection),
+	m_skippedNewRpbIdx(*tdbb->getDefaultPool()),
+	m_skippedOrgRpbIdx(*tdbb->getDefaultPool())
 {
-	if (!m_provider)
-		m_provider = static_cast<ForeignTableProvider*>(EDS::Manager::getProvider("Firebird"));
+	fb_assert(m_relation);
+	fb_assert(m_info);
+}
 
-	if (!m_connection || !m_connection->getAPIHandle())
+void ForeignTableAdapter::ensureConnect()
+{
+	if (!m_connection)
 	{
-		m_connection = static_cast<ForeignTableConnection*>(m_provider->createForeignConnection(tdbb, m_server));
-		m_connection->setBoundForeignAdapter(this);
+		auto* const provider = static_cast<ForeignTableProvider*>(
+			EDS::Manager::getProvider(EDS::FIREBIRD_PROVIDER_NAME));
+		m_connection = provider->createForeignConnection(m_tdbb, m_info->getServer());
 	}
 }
 
-EDS::Statement* ForeignTableAdapter::createStatement(thread_db* tdbb, record_param* org_rpb, record_param* new_rpb,
+EDS::Statement* ForeignTableAdapter::createStatement(record_param* org_rpb, record_param* new_rpb,
 	const string& filter, const string& order)
 {
-	ensureConnect(tdbb);
+	ensureConnect();
 
 	// Prepare index array for a new record that contains read-only field indexes
 	// to exclude from the insert, update, and delete statements
@@ -554,46 +594,56 @@ EDS::Statement* ForeignTableAdapter::createStatement(thread_db* tdbb, record_par
 	getSql(sql, filter, order, org_rpb, new_rpb);
 
 	// Create a statement and return it for later use
-	ForeignTableStatement* statement = static_cast<ForeignTableStatement*>(m_connection->createStatement(sql));
+	auto* const statement = static_cast<ForeignTableStatement*>(m_connection->createStatement(sql));
 	statement->setRawSql(sql);
 	return statement;
 }
 
-void ForeignTableAdapter::execute(thread_db* tdbb, EDS::Statement* statement, record_param* org_rpb,
+void ForeignTableAdapter::execute(EDS::Statement* statement, record_param* org_rpb,
 	record_param* new_rpb)
 {
-	EDS::IscTransaction* transaction = static_cast<EDS::IscTransaction*>(
-		EDS::Transaction::getTransaction(tdbb, m_connection, EDS::TraScope::traCommon));
+	m_connection = static_cast<ForeignTableConnection*>(statement->getConnection());
+	m_skippedNewRpbIdx.clear();
+	m_skippedOrgRpbIdx.clear();
 
-	ForeignTableStatement* ftStatement = (ForeignTableStatement*) statement;
+	if (new_rpb)
+		processRecord(m_skippedNewRpbIdx, new_rpb, true);
+
+	if (org_rpb)
+		processRecord(m_skippedOrgRpbIdx, org_rpb);
+
+	auto* const transaction = static_cast<EDS::IscTransaction*>(
+		EDS::Transaction::getTransaction(m_tdbb, m_connection, EDS::TraScope::traCommon));
+
+	auto* const ftStatement = static_cast<ForeignTableStatement*>(statement);
 	const string rawSql = ftStatement->getRawSql();
 
-	ftStatement->prepare(tdbb, transaction, rawSql, false);
+	ftStatement->prepare(m_tdbb, transaction, rawSql, false);
 
-	const TimeoutTimer* timer = tdbb->getTimeoutTimer();
+	const TimeoutTimer* timer = m_tdbb->getTimeoutTimer();
 	if (timer)
-		ftStatement->setTimeout(tdbb, timer->timeToExpire());
+		ftStatement->setTimeout(m_tdbb, timer->timeToExpire());
 
 	if (ftStatement->isSelectable())
-		ftStatement->openInternal(tdbb, transaction);
+		ftStatement->openInternal(m_tdbb, transaction);
 	else
 	{
-		const bool usePrimaryKeys = m_foreignPKNames.hasData();
-		ftStatement->executeInternal(tdbb, transaction, org_rpb, new_rpb, usePrimaryKeys, &m_skippedOrgRpbIdx,
+		const bool usePrimaryKeys = m_info->hasPrimaryKeys();
+		ftStatement->executeInternal(m_tdbb, transaction, org_rpb, new_rpb, usePrimaryKeys, &m_skippedOrgRpbIdx,
 			&m_skippedNewRpbIdx);
 	}
 }
 
 bool ForeignTableAdapter::fetch(thread_db* tdbb, EDS::Statement* statement, Record* record)
 {
-	ForeignTableStatement* ftStatement = (ForeignTableStatement*) statement;
+	auto* const ftStatement = static_cast<ForeignTableStatement*>(statement);
 
 	return ftStatement->fetchInternal(tdbb, record);
 }
 
-bool ForeignTableAdapter::testSqlFeature(thread_db* tdbb, info_sql_features value)
+bool ForeignTableAdapter::testSqlFeature(info_sql_features value)
 {
-	ensureConnect(tdbb);
+	ensureConnect();
 	return m_connection->testSqlFeature(value);
 }
 
@@ -604,7 +654,7 @@ void ForeignTableAdapter::getSql(string& sql, const string& filter, const string
 	vec<jrd_fld*>::iterator fieldIter = vector->begin();
 	SSHORT id;
 
-	const string schemaQualifiedName = getOriginalTableName();
+	const string schemaQualifiedName = m_info->getOriginalTableName();
 
 	if (!org_rpb && !new_rpb)
 	{
@@ -624,18 +674,13 @@ void ForeignTableAdapter::getSql(string& sql, const string& filter, const string
 			sql += " ";
 			sql += order;
 		}
-		else if (m_foreignPKNames.hasData())
+		else if (m_info->hasPrimaryKeys())
 		{
 			string orderPK(" order by ");
-			for (const MetaName& pkName : m_foreignPKNames)
+			for (const MetaName& pkName : m_info->getPrimaryKeys())
 			{
-				ForeignField* field = nullptr;
-				m_foreignFields.get(pkName, field);
-				if (field)
-				{
-					orderPK.append(getOriginalFieldName(field->name));
-					orderPK.append(", ");
-				}
+				orderPK.append(m_info->getOriginalFieldName(pkName));
+				orderPK.append(", ");
 			}
 			orderPK.rtrim(", ");
 			sql += orderPK;
@@ -680,7 +725,7 @@ void ForeignTableAdapter::getSql(string& sql, const string& filter, const string
 				const jrd_fld* field = *fieldIter;
 				if (!isFieldReadOnlyOrComputed(field))
 				{
-					sql += getOriginalFieldName(field->fld_name);
+					sql += m_info->getOriginalFieldName(field->fld_name);
 					sql += " = ?, ";
 				}
 			}
@@ -718,7 +763,7 @@ string ForeignTableAdapter::getRelationFieldsSql(bool select) const
 			jrd_fld* field = *fieldIter;
 			if (!isFieldReadOnlyOrComputed(field) || select)
 			{
-				fields += getOriginalFieldName(field->fld_name);
+				fields += m_info->getOriginalFieldName(field->fld_name);
 				fields += ", ";
 			}
 		}
@@ -737,7 +782,7 @@ const string ForeignTableAdapter::getWhereClauseSql() const
 
 	string where = " where 1 = 1 ";
 
-	const FB_BOOLEAN usePrimaryKeys = m_foreignPKNames.hasData();
+	const FB_BOOLEAN usePrimaryKeys = m_info->hasPrimaryKeys();
 
 	for (const vec<jrd_fld*>::const_iterator end = vector->end();
 		fieldIter < end;
@@ -747,12 +792,12 @@ const string ForeignTableAdapter::getWhereClauseSql() const
 		{
 			jrd_fld* field = *fieldIter;
 			const MetaName name = field->fld_name;
-			const bool isPrimaryKey = m_foreignPKNames.exist(name);
+			const bool isPrimaryKey = m_info->isPrimaryKey(name);
 			if (!usePrimaryKeys || isPrimaryKey)
 			{
 				if (!m_skippedOrgRpbIdx.exist(id))
 				{
-					const string origName = getOriginalFieldName(field->fld_name);
+					const string origName = m_info->getOriginalFieldName(field->fld_name);
 					if (isPrimaryKey)
 					{
 						where += " and (";
@@ -781,7 +826,37 @@ const string ForeignTableAdapter::getWhereClauseSql() const
 	return where;
 }
 
-void ForeignTableAdapter::addTableOption(const MetaName& name, const string& value,
+ForeignTableInfo::ForeignTableInfo(MemoryPool& pool, const jrd_rel* relation, ForeignServer* server)
+	: m_pool(pool),
+	m_relation(relation),
+	m_server(server),
+	m_tableOptions(pool),
+	m_foreignFields(pool),
+	m_foreignPKNames(pool),
+	m_readOnlyNames(pool)
+{
+}
+
+ForeignTableInfo::~ForeignTableInfo()
+{
+	clearTableOptions();
+}
+
+void ForeignTableInfo::clearTableOptions()
+{
+	m_tableOptions.clear();
+	m_foreignPKNames.clear();
+	m_readOnlyNames.clear();
+
+	Firebird::LeftPooledMap<Firebird::MetaString, ForeignField*>::Accessor accessor(&m_foreignFields);
+	for (bool found = accessor.getFirst(); found; found = accessor.getNext())
+	{
+		Firebird::AutoPtr<ForeignField> field(accessor.current()->second);
+	}
+	m_foreignFields.clear();
+}
+
+void ForeignTableInfo::addTableOption(const MetaName& name, const string& value,
 	const ExternalValueType type)
 {
 	ForeignOption* option = m_tableOptions.getOrPut(name);
@@ -791,13 +866,13 @@ void ForeignTableAdapter::addTableOption(const MetaName& name, const string& val
 
 }
 
-void ForeignTableAdapter::addTableField(const MetaName& fieldName, const MetaName& optionName, const string& value,
+void ForeignTableInfo::addTableField(const MetaName& fieldName, const MetaName& optionName, const string& value,
 	const ExternalValueType type)
 {
 	ForeignField* field;
 	if (!m_foreignFields.get(fieldName, field))
 	{
-		field = FB_NEW_POOL(*m_relation->rel_pool) ForeignField(*m_relation->rel_pool);
+		field = FB_NEW_POOL(m_pool) ForeignField(m_pool);
 		field->name = fieldName;
 		m_foreignFields.put(fieldName, field);
 	}
@@ -813,7 +888,7 @@ void ForeignTableAdapter::addTableField(const MetaName& fieldName, const MetaNam
 		m_readOnlyNames.add(fieldName);
 }
 
-const string ForeignTableAdapter::getOriginalTableName() const
+const string ForeignTableInfo::getOriginalTableName() const
 {
 	string schemaQualifiedName = "";
 
@@ -835,7 +910,7 @@ const string ForeignTableAdapter::getOriginalTableName() const
 	return schemaQualifiedName;
 }
 
-const string ForeignTableAdapter::getOriginalFieldName(const MetaName& name) const
+const string ForeignTableInfo::getOriginalFieldName(const MetaName& name) const
 {
 	string origName = name.c_str();
 
@@ -864,7 +939,7 @@ void ForeignTableAdapter::processRecord(SortedArray<int>& outSkippedRpbIdx, reco
 	vec<jrd_fld*>* vector = m_relation->rel_fields;
 	vec<jrd_fld*>::iterator fieldIter = vector->begin();
 	SSHORT id = 0;
-	const FB_BOOLEAN usePrimaryKeys = m_foreignPKNames.hasData();
+	const FB_BOOLEAN usePrimaryKeys = m_info->hasPrimaryKeys();
 
 	for (const vec<jrd_fld*>::const_iterator end = vector->end();
 		fieldIter < end;
@@ -883,7 +958,7 @@ void ForeignTableAdapter::processRecord(SortedArray<int>& outSkippedRpbIdx, reco
 			}
 			else
 			{
-				if (!usePrimaryKeys || m_foreignPKNames.exist(field->fld_name))
+				if (!usePrimaryKeys || m_info->isPrimaryKey(field->fld_name))
 				{
 					const Jrd::Format* format = nullptr;
 					if (rpb)
@@ -900,6 +975,11 @@ void ForeignTableAdapter::processRecord(SortedArray<int>& outSkippedRpbIdx, reco
 }
 
 bool ForeignTableAdapter::isFieldReadOnlyOrComputed(const jrd_fld* field) const
+{
+	return m_info->isFieldReadOnlyOrComputed(field);
+}
+
+bool ForeignTableInfo::isFieldReadOnlyOrComputed(const jrd_fld* field) const
 {
 	return m_readOnlyNames.exist(field->fld_name) || field->fld_computation;
 }

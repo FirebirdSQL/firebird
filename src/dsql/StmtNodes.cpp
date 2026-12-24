@@ -3859,14 +3859,15 @@ const StmtNode* EraseNode::erase(thread_db* tdbb, Request* request, WhichTrigger
 		extFile->erase(rpb, transaction);
 	else if (relation->isVirtual())
 		VirtualTable::erase(tdbb, rpb);
-	else if (auto* foreignAdapter = relation->getForeignAdapter())
+	else if (relation->isForeign())
 	{
+		ForeignTableAdapter foreignAdapter(tdbb, relation);
 		if (!impure->statement)
 		{
-			impure->statement = foreignAdapter->createStatement(tdbb, rpb);
+			impure->statement = foreignAdapter.createStatement(rpb);
 			impure->statement->bindToRequest(request, &impure->statement);
 		}
-		foreignAdapter->execute(tdbb, impure->statement, rpb);
+		foreignAdapter.execute(impure->statement, rpb);
 	}
 	else if (!relation->isView())
 	{
@@ -3916,7 +3917,7 @@ const StmtNode* EraseNode::erase(thread_db* tdbb, Request* request, WhichTrigger
 
 	if (!relation || !relation->isView())
 	{
-		if (relation && !relation->getExtFile() && !relation->isVirtual() && !relation->getForeignAdapter())
+		if (relation && !relation->getExtFile() && !relation->isVirtual() && !relation->isForeign())
 			IDX_erase(tdbb, rpb, transaction);
 
 		// Mark this rpb as already deleted to skip the subsequent attempts
@@ -9678,14 +9679,15 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 					extFile->modify(orgRpb, newRpb, transaction);
 				else if (relation->isVirtual())
 					VirtualTable::modify(tdbb, orgRpb, newRpb);
-				else if (auto* foreignAdapter = relation->getForeignAdapter())
+				else if (relation->isForeign())
 				{
+					ForeignTableAdapter foreignAdapter(tdbb, relation);
 					if (!impure->statement)
 					{
-						impure->statement = foreignAdapter->createStatement(tdbb, orgRpb, newRpb);
+						impure->statement = foreignAdapter.createStatement(orgRpb, newRpb);
 						impure->statement->bindToRequest(request, &impure->statement);
 					}
-					foreignAdapter->execute(tdbb, impure->statement, orgRpb, newRpb);
+					foreignAdapter.execute(impure->statement, orgRpb, newRpb);
 				}
 				else if (!relation->isView())
 				{
@@ -10882,14 +10884,15 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 					extFile->store(tdbb, rpb);
 				else if (relation->isVirtual())
 					VirtualTable::store(tdbb, rpb);
-				else if (auto* foreignAdapter = relation->getForeignAdapter())
+				else if (relation->isForeign())
 				{
+					ForeignTableAdapter foreignAdapter(tdbb, relation);
 					if (!impure->statement)
 					{
-						impure->statement = foreignAdapter->createStatement(tdbb, NULL, rpb);
+						impure->statement = foreignAdapter.createStatement(nullptr, rpb);
 						impure->statement->bindToRequest(request, &impure->statement);
 					}
-					foreignAdapter->execute(tdbb, impure->statement, NULL, rpb);
+					foreignAdapter.execute(impure->statement, nullptr, rpb);
 				}
 				else if (!relation->isView())
 				{

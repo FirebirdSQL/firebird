@@ -258,7 +258,7 @@ InversionCandidate* Retrieval::getInversion()
 
 	InversionCandidate* invCandidate = nullptr;
 
-	if (relation && !relation()->getExtFile() && !relation()->isVirtual() && !relation()->getForeignAdapter())
+	if (relation && !relation()->getExtFile() && !relation()->isVirtual() && !relation()->isForeign())
 	{
 		InversionCandidateList inversions;
 

@@ -52,7 +52,7 @@ class ExternalFile;
 class RelationPermanent;
 class jrd_rel;
 class Record;
-class ForeignTableAdapter;
+class ForeignTableInfo;
 
 // trigger types
 inline constexpr int TRIGGER_PRE_STORE		= 1;
@@ -1072,6 +1072,7 @@ inline constexpr ULONG REL_temp_gtt				= 0x0100;	// relation is a GTT
 inline constexpr ULONG REL_temp_ltt				= 0x0200;	// relation is a LTT
 inline constexpr ULONG REL_private				= 0x0400;	// relation is private to its package
 inline constexpr ULONG REL_temp_frame			= 0x0800;	// relation data is scoped to an execution frame
+inline constexpr ULONG REL_foreign_table		= 0x1000;	// relation is a foreign table
 
 // Non-versioned part of relation in cache
 
@@ -1243,15 +1244,9 @@ public:
 		return (rel_flags & REL_temp_ltt);
 	}
 
-	ForeignTableAdapter* getForeignAdapter() const noexcept
+	bool isForeign() const noexcept
 	{
-		return rel_foreign_adapter;
-	}
-
-	void setForeignAdapter(ForeignTableAdapter* adapter) noexcept
-	{
-		fb_assert(!rel_foreign_adapter);
-		rel_foreign_adapter = adapter;
+		return rel_flags & REL_foreign_table;
 	}
 
 	bool isReplicating(thread_db* tdbb);
@@ -1339,7 +1334,6 @@ private:
 	RelationPages* rel_pages_free = nullptr;
 
 	Firebird::Array<RelationPages*> rel_pagespaces;
-	ForeignTableAdapter* rel_foreign_adapter = nullptr;
 };
 
 
@@ -1386,6 +1380,7 @@ public:
 	vec<jrd_fld*>* rel_fields = nullptr;	// vector of field blocks
 	RseNode* rel_view_rse = nullptr;		// view record select expression
 	ViewContexts rel_view_contexts;			// sorted array of view contexts
+	ForeignTableInfo* rel_foreign_table = nullptr;	// metadata of foreign table
 
 	TrigArray rel_triggers;
 
@@ -1471,9 +1466,14 @@ public:
 		return (rel_perm->rel_flags & mask);
 	}
 
-	ForeignTableAdapter* getForeignAdapter() const noexcept
+	bool isForeign() const noexcept
 	{
-		return rel_perm->getForeignAdapter();
+		return rel_perm->isForeign();
+	}
+
+	ForeignTableInfo* getForeignTable() const noexcept
+	{
+		return rel_foreign_table;
 	}
 
 	Record* getGCRecord(thread_db* tdbb)
@@ -1566,7 +1566,7 @@ private:
 
 inline bool RelationPermanent::isPageBased() const noexcept
 {
-	return (!getExtFile() && !isView() && !isVirtual() && !getForeignAdapter());
+	return (!getExtFile() && !isView() && !isVirtual() && !isForeign());
 }
 
 /// class GCLock::Shared

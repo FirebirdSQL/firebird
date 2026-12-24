@@ -1312,7 +1312,7 @@ void Optimizer::compileRelation(StreamType stream)
 
 	tail->csb_idx = nullptr;
 
-	if (needIndices && !relation()->getExtFile() && !relation()->isVirtual() && !relation()->getForeignAdapter())
+	if (needIndices && !relation()->getExtFile() && !relation()->isVirtual() && !relation()->isForeign())
 	{
 		const auto relPages = relation(tdbb)->getPages(tdbb);
 
@@ -3148,7 +3148,7 @@ RecordSource* Optimizer::generateRetrieval(StreamType stream,
 		// External table
 		rsb = FB_NEW_POOL(getPool()) ExternalTableScan(csb, alias, stream, relation);
 	}
-	else if (relation()->getForeignAdapter())
+	else if (relation()->isForeign())
 	{
 		// Foreign table
 		rsb = foreignRsb = FB_NEW_POOL(getPool()) ForeignTableScan(csb, alias, stream, relation);

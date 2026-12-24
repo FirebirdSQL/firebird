@@ -3351,13 +3351,14 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 			rel_perm->setExtFile(ExternalFile::create(tdbb, getPool(), REL.RDB$EXTERNAL_FILE));
 		}
 
-		if (!REL.RDB$FOREIGN_SERVER_NAME.NULL && REL.RDB$FOREIGN_SERVER_NAME[0] && !rel_perm->getForeignAdapter())
+		if (!REL.RDB$FOREIGN_SERVER_NAME.NULL && REL.RDB$FOREIGN_SERVER_NAME[0] && !rel_foreign_table)
 		{
 			const MetaName foreignServerName(REL.RDB$FOREIGN_SERVER_NAME);
 			const QualifiedName serverName(foreignServerName);
 
 			ForeignServer* server = MET_get_foreign_server(tdbb, foreignServerName);
-			rel_perm->setForeignAdapter(FB_NEW_POOL(*rel_pool) ForeignTableAdapter(*rel_pool, this, server));
+			rel_perm->rel_flags |= REL_foreign_table;
+			rel_foreign_table = FB_NEW_POOL(*rel_pool) ForeignTableInfo(*rel_pool, this, server);
 
 			if (dependencies)
 			{
@@ -3399,7 +3400,7 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 					break;
 				case rel_foreign:
 					if (!attachment->isGbak())
-						fb_assert(getForeignAdapter());
+						fb_assert(getForeignTable());
 					break;
 				default:
 					fb_assert(false);
@@ -3621,7 +3622,7 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 			}
 		}
 
-		if (rel_perm->getForeignAdapter())
+		if (getForeignTable())
 		{
 			// Load table options table field options if present
 			MET_load_table_options(tdbb, this);
@@ -3868,6 +3869,7 @@ ULONG MET_get_rel_flags_from_TYPE(USHORT type)
 		case rel_external:
 			break;
 		case rel_foreign:
+			ret |= REL_foreign_table;
 			break;
 		case rel_view:
 			ret |= REL_jrd_view;
@@ -6026,6 +6028,9 @@ void MET_load_table_options(thread_db* tdbb, jrd_rel* relation)
 	CHECK_DBB(dbb);
 
 	Attachment* attachment = tdbb->getAttachment();
+	ForeignTableInfo* const foreignTable = relation->getForeignTable();
+	fb_assert(foreignTable);
+	foreignTable->clearTableOptions();
 
 	// Find foreign table options in system table
 	AutoCacheRequest request(tdbb, irq_find_f_tbl_opt, IRQ_REQUESTS);
@@ -6037,7 +6042,7 @@ void MET_load_table_options(thread_db* tdbb, jrd_rel* relation)
 	{
 		const MetaName optionName(FTOPT.RDB$FOREIGN_OPTION_NAME);
 		const string option = FTOPT.RDB$FOREIGN_OPTION_VALUE;
-		relation->getForeignAdapter()->addTableOption(optionName, option, ExternalValueType::TYPE_STRING);
+		foreignTable->addTableOption(optionName, option, ExternalValueType::TYPE_STRING);
 	}
 	END_FOR
 
@@ -6060,7 +6065,7 @@ void MET_load_table_options(thread_db* tdbb, jrd_rel* relation)
 				{
 					const MetaName name(FTFOPT.RDB$FOREIGN_OPTION_NAME);
 					const string value = FTFOPT.RDB$FOREIGN_OPTION_VALUE;
-					relation->getForeignAdapter()->addTableField(field->fld_name, name, value,
+					foreignTable->addTableField(field->fld_name, name, value,
 						ExternalValueType::TYPE_STRING);
 				}
 				END_FOR

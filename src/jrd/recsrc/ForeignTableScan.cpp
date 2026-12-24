@@ -84,6 +84,8 @@ void ForeignTableScan::internalOpen(thread_db* tdbb) const
 
 	if (!impure->statement)
 	{
+		ForeignTableAdapter foreignAdapter(tdbb, m_relation(tdbb));
+
 		string filterSql;
 		for (const auto boolean : m_filterNodes)
 		{
@@ -120,11 +122,12 @@ void ForeignTableScan::internalOpen(thread_db* tdbb) const
 			orderSql.rtrim(", ");
 		}
 
-		impure->statement = m_relation()->getForeignAdapter()->createStatement(tdbb, NULL, NULL, filterSql, orderSql);
+		impure->statement = foreignAdapter.createStatement(nullptr, nullptr, filterSql, orderSql);
 		impure->statement->bindToRequest(request, &impure->statement);
 	}
 
-	m_relation()->getForeignAdapter()->execute(tdbb, impure->statement);
+	ForeignTableAdapter foreignAdapter(tdbb, m_relation(tdbb));
+	foreignAdapter.execute(impure->statement);
 
 	VIO_record(tdbb, rpb, rpb->rpb_relation->currentFormat(tdbb), request->req_pool);
 
@@ -168,7 +171,7 @@ bool ForeignTableScan::internalGetRecord(thread_db* tdbb) const
 
 	Record* const record = rpb->rpb_record;
 
-	if (m_relation()->getForeignAdapter()->fetch(tdbb, impure->statement, record))
+	if (ForeignTableAdapter::fetch(tdbb, impure->statement, record))
 	{
 		rpb->rpb_number.increment();
 		rpb->rpb_number.setValid(true);
@@ -448,9 +451,11 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 	else if (const auto fieldNode = nodeAs<FieldNode>(node))
 	{
 		const jrd_fld* field = MET_get_field(m_relation(tdbb), fieldNode->fieldId);
-		string value = m_relation()->getForeignAdapter()->getOriginalTableName();
+		const ForeignTableInfo* const foreignTable = m_relation(tdbb)->getForeignTable();
+		fb_assert(foreignTable);
+		string value = foreignTable->getOriginalTableName();
 		value += ".";
-		value += m_relation()->getForeignAdapter()->getOriginalFieldName(field->fld_name.c_str());
+		value += foreignTable->getOriginalFieldName(field->fld_name.c_str());
 		appendFilterValue(value, conjunctSql);
 	}
 	else if (const auto literalNode = nodeAs<LiteralNode>(node))
@@ -628,7 +633,9 @@ ULONG ForeignTableScan::getDescString(thread_db* tdbb, const dsc* desc, Firebird
 CSetId ForeignTableScan::getServerCharset(thread_db* tdbb) const
 {
 	string serverCharset;
-	const ForeignServer* server = m_relation()->getForeignAdapter()->getServer();
+	const ForeignTableInfo* const foreignTable = m_relation(tdbb)->getForeignTable();
+	fb_assert(foreignTable);
+	const ForeignServer* server = foreignTable->getServer();
 	ForeignOption option(m_relation()->getPool());
 	if (server->getOptions().get(MetaName(FOREIGN_SERVER_CHARSET), option))
 		serverCharset = option.getActualValue();
@@ -676,7 +683,8 @@ bool ForeignTableScan::applySort(thread_db* tdbb, const SortNode* sort)
 
 const bool ForeignTableScan::externalSqlFeatureSupport(thread_db* tdbb, info_sql_features feature) const
 {
-	return m_relation()->getForeignAdapter()->testSqlFeature(tdbb, feature);
+	ForeignTableAdapter foreignAdapter(tdbb, m_relation(tdbb));
+	return foreignAdapter.testSqlFeature(feature);
 }
 
 string ForeignTableScan::escapeValue(const string& value)
