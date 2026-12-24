@@ -739,34 +739,50 @@ begin
 
   CommandLine:=GetCmdTail;
 
-  if ((pos('HELP',Uppercase(CommandLine)) > 0) or
-    (pos('--',Uppercase(CommandLine)) > 0) )
-//	or
-//    (pos('/?',Uppercase(CommandLine)) > 0) or     // InnoSetup displays its own help if these switches are passed.
-//    (pos('/H',Uppercase(CommandLine)) > 0) )      // Note also that our help screen only appears after the Choose Language dialogue :-(
-  then begin
-    ShowHelpDlg;
-    result := False;
-    Exit;
+//   if ( ((pos(' HELP',Uppercase(CommandLine)) > 0) or
+//    (pos('--',Uppercase(CommandLine)) > 0) ) and () )
+// //    or
+// //    (pos('/?',Uppercase(CommandLine)) > 0) or     // InnoSetup displays its own help if these switches are passed.
+// //    (pos('/H',Uppercase(CommandLine)) > 0) )      // Note also that our help screen only appears after the Choose Language dialogue :-(
+//   then begin
+//     ShowHelpDlg;
+//     result := False;
+//     Exit;
+//
+//   end;
 
-  end;
+//   if pos('FORCE',Uppercase(CommandLine)) > 0 then
+//     ForceInstall:=True;
 
-  if pos('FORCE',Uppercase(CommandLine)) > 0 then
-    ForceInstall:=True;
+//   if pos('NOMSVCRT', Uppercase(CommandLine) ) > 0 then
+//     novcrt := true;
 
-  if pos('NOMSVCRT', Uppercase(CommandLine) ) > 0 then
-    novcrt := true;
-
+  // cmdParams is assigned for debugging purposes only
   cmdParams := TStringList.create;
   for i:=0 to ParamCount do begin
-    cmdParams.add(ParamStr(i));
+
+    if ( Uppercase(ParamStr(i)) = 'HELP' ) then begin
+      ShowHelpDlg;
+      result := False;
+      Exit;
+    end;
+
     if pos('SYSDBAPASSWORD', Uppercase(ParamStr(i)) ) > 0 then
       SYSDBAPassword := SplitKeyValue( ParamStr(i), false );
+
     if pos('MSILOGDIR', Uppercase( ParamStr(i) ) ) > 0 then
       msilogdir := SplitKeyValue( ParamStr(i), false );
+
+    if ( Uppercase(ParamStr(i)) = 'NOMSVCRT' )  then
+      novcrt := true;
+
+    if  ( Uppercase(ParamStr(i)) = 'FORCE' )  then
+      ForceInstall:=True;
+
+    cmdParams.add(ParamStr(i));
   end;
 #ifdef iss_debug
-    ShowDebugDlg(cmdParams.text,'');
+  ShowDebugDlg(cmdParams.text,'');
 #endif
 
   // Check if a server is running - we cannot continue if it is.
