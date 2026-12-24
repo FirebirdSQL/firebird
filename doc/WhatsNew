@@ -2,6 +2,10 @@
   * v3.0.15
   **************************
 
+    * Improvement #9487
+        Dual (per-direction) wire encryption keys  
+      Contributor(s): Alexander Peshkov
+
     * Bugfix #9449
         Incorrect calculation of pip_bits end in usedPages()  
       Contributor(s): Artyom Ivanov
