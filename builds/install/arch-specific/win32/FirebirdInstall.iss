@@ -347,8 +347,8 @@ PrivilegesRequired=admin
 SetupMutex={#MyAppName}
 
 #if PlatformTarget == "x64"
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 #elif PlatformTarget == "arm64"
 ArchitecturesAllowed=arm64
 ArchitecturesInstallIn64BitMode=arm64
@@ -1165,7 +1165,7 @@ begin
       //Move lang specific readme from doc dir to root of install.
       if NonDefaultLanguage then begin
         ReadMeFileStr := ExpandConstant('{cm:ReadMeFile}');
-        if FileCopy(GetAppPath+'\doc\'+ReadMeFileStr, GetAppPath+'\'+ReadMeFileStr, false) then
+        if CopyFile(GetAppPath+'\doc\'+ReadMeFileStr, GetAppPath+'\'+ReadMeFileStr, false) then
           DeleteFile(GetAppPath+'\doc\'+ReadMeFileStr);
       end;
 
