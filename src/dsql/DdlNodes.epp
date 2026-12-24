@@ -105,6 +105,7 @@ static const UCHAR nonnull_validation_blr[] =
 static void checkDeferredDdlInReadOnlyReplica(thread_db* tdbb);
 static void checkForeignKeyTempScope(thread_db* tdbb,
 	const QualifiedName&	childRelName, const QualifiedName& masterIndexName);
+static USHORT allocateLttIndexId(LocalTemporaryTable* ltt);
 static void checkLttNotInUse(thread_db* tdbb, jrd_tra* transaction, const LocalTemporaryTable* ltt);
 static bool checkObjectExist(thread_db* tdbb, const QualifiedName& name, int type);
 static void checkSpTrigDependency(thread_db* tdbb, const QualifiedName& relationName, const MetaName& fieldName);
@@ -232,6 +233,56 @@ static void checkForeignKeyTempScope(thread_db* tdbb, const QualifiedName& child
 		checkRelationType(childType, childRelName);
 		checkFkPairTypes(masterType, masterRelName, childType, childRelName);
 	}
+}
+
+// Allocate an ID not used by any index (active or not) of a Local Temporary Table.
+static USHORT allocateLttIndexId(LocalTemporaryTable* ltt)
+{
+	const USHORT initialIdProbe = ltt->nextIndexId;
+
+	std::unordered_set<USHORT> usedIds;
+	for (const auto& index : ltt->indexes)
+	{
+		usedIds.insert(index.id);
+		usedIds.insert(index.previousIds.begin(), index.previousIds.end());
+	}
+
+	while (true)
+	{
+		if (usedIds.find(ltt->nextIndexId) == usedIds.end())
+			break;
+
+		++ltt->nextIndexId;
+
+		if (ltt->nextIndexId == initialIdProbe)
+			status_exception::raise(Arg::Gds(isc_no_meta_update) << Arg::Gds(isc_max_idx) << Arg::Num(MAX_USHORT));
+	}
+
+	return ltt->nextIndexId++;
+}
+
+// Check if an index of a Local Temporary Table may be created with the given ID, i.e., there is nothing left
+// from an index that was deactivated but may be still in use.
+static bool isLttIndexIdFree(thread_db* tdbb, jrd_rel* relation, USHORT indexId)
+{
+	const auto permanent = relation->getPermanent();
+	const auto* const idp = permanent->rel_indices.getDataNoChecks(indexId);
+
+	if (idp && idp->isDropped())
+		return false;	// scheduled for cleanup
+
+	for (const bool baseInstance : {false, true})
+	{
+		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, baseInstance);
+
+		const auto relPages = relation->getPages(tdbb, MAX_TRA_NUMBER, false);
+		const auto rootPage = relPages ? relPages->getIndexRootPage() : std::nullopt;
+
+		if (rootPage && BTR_is_slot_used(tdbb, permanent, rootPage.value(), indexId))
+			return false;
+	}
+
+	return true;
 }
 
 static void checkLttNotInUse(thread_db* tdbb, jrd_tra* transaction, const LocalTemporaryTable* ltt)
@@ -14550,22 +14601,7 @@ void CreateIndexNode::defineLocalTempIndex(thread_db* tdbb, DsqlCompilerScratch*
 	transaction->tra_save_point->createLttAction(LttUndoItem::LTT_UNDO_ALTER, ltt->name,
 		FB_NEW_POOL(attPool) LocalTemporaryTable(attPool, *ltt));
 
-	const USHORT initialIdProbe = ltt->nextIndexId;
-
-	std::unordered_set<USHORT> usedIds;
-	for (const auto& index : ltt->indexes)
-		usedIds.insert(index.id);
-
-	while (true)
-	{
-		if (usedIds.find(ltt->nextIndexId) == usedIds.end())
-			break;
-
-		ltt->nextIndexId++;
-
-		if (ltt->nextIndexId == initialIdProbe)
-			status_exception::raise(Arg::Gds(isc_no_meta_update) << Arg::Gds(isc_max_idx) << Arg::Num(MAX_USHORT));
-	}
+	const USHORT newIndexId = allocateLttIndexId(ltt);
 
 	// Add the index to the LTT
 	auto& newIndex = ltt->indexes.add();
@@ -14573,7 +14609,7 @@ void CreateIndexNode::defineLocalTempIndex(thread_db* tdbb, DsqlCompilerScratch*
 	newIndex.unique = unique;
 	newIndex.descending = descending;
 	newIndex.inactive = !active;
-	newIndex.id = ltt->nextIndexId++;
+	newIndex.id = newIndexId;
 
 	if (segments)
 	{
@@ -14907,6 +14943,32 @@ void AlterIndexNode::alterLocalTempIndex(thread_db* tdbb, DsqlCompilerScratch* d
 	if (wasInactive && !willBeInactive)
 	{
 		// Index is being activated - create the B-tree
+		// The B-tree of the previous deactivation may still exist, as it's removed only when nobody may be
+		// using it. In this case the index needs another ID. IDs already used by this same index are
+		// preferred, so repeated deactivations and reactivations do not exhaust them.
+		if (ltt->relation && !isLttIndexIdFree(tdbb, ltt->relation, lttIndex->id))
+		{
+			const USHORT oldId = lttIndex->id;
+			bool reused = false;
+
+			for (auto& previousId : lttIndex->previousIds)
+			{
+				if (isLttIndexIdFree(tdbb, ltt->relation, previousId))
+				{
+					lttIndex->id = previousId;
+					previousId = oldId;
+					reused = true;
+					break;
+				}
+			}
+
+			if (!reused)
+			{
+				lttIndex->id = allocateLttIndexId(ltt);
+				lttIndex->previousIds.add(oldId);
+			}
+		}
+
 		DFW_post_work(transaction, dfw_create_ltt_index, string(indexName.object.c_str()), indexName.schema, 0);
 	}
 	else if (!wasInactive && willBeInactive && ltt->relationId)
@@ -15280,6 +15342,9 @@ void DropIndexNode::step2(thread_db* tdbb, jrd_tra* transaction)
 
 void DropIndexNode::clearFrgn(thread_db* tdbb, MetaId relId, MetaId indexId)
 {
+	if (MetadataCache::isLTT(relId))
+		return;		// not stored in system tables
+
 	SET_TDBB(tdbb);
 	Attachment* attachment = tdbb->getAttachment();
 	Database* dbb = tdbb->getDatabase();
@@ -15344,6 +15409,9 @@ void DropIndexNode::clearFrgn(thread_db* tdbb, MetaId relId, MetaId indexId)
 
 void DropIndexNode::clearId(thread_db* tdbb, MetaId relId, MetaId indexId)
 {
+	if (MetadataCache::isLTT(relId))
+		return;		// not stored in system tables
+
 	SET_TDBB(tdbb);
 	Attachment* attachment = tdbb->getAttachment();
 	Database* dbb = tdbb->getDatabase();

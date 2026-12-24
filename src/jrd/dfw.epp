@@ -386,6 +386,7 @@ static bool modify_ltt_index(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_index(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool create_ltt_index(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_ltt_index(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
+static void erase_ltt_index(thread_db*, DeferredWork*);
 static bool commit_relation(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool create_relation(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_relation(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
@@ -1534,6 +1535,7 @@ void DFW_perform_work(thread_db* tdbb, jrd_tra* transaction)
 		case dfw_post_event:
 		case dfw_delete_shadow:
 		case dfw_delete_tablespace:
+		case dfw_delete_ltt_index:
 			break;
 
 		default:
@@ -1561,6 +1563,7 @@ void DFW_perform_post_commit_work(thread_db* tdbb, jrd_tra* transaction)
  *	Perform any post commit work
  *	1. Post any pending events.
  *	2. Unlink shadow files for dropped shadows
+ *	3. Erase dropped/deactivated LTT indexes from the metadata cache
  *
  *	Then, delete it from chain of pending work.
  *
@@ -1597,6 +1600,10 @@ void DFW_perform_post_commit_work(thread_db* tdbb, jrd_tra* transaction)
 			case dfw_delete_shadow:
 				if (work->dfw_name.hasData())
 					unlink(work->dfw_name.c_str());
+				break;
+
+			case dfw_delete_ltt_index:
+				erase_ltt_index(tdbb, work);
 				break;
 
 			default:
@@ -1697,6 +1704,9 @@ DeferredWork* DFW_post_work(jrd_tra* transaction, enum dfw_t type, const string&
 	{
 	case dfw_user_management:
 	case dfw_set_generator:
+	case dfw_create_ltt_index:		// LTT DDL does not store records, so the savepoint may be empty
+	case dfw_modify_ltt_index:
+	case dfw_delete_ltt_index:
 		transaction->tra_flags |= TRA_deferred_meta;
 		// fall down ...
 	case dfw_post_event:
@@ -4939,17 +4949,61 @@ static void check_dependencies(thread_db* tdbb,
 }
 
 
+// Check if a Local Temporary Table has an active index with the given ID.
+static bool isLttIndexActive(thread_db* tdbb, USHORT relationId, USHORT indexId)
+{
+	for (const auto& lttEntry : tdbb->getAttachment()->att_local_temporary_tables)
+	{
+		const auto ltt = lttEntry.second;
+
+		if (ltt->relationId != relationId)
+			continue;
+
+		for (const auto& index : ltt->indexes)
+		{
+			if (index.id == indexId)
+				return !index.inactive;
+		}
+	}
+
+	return false;
+}
+
+
+// Call the function with the index root page of the current instance (if it exists) and of the base one
+// of a Local Temporary Table.
+template <typename F>
+static void forEachLttIndexRoot(thread_db* tdbb, jrd_rel* relation, F function)
+{
+	for (const bool baseInstance : {false, true})
+	{
+		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, baseInstance);
+
+		const auto relPages = relation->getPages(tdbb, MAX_TRA_NUMBER, false);
+		const auto rootPage = relPages ? relPages->getIndexRootPage() : std::nullopt;
+
+		if (rootPage)
+		{
+			WIN window(rootPage.value());
+			const auto root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+			function(&window, root);
+		}
+	}
+}
+
+
 // Create an index for a Local Temporary Table.
 static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
 {
 	switch (phase)
 	{
+		case 0:
+		case 3:
+			break;
+
 		case 1:
 		case 2:
 			return true;
-
-		case 3:
-			break;
 
 		default:
 			return false;
@@ -4971,6 +5025,18 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	// Skip inactive indexes
 	if (lttIndex->inactive)
 		return false;
+
+	if (phase == 0)
+	{
+		// The commit failed, so remove the index if it was already created.
+		// Its ID was not in use before, so there is no risk of removing something else.
+		forEachLttIndexRoot(tdbb, relation, [&](WIN* window, Ods::index_root_page*)
+		{
+			BTR_delete_index(tdbb, window, lttIndex->id, false);
+		});
+
+		return false;
+	}
 
 	// Build the index descriptor
 	index_desc idx;
@@ -5023,21 +5089,12 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 		++keyPos;
 	}
 
-	{	// scope
-		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, true);
-
-		IndexCreation creation(IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(), transaction);
-		SelectivityList selectivity(*tdbb->getDefaultPool());
-
-		IDX_create_index(tdbb, creation, &lttIndex->id, selectivity);
-	}
-
-	// Update index on the current instance if it exists
-	if (relation->getPermanent()->rel_flags & REL_temp_conn)
+	// Create index on the current instance (if it exists) and on the base one
+	for (const bool baseInstance : {false, true})
 	{
-		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, false);
+		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, baseInstance);
 
-		if (relation->getPages(tdbb, 0, false))
+		if (relation->getPages(tdbb, MAX_TRA_NUMBER, false))
 		{
 			IndexCreation creation(IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(), transaction);
 			SelectivityList selectivity(*tdbb->getDefaultPool());
@@ -5063,7 +5120,9 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 }
 
 
-// Delete an index for a Local Temporary Table.
+// Delete an index (being dropped or deactivated) for a Local Temporary Table.
+// The index is only marked here, as the commit may still fail and there may be open cursors using it.
+// It's physically removed later, in the same way as indexes of other tables.
 static bool delete_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
 {
 	switch (phase)
@@ -5092,27 +5151,41 @@ static bool delete_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	if (!relation)
 		return false;
 
-	{	// scope
-		AutoSetRestoreFlag<ULONG> noDbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, true);
+	// The ID may be in use again, if the index was reactivated in the same transaction
+	if (isLttIndexActive(tdbb, relationId, indexId))
+		return false;
 
-		// Get the relation pages
-		const auto relPages = relation->getPages(tdbb, MAX_TRA_NUMBER, false);
-		const auto rootPage = relPages ? relPages->getIndexRootPage() : std::nullopt;
-
-		if (!rootPage)
-			return false;
-
-		// Delete the index by its ID
-		WIN window(rootPage.value());
-		CCH_FETCH(tdbb, &window, LCK_write, pag_root);
-
-		BTR_delete_index(tdbb, &window, indexId, false);
-	}
-
-	if (auto* idp = relation->getPermanent()->eraseIndex(tdbb, indexId))
-		idp->commit(tdbb);
+	forEachLttIndexRoot(tdbb, relation, [&](WIN* window, Ods::index_root_page* root)
+	{
+		BTR_mark_index_for_delete(tdbb, relation->getPermanent(), indexId, window, root, transaction->tra_number);
+	});
 
 	return false;
+}
+
+
+// Erase from the metadata cache an index deleted by delete_ltt_index, after the commit is done.
+static void erase_ltt_index(thread_db* tdbb, DeferredWork* work)
+{
+	const USHORT indexId = work->dfw_id;
+	const auto& ids = work->dfw_ids;
+
+	if (ids.isEmpty())
+		return;
+
+	const USHORT relationId = ids.front();
+
+	const auto relation = MetadataCache::getVersioned<Cached::Relation>(tdbb, relationId, 0);
+	if (!relation || isLttIndexActive(tdbb, relationId, indexId))
+		return;
+
+	auto* idp = relation->getPermanent()->rel_indices.getDataNoChecks(indexId);
+
+	if (idp && !idp->isDropped())
+	{
+		idp->erase(tdbb);
+		idp->commit(tdbb);
+	}
 }
 
 

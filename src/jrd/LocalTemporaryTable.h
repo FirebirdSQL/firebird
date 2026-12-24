@@ -83,19 +83,22 @@ namespace Jrd
 		public:
 			explicit Index(MemoryPool& pool)
 				: name(pool),
-				  segments(pool)
+				  segments(pool),
+				  previousIds(pool)
 			{
 			}
 
 			Index(MemoryPool& pool, const QualifiedName& aName)
 				: name(pool, aName),
-				  segments(pool)
+				  segments(pool),
+				  previousIds(pool)
 			{
 			}
 
 			Index(MemoryPool& pool, const Index& other)
 				: name(pool, other.name),
 				  segments(pool, other.segments),
+				  previousIds(pool, other.previousIds),
 				  unique(other.unique),
 				  descending(other.descending),
 				  inactive(other.inactive),
@@ -106,6 +109,7 @@ namespace Jrd
 		public:
 			QualifiedName name;
 			Firebird::ObjectsArray<IndexSegment> segments;
+			Firebird::Array<USHORT> previousIds;	// IDs used before reactivations, may be reused when free
 			bool unique = false;
 			bool descending = false;
 			bool inactive = false;
