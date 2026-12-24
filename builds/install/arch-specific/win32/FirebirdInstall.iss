@@ -1050,9 +1050,9 @@ begin
 // there is an expectation that it will restart the server in the event of a crash.
 // Otherwise, why start firebird with the guardian?
 //      if not ( WizardIsTaskSelected('UseSuperServerTask\UseGuardianTask') or  WizardIsTaskSelected('UseSuperClassicTask\UseGuardianTask') ) then
-//				ReplaceLine(GetAppPath+'\firebird.conf','GuardianOption','GuardianOption = 0','#');
+//        ReplaceLine(GetAppPath+'\firebird.conf','GuardianOption','GuardianOption = 0','#');
 
-      // These attempts to modify firebird.conf may not survice repeated installs.
+      // These attempts to modify firebird.conf may not survive repeated installs.
 
       if WizardIsTaskSelected('UseClassicServerTask') then
         ReplaceLine(GetAppPath+'\firebird.conf','ServerMode = ','ServerMode = Classic','#');
@@ -1129,7 +1129,7 @@ begin
     ssInstall: begin
       SetupSharedFilesArray;
       GetSharedLibCountBeforeCopy;
-      end;
+    end;
 
     ssPostInstall: begin
       //Manually set the sharedfile count of these files.
@@ -1148,7 +1148,7 @@ begin
       RemoveSavedConfIfNoDiff;
 
 
-      end;
+    end;
 
     ssDone: begin
       //If user has chosen to install an app and run it automatically set up the registry accordingly
