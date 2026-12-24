@@ -2484,8 +2484,8 @@ dsc* ArithmeticNode::multiplyDialect3(const dsc* desc, impure_value* value) cons
 	need a trial-division to be sure the multiply won't overflow.
 	*/
 
-	const FB_UINT64 u1 = (i1 >= 0) ? i1 : -i1;	// abs(i1)
-	const FB_UINT64 u2 = (i2 >= 0) ? i2 : -i2;	// abs(i2)
+	const FB_UINT64 u1 = fb_utils::abs64(i1);
+	const FB_UINT64 u2 = fb_utils::abs64(i2);
 	// largest product
 	const FB_UINT64 u_limit = ((i1 ^ i2) >= 0) ? MAX_SINT64 : (FB_UINT64) MAX_SINT64 + 1;
 

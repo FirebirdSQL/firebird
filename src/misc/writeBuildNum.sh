@@ -9,7 +9,7 @@ BuildType=T
 MajorVer=6
 MinorVer=0
 RevNo=0
-BuildNum=2614
+BuildNum=2619
 
 NowAt=`pwd`
 cd `dirname $0`

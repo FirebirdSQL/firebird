@@ -505,12 +505,14 @@ namespace Jrd
 
 	void Database::checkReplSetLock(thread_db* tdbb)
 	{
-		if (dbb_ast_flags & DBB_repl_reset)
+		while (dbb_ast_flags & DBB_repl_reset)
 		{
-			SyncLockGuard guard(&dbb_repl_sync, SYNC_EXCLUSIVE, FB_FUNCTION);
+			{	// scope
+				SyncLockGuard guard(&dbb_repl_sync, SYNC_EXCLUSIVE, FB_FUNCTION);
 
-			if (dbb_ast_flags & DBB_repl_reset)
-			{
+				if (!(dbb_ast_flags & DBB_repl_reset))
+					break;
+
 				if (!dbb_repl_set_lock)
 				{
 					dbb_repl_set_lock = FB_NEW_RPT(*dbb_permanent, 0)
@@ -518,9 +520,33 @@ namespace Jrd
 				}
 
 				fb_assert(dbb_repl_set_lock->lck_logical == LCK_none);
-				LCK_lock(tdbb, dbb_repl_set_lock, LCK_SR, LCK_WAIT);
-				dbb_ast_flags &= ~DBB_repl_reset;
+
+				// Never wait with dbb_repl_set_lock itself. If its request is granted while
+				// this thread sleeps inside the lock manager, the lock ID is not stored yet
+				// and DBB_repl_reset is still set. A blocking AST that comes at that time
+				// cannot release the lock, and the lock manager does not send it again.
+				// This process then keeps LCK_SR and blocks every invalidateReplSet(broadcast).
+				// So take the lock without a wait. The lock ID and the flag are changed
+				// under dbb_repl_sync, and the blocking AST waits for dbb_repl_sync.
+
+				ThreadStatusGuard temp_status(tdbb);
+
+				if (LCK_lock(tdbb, dbb_repl_set_lock, LCK_SR, LCK_NO_WAIT))
+				{
+					dbb_ast_flags &= ~DBB_repl_reset;
+					break;
+				}
 			}
+
+			// Wait with a temporary lock that has no AST, then try again.
+			// dbb_repl_sync is free during the wait, so the ASTs of this process are not delayed.
+
+			Lock tempLock(tdbb, 0, LCK_repl_tables);
+
+			if (!LCK_lock(tdbb, &tempLock, LCK_SR, LCK_WAIT))
+				status_exception::raise(tdbb->tdbb_status_vector);
+
+			LCK_release(tdbb, &tempLock);
 		}
 	}
 
@@ -560,7 +586,10 @@ namespace Jrd
 
 		try
 		{
-			AsyncContextHolder tdbb(dbb, FB_FUNCTION, dbb->dbb_repl_set_lock);
+			// The lock is not passed here: a check of its ID without dbb_repl_sync
+			// can skip the AST of a lock that is already granted.
+			// invalidateReplSet() checks the state of the lock under dbb_repl_sync.
+			AsyncContextHolder tdbb(dbb, FB_FUNCTION);
 
 			dbb->invalidateReplSet(tdbb, false);
 		}

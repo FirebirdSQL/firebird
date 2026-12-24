@@ -7924,7 +7924,7 @@ static INT64_KEY make_int64_key(SINT64 q, SSHORT scale)
 	// being mapped to the same key.
 
 	int n = 0;
-	const FB_UINT64 uq = (FB_UINT64) ((q >= 0) ? q : -q);	// absolute value
+	const FB_UINT64 uq = fb_utils::abs64(q);
 
 	while (uq < int64_scale_control[n].limit)
 		n++;

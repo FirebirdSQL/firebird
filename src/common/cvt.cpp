@@ -602,14 +602,9 @@ static void integer_to_text(const dsc* from, dsc* to, Callbacks* cb)
 
 	// Check for negation, then convert the number to a string of digits
 
-	FB_UINT64 u;
-	if (n >= 0)
-		u = n;
-	else
-	{
+	FB_UINT64 u = fb_utils::abs64(n);
+	if (n < 0)
 		neg = 1;
-		u = -n;
-	}
 
     string temp;
 
