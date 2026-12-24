@@ -72,7 +72,6 @@ extern const char*	GCPolicyCombined;
 const int WIRE_CRYPT_DISABLED = 0;
 const int WIRE_CRYPT_ENABLED = 1;
 const int WIRE_CRYPT_REQUIRED = 2;
-const int WIRE_CRYPT_ASYMMETRIC = 3;
 
 enum WireCryptMode {WC_CLIENT, WC_SERVER};		// Have different defaults
 
@@ -145,6 +144,7 @@ public:
 		KEY_ENCRYPT_SECURITY_DATABASE,
 		KEY_CLEAR_GTT_RETAINING,
 		KEY_LEGACY_DB_FILE_ID,
+		KEY_DUAL_WIRE_KEYS,
 		MAX_CONFIG_KEY		// keep it last
 	};
 
@@ -357,6 +357,8 @@ public:
 	bool getClearGTTAtRetaining() const;
 
 	static bool getLegacyDatabaseFileId();
+
+	bool getDualWireKeys() const;
 };
 
 // Implementation of interface to access master configuration file

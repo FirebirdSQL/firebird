@@ -373,7 +373,12 @@ const UCHAR CNCT_plugin_name		= 8;	// Name of plugin, which generated that data
 const UCHAR CNCT_login				= 9;	// Same data as isc_dpb_user_name
 const UCHAR CNCT_plugin_list		= 10;	// List of plugins, available on client
 const UCHAR CNCT_client_crypt		= 11;	// Client encryption level (DISABLED/ENABLED/REQUIRED)
-const UCHAR CNCT_asymm_crypt		= 12;	// Client asymmetric encryption (supported, only presence checked)
+const UCHAR CNCT_wirecrypt_version	= 12;	// Supported by client version of wirecrypt handshake
+
+// Wirecrypt handshake protocol versions
+const signed char WIRECRYPT_VERSION1		= 1;	// Initially released
+const signed char WIRECRYPT_VERSION2		= 2;	// Dual keys derivation
+const signed char CURRENT_WIRECRYPT_VERSION	= WIRECRYPT_VERSION2;
 
 // Accept Block (Server response to connect block)
 

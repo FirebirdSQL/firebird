@@ -198,7 +198,8 @@ const Config::ConfigEntry Config::entries[MAX_CONFIG_KEY] =
 	{TYPE_BOOLEAN,		"WireCompression",			(ConfigValue) false},
 	{TYPE_BOOLEAN,		"AllowEncryptedSecurityDatabase", (ConfigValue) false},
 	{TYPE_BOOLEAN,		"ClearGTTAtRetaining",		(ConfigValue) true},
-	{TYPE_BOOLEAN,		"LegacyDatabaseFileId",		(ConfigValue) true}
+	{TYPE_BOOLEAN,		"LegacyDatabaseFileId",		(ConfigValue) true},
+	{TYPE_BOOLEAN,  	"WireCryptDualKeyOnly",     (ConfigValue) false}
 };
 
 /******************************************************************************
@@ -801,11 +802,9 @@ int Config::getWireCrypt(WireCryptMode wcMode) const
 		return WIRE_CRYPT_DISABLED;
 	if (wireCrypt == "ENABLED")
 		return WIRE_CRYPT_ENABLED;
-	if (wireCrypt == "REQUIRED")
-		return WIRE_CRYPT_REQUIRED;
 
 	// the safest choice
-	return WIRE_CRYPT_ASYMMETRIC;
+	return WIRE_CRYPT_REQUIRED;
 }
 
 bool Config::getRemoteAccess() const
@@ -831,4 +830,9 @@ bool Config::getClearGTTAtRetaining() const
 bool Config::getLegacyDatabaseFileId()
 {
 	return (bool) getDefaultConfig()->values[KEY_LEGACY_DB_FILE_ID];
+}
+
+bool Config::getDualWireKeys() const
+{
+	return get<bool>(KEY_DUAL_WIRE_KEYS);
 }
