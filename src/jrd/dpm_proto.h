@@ -78,12 +78,13 @@ void	DPM_pages(Jrd::thread_db*, MetaId, int, ULONG, const Jrd::PageNumber&);
 SLONG	DPM_prefetch_bitmap(Jrd::thread_db*, Jrd::jrd_rel*, Jrd::PageBitmap*, SLONG);
 #endif
 ULONG	DPM_pointer_pages(Jrd::thread_db*, Jrd::jrd_rel*);
-void	DPM_scan_pages(Jrd::thread_db*, SCHAR pagType = 0);
-void	DPM_scan_pages(Jrd::thread_db*, Jrd::RelationPermanent*, Jrd::RelationPages*);
+void	DPM_scan_pages(Jrd::thread_db*, SCHAR pagType = 0, bool release = true);
+void	DPM_scan_pages(Jrd::thread_db*, Jrd::RelationPermanent*, Jrd::RelationPages*,
+	bool scanMarkers = true);
 void	DPM_store(Jrd::thread_db*, Jrd::record_param*, Jrd::PageStack&, const Jrd::RecordStorageType type);
 RecordNumber DPM_store_blob(Jrd::thread_db*, Jrd::blb*, Jrd::jrd_rel*, Jrd::Record*);
 void	DPM_rewrite_header(Jrd::thread_db*, Jrd::record_param*);
-void	DPM_scan_marker(Jrd::thread_db*, MetaId);
+void	DPM_scan_marker(Jrd::thread_db*, MetaId, bool release = false);
 void	DPM_update(Jrd::thread_db*, Jrd::record_param*, Jrd::PageStack*, const Jrd::jrd_tra*);
 
 void DPM_create_relation_pages(Jrd::thread_db*, Jrd::RelationPermanent*, Jrd::RelationPages*);

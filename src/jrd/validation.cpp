@@ -1676,7 +1676,7 @@ void Validation::walk_database()
 	}
 #endif
 
-	DPM_scan_pages(vdr_tdbb);
+	DPM_scan_pages(vdr_tdbb, 0, false);	// validation looks, the next database open releases
 
 	WIN window(DB_PAGE_SPACE);
 	header_page* page = 0;

@@ -201,6 +201,13 @@ namespace Jrd
 		void addRef(thread_db* tdbb);
 		void release(thread_db* tdbb, bool force = false);
 
+		// Has a transaction, not committed yet, dropped the tablespace?
+		bool isBeingDropped()
+		{
+			Firebird::MutexLockGuard guard(m_mutex, FB_FUNCTION);
+			return (m_flags & DELETED) != 0;
+		}
+
 		bool isUsed() const
 		{
 			return (m_useCount != 0);
