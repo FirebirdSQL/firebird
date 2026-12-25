@@ -160,10 +160,11 @@ namespace Jrd
 			return m_id;
 		}
 
-		const MetaName& getName() const
+		MetaName getName() const
 		{
-			static const MetaName primaryName = PRIMARY_TABLESPACE_NAME;
-			return m_name.hasData() ? m_name : primaryName;
+			// A MetaName belongs to the dictionary of the database it was made in, so
+			// the primary name is made for the current one each time, never kept static
+			return m_name.hasData() ? m_name : MetaName(PRIMARY_TABLESPACE_NAME);
 		}
 
 		static Tablespace* create(thread_db* tdbb, ULONG id);
