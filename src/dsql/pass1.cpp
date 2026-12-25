@@ -1936,30 +1936,20 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 
 		// Use RAII instaed of try/catch because Windows grows stack usage on each catch
 		// witch can lead to satck overflow
-		struct CteCleanup
+		const Cleanup cteCleanup([withClause, dsqlScratch]()
 		{
-			DsqlCompilerScratch* scratch = nullptr;
-
-			~CteCleanup()
-			{
-				if (scratch != nullptr)
-					scratch->clearCTEs();
-			}
-		} cleanup;
+			if (withClause != nullptr)
+				dsqlScratch->clearCTEs();
+		});
 
 		if (withClause)
-		{
-			cleanup.scratch = dsqlScratch;
 			dsqlScratch->addCTEs(withClause);
-		}
 
 		RseNode* ret = pass1_rse(dsqlScratch, selNode->querySpec, selNode->orderClause,
 			selNode->rowsClause, updateLock, skipLocked, selNode->dsqlFlags);
 
 		if (withClause)
-		{
 			dsqlScratch->checkUnusedCTEs();
-		}
 
 		return ret;
 	}
