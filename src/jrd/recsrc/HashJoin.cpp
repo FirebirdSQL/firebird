@@ -213,7 +213,7 @@ public:
 	}
 
 	// Phase 2: once all inner streams are fully read, group their entries
-	// by bucket. Called at most once, never re-run.
+	// by bucket. Called exactly once, never re-run.
 	void build();
 
 	// Lookup API. The typical usage pattern is:
@@ -229,18 +229,6 @@ public:
 	// matching records.
 
 	bool setup(ULONG hash);
-
-	// An inner or semi join has no rows to return if any of its inner streams is empty.
-	// This is remembered until the join is re-opened, so the join stays at its end.
-	void setEmpty() noexcept
-	{
-		m_empty = true;
-	}
-
-	bool isEmpty() const noexcept
-	{
-		return m_empty;
-	}
 
 	bool reset(ULONG stream, ULONG hash)
 	{
@@ -258,7 +246,6 @@ public:
 
 private:
 	Array<Stream*> m_streams;
-	bool m_empty = false;
 };
 
 void HashJoin::HashTable::Stream::build()
@@ -632,17 +619,17 @@ bool HashJoin::internalGetRecord(thread_db* tdbb) const
 	if (!(impure->irsb_flags & irsb_open))
 		return false;
 
+	// An empty inner stream was found by a previous call, there are no more rows
+
+	if (impure->irsb_flags & irsb_inner_empty)
+		return false;
+
 	const auto* const inner = m_subs.front().source;
 
 	while (true)
 	{
 		if (impure->irsb_flags & irsb_mustread)
 		{
-			// An empty inner stream was found by the previous call, there are no more rows
-
-			if (impure->irsb_hash_table && impure->irsb_hash_table->isEmpty())
-				return false;
-
 			// Fetch the record from the leading stream
 
 			if (!m_leader.source->getRecord(tdbb))
@@ -691,7 +678,7 @@ bool HashJoin::internalGetRecord(thread_db* tdbb) const
 
 					if (!counter && (m_joinType == JoinType::INNER || m_joinType == JoinType::SEMI))
 					{
-						impure->irsb_hash_table->setEmpty();
+						impure->irsb_flags |= irsb_inner_empty;
 						invalidateRecords(request);
 						return false;
 					}
