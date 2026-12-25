@@ -326,3 +326,4 @@ FB_IMPL_MSG(DYN, 333, dyn_cant_set_ts_table, -901, "42", "000", "Cannot set tabl
 FB_IMPL_MSG(DYN, 334, dyn_cant_set_ts_index, -901, "42", "000", "Cannot set tablespace for temporary index @1")
 FB_IMPL_MSG(DYN, 335, dyn_dup_tablespace, -901, "42", "000", "Tablespace @1 already exists")
 FB_IMPL_MSG(DYN, 336, dyn_cannot_mod_sys_ts, -901, "42", "000", "Cannot ALTER or DROP system tablespace @1")
+FB_IMPL_MSG(DYN, 337, dyn_ts_move_back, -901, "42", "000", "Cannot move @1 back to tablespace @2 in the transaction that moved it out; commit first")

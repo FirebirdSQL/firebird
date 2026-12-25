@@ -10942,6 +10942,15 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 
 						pageSpaceId = Tablespace::lookupId(tdbb, tableSpace);
 
+						// The page space still holds the committed copy this transaction moved
+						// out of it: a copy back would leave two copies there that no rollback
+						// could sort out. A table created in this transaction has no such copy.
+						if (DPM_moved_out(tdbb, rel->getId(), pageSpaceId.value(), transaction->tra_number))
+						{
+							status_exception::raise(Arg::Gds(isc_dyn_ts_move_back) <<
+								name.toQuotedString() << tableSpace);
+						}
+
 						// Ensure the original page set is initialized
 						rel->getPages(tdbb);
 
