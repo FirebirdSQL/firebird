@@ -296,7 +296,6 @@ public:
 		  dsqlIntoStmt(aDsqlIntoStmt),
 		  scrollExpr(NULL),
 		  intoStmt(NULL),
-		  cursorNumber(0),
 		  cursorOp(aCursorOp),
 		  scrollOp(0)
 	{
@@ -315,9 +314,12 @@ public:
 public:
 	MetaName dsqlName;
 	ValueListNode* dsqlIntoStmt;
+	ValueListNode* dsqlOuterItems = nullptr;	// outer cursor select list items, for FETCH INTO
 	NestConst<ValueExprNode> scrollExpr;
 	NestConst<StmtNode> intoStmt;
-	USHORT cursorNumber;
+	DeclareCursorNode* dsqlOuterCursor = nullptr;	// DSQL: set when the cursor is declared in the main routine
+	std::optional<USHORT> outerCursorNumber;
+	USHORT cursorNumber = 0;
 	UCHAR cursorOp;
 	UCHAR scrollOp;
 };
@@ -633,6 +635,7 @@ public:
 	NestConst<StmtNode> returningStatement;
 	NestConst<ForNode> forNode;			// parent implicit cursor, if present
 	StreamType stream = 0;
+	std::optional<StreamType> outerStream;	// main routine stream, for outer cursors in sub-routines
 	unsigned marks = 0;					// see StmtNode::IUD_MARK_xxx
 	std::optional<USHORT> localTableNumber;
 	bool localTableOuterDecl = false;
@@ -1337,6 +1340,7 @@ public:
 	NestConst<ForNode> forNode;			// parent implicit cursor, if present
 	StreamType orgStream = 0;
 	StreamType newStream = 0;
+	std::optional<StreamType> outerOrgStream;	// main routine stream, for outer cursors in sub-routines
 	unsigned marks = 0;						// see StmtNode::IUD_MARK_xxx
 	USHORT dsqlRseFlags = 0;
 	std::optional<USHORT> dsqlReturningLocalTableNumber;

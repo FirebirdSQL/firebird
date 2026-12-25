@@ -1439,9 +1439,6 @@ void BTR_create(thread_db* tdbb,
 	// Now that the index id has been checked out, create the index.
 	idx->idx_root = fast_load<PartitionedSort>(tdbb, creation, selectivity, creation.sort);
 
-	if (creation.isConcurrently())
-		creation.lockWrites(LCK_WAIT);
-
 	// Index is created.  Go back to the index root page and update it to
 	// point to the index.
 
@@ -1521,6 +1518,7 @@ bool BTR_delete_index(thread_db* tdbb, WIN* window, MetaId id, bool withCleanup)
 		}
 
 		// remove the pointer to the top-level index page before we delete it
+		CCH_MARK(tdbb, window);
 		irt_desc->setEmpty();
 
 		const PageNumber prior(window->win_page);
@@ -5999,6 +5997,14 @@ static ULONG fast_load(thread_db* tdbb,
 		}
 		else
 			selectivity[0] = (float) (count ? (1.0 / (float) (count - duplicates)) : 0.0);
+
+		if (creation.isConcurrently())
+		{
+			// Main b-tree just loaded, next step is to merge temp index into it.
+			// Prevent modifications of relation while the merge is in progress.
+			// It must be done before put root of the main tree into index slot (see BTR_create).
+			creation.lockWrites(creation.transaction->getLockWait());	// LCK_WAIT ?
+		}
 	}	// try
 	catch (const Exception& ex)
 	{
@@ -7918,7 +7924,7 @@ static INT64_KEY make_int64_key(SINT64 q, SSHORT scale)
 	// being mapped to the same key.
 
 	int n = 0;
-	const FB_UINT64 uq = (FB_UINT64) ((q >= 0) ? q : -q);	// absolute value
+	const FB_UINT64 uq = fb_utils::abs64(q);
 
 	while (uq < int64_scale_control[n].limit)
 		n++;

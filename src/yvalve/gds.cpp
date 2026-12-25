@@ -443,6 +443,10 @@ static constexpr UCHAR
 				   op_pad, op_line, 0 },
 	list_function[] = { op_line, op_verb, op_verb, op_within_group_order, 0 },
 	agg_function[] = { op_byte, op_literal, op_byte, op_line, op_args, op_within_group_order, 0 },
+	package_reference[] = { op_byte, op_line, op_indent, op_byte, op_literal,
+				   op_line, op_indent, op_byte, op_literal,
+				   op_line, op_indent, op_byte, op_literal,
+				   op_line, 0 },
 	custom_agg_function[] = { op_custom_agg_function, 0 };
 
 
@@ -4152,7 +4156,9 @@ static void blr_print_verb(gds_ctl* control, SSHORT level)
 				nullptr,
 				"message",
 				"variable",
-				"local_table"
+				"local_table",
+				"cursor",
+				"context"
 			};
 
 			while ((blr_operator = control->ctl_blr_reader.getByte()) != blr_end)
@@ -4169,6 +4175,8 @@ static void blr_print_verb(gds_ctl* control, SSHORT level)
 					case blr_outer_map_message:
 					case blr_outer_map_variable:
 					case blr_outer_map_local_table:
+					case blr_outer_map_cursor:
+					case blr_outer_map_context:
 						blr_print_word(control);
 						n = blr_print_word(control);
 						offset = blr_print_line(control, offset);

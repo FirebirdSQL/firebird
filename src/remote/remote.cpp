@@ -39,6 +39,7 @@
 #include "../jrd/license.h"
 #include "../common/classes/ImplementHelper.h"
 #include "../common/utils_proto.h"
+#include "../common/sha2/sha2.h"
 
 using namespace Firebird;
 
@@ -1152,7 +1153,10 @@ void ClntAuthBlock::extractDataFromPluginTo(ClumpletWriter& user_id)
 	addMultiPartConnectParameter(dataFromPlugin, user_id, CNCT_specific_data);
 
 	// Client's wirecrypt requested level
-	user_id.insertInt(CNCT_client_crypt, clntConfig->getWireCrypt(WC_CLIENT));
+	auto wireCrypt = clntConfig->getWireCrypt(WC_CLIENT);
+	user_id.insertInt(CNCT_client_crypt, wireCrypt);
+	if (wireCrypt != WIRE_CRYPT_DISABLED)
+		user_id.insertInt(CNCT_wirecrypt_version, WIRECRYPT_VERSION2);
 }
 
 void ClntAuthBlock::resetClnt(const CSTRING* listStr)
@@ -1232,7 +1236,7 @@ RefPtr<const Config> REMOTE_get_config(const PathName* dbName,
 	return config;
 }
 
-void REMOTE_check_response(IStatus* warning, Rdb* rdb, const PACKET* packet, bool checkKeys)
+void REMOTE_check_response(IStatus* warning, Rdb* rdb, const PACKET* packet, bool checkKeys, ClntAuthBlock* cBlock)
 {
 /**************************************
  *
@@ -1245,10 +1249,10 @@ void REMOTE_check_response(IStatus* warning, Rdb* rdb, const PACKET* packet, boo
  *
  **************************************/
 
-	rdb->rdb_port->checkResponse(warning, packet, checkKeys);
+	rdb->rdb_port->checkResponse(warning, packet, checkKeys, cBlock);
 }
 
-void rem_port::checkResponse(IStatus* warning, const PACKET* packet, bool checkKeys)
+void rem_port::checkResponse(IStatus* warning, const PACKET* packet, bool checkKeys, ClntAuthBlock* cBlock)
 {
 /**************************************
  *
@@ -1317,6 +1321,16 @@ void rem_port::checkResponse(IStatus* warning, const PACKET* packet, bool checkK
 		return;
 	}
 
+	if ((pktErr == isc_miss_wirecrypt || pktErr == isc_wirecrypt_incompatible) && cBlock && cBlock->getConfig())
+	{
+		int wcLevel = (*cBlock->getConfig())->getWireCrypt(WC_CLIENT);
+		if (wcLevel == WIRE_CRYPT_REQUIRED)
+		{
+			(Arg::Gds(pktErr) << Arg::Gds(isc_random) <<
+				"Server does not support required wire encryption").raise();
+		}
+	}
+
 	HANDSHAKE_DEBUG(fprintf(stderr, "Raising exception %d in checkResponse\n", pktErr ? pktErr : isc_net_read_err));
 
 	if (!pktErr)
@@ -1368,6 +1382,9 @@ void rem_port::addServerKeys(const CSTRING* passedStr)
 				currentKey->addSpecificData(plugin, len, data);
 			}
 			break;
+		case TAG_WIRECRYPT_VERSION:
+			port_wirecrypt_version = MIN(newKeys.getInt(), CURRENT_WIRECRYPT_VERSION);
+			break;
 		}
 	}
 }
@@ -1395,6 +1412,11 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 	}
 
 	if (srvKey.type != cryptKey->keyName)
+	{
+		return false;
+	}
+
+	if (getPortConfig()->getDualWireKeys() && !(port_wirecrypt_version >= WIRECRYPT_VERSION2 || cryptKey->isDual()))
 	{
 		return false;
 	}
@@ -1433,6 +1455,10 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 					check(&st, isc_wish_list);
 				}
 
+				// Check dual key derivation support
+				if (port_wirecrypt_version >= WIRECRYPT_VERSION2)
+					cryptKey->makeDual(false);
+
 				// Pass key to plugin
 				cp.plugin()->setKey(&statusWrapper, cryptKey);
 				if (st.getState() & IStatus::STATE_ERRORS)
@@ -1460,6 +1486,7 @@ bool rem_port::tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptK
 
 				// Complete port-crypt init
 				port_crypt_complete = true;
+				port_dual_wire = cryptKey->isDual();
 
 				REMOTE_free_packet(this, &crypt, true);
 
@@ -1525,12 +1552,20 @@ void rem_port::versionInfo(string& version) const
 	version.printf("%s/%s", FB_VERSION, port_version->str_data);
 #ifndef WIRE_COMPRESS_SUPPORT
 	if (port_crypt_plugin)
+	{
 		version += ":C";
+		if (port_dual_wire)
+			version += 'd';
+	}
 #else
 	if (port_crypt_plugin || port_compressed)
 		version += ':';
 	if (port_crypt_plugin)
+	{
 		version += 'C';
+		if (port_dual_wire)
+			version += 'd';
+	}
 	if (port_compressed)
 		version += 'Z';
 #endif
@@ -1843,6 +1878,34 @@ const void* InternalCryptKey::getDecryptKey(unsigned* length)
 	return decrypt.getCount() > 0 ? decrypt.get(length) : encrypt.get(length);
 }
 
+namespace
+{
+	constexpr const char* SALT_TO_SERVER = "ServerDirection";
+	constexpr const char* SALT_TO_CLIENT = "ClientDirection";
+}
+
+void InternalCryptKey::makeDual(bool onServer)
+{
+	if (isDual())
+		return;
+
+	HANDSHAKE_DEBUG(fprintf(stderr, "makeDual on %s\n", onServer ? "server" : "client"));
+
+	// order is important - we use old encrypt key to build decrypt one
+	decrypt.rehash(onServer ? SALT_TO_SERVER : SALT_TO_CLIENT, encrypt);
+	encrypt.rehash(onServer ? SALT_TO_CLIENT : SALT_TO_SERVER, encrypt);
+}
+
+void InternalCryptKey::Key::rehash(const char* salt, const Key& key)
+{
+	sha256 sha;
+
+	sha.process(salt);
+	sha.process(key.getCount(), key.begin());
+
+	clear();
+	sha.getHash(*this);
+}
 
 const signed char wcCompatible[3][3] = {
 /*				 DISABLED				ENABLED					REQUIRED */

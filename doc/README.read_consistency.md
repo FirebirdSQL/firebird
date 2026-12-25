@@ -155,7 +155,7 @@ Also, because of read consistency mode, set of modified records remains consiste
 
 Notes:
 - restart algorithm above is applied to the UPDATE, DELETE, SELECT WITH LOCK and MERGE statements, 
-  with and without RETURNING clause, executing directly by user applicaiton or as a part of some 
+  with and without RETURNING clause, executing directly by user application or as a part of some 
   PSQL object (stored procedure\function, trigger, EXECUTE BLOCK, etc)
 - if UPDATE\DELETE statement is positioned on some explicit cursor (WHERE CURRENT OF) then engine 
   skip step (c) above, i.e. not fetches and not put write locks on remaining records of cursor
@@ -166,7 +166,7 @@ Notes:
 - after 10 attempts engine aborts restart algorithm, releases all write locks, restores transaction 
   isolation mode as READ COMMITTED *READ CONSISTENCY* and report update conflict
 - any not handled error at step (c) above stops restart algorithm and engine continue processing 
-  in usual way, for example error could be catched and handled by PSQL WHEN block or reported to 
+  in usual way, for example error could be caught and handled by PSQL WHEN block or reported to 
   the application if not handled
 - UPDATE\DELETE triggers will fire multiply times for the same record if statement execution was
   restarted and record is updated\deleted again

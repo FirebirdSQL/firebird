@@ -479,8 +479,10 @@
 
 #define blr_outer_map				(unsigned char) 221
 #define blr_outer_map_message		(unsigned char) 1
-#define blr_outer_map_variable			(unsigned char) 2
-#define blr_outer_map_local_table		(unsigned char) 3
+#define blr_outer_map_variable		(unsigned char) 2
+#define blr_outer_map_local_table	(unsigned char) 3
+#define blr_outer_map_cursor		(unsigned char) 4
+#define blr_outer_map_context		(unsigned char) 5
 
 // json functions (reserved)
 #define blr_json_function			(unsigned char) 222

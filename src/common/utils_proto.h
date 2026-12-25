@@ -117,6 +117,13 @@ namespace fb_utils
 	bool privateNameSpaceReady();
 #endif
 
+	// Return the absolute value of a SINT64 number.
+	// The negation is unsigned: -n overflows for MIN_SINT64, this is undefined behaviour in C++.
+	inline constexpr FB_UINT64 abs64(SINT64 n) noexcept
+	{
+		return n >= 0 ? static_cast<FB_UINT64>(n) : 0 - static_cast<FB_UINT64>(n);
+	}
+
 	// Compare the absolute value of two SINT64 numbers.
 	// Return 0 if they are equal, <0 if n1 < n2 and >0 if n1 > n2.
 	inline int abs64Compare(SINT64 n1, SINT64 n2) noexcept
@@ -381,6 +388,8 @@ namespace fb_utils
 	private:
 		T* m_value;
 	};
+
+	void checkThreadStackDepth();
 
 } // namespace fb_utils
 

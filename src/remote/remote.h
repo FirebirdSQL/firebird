@@ -107,6 +107,8 @@ inline constexpr ULONG	DEFAULT_BLOBS_CACHE_SIZE = 10 * 1024 * 1024;	// 10 MB
 inline constexpr ULONG	MAX_INLINE_BLOB_SIZE = MAX_USHORT;
 inline constexpr ULONG	DEFAULT_INLINE_BLOB_SIZE = MAX_USHORT;
 
+const SLONG AUTH_HANDSHAKE_TIMEOUT = 10; // seconds to complete authentication
+
 // fwd. decl.
 namespace Firebird {
 	class Exception;
@@ -946,6 +948,12 @@ public:
 	const void* getEncryptKey(unsigned* length);
 	const void* getDecryptKey(unsigned* length);
 
+	void makeDual(bool onServer);
+	bool isDual()
+	{
+		return decrypt.hasData();
+	}
+
 	class Key : public Firebird::UCharBuffer
 	{
 	public:
@@ -968,6 +976,8 @@ public:
 			}
 			return NULL;
 		}
+
+		void rehash(const char* salt, const Key& key);
 	};
 
 	Key encrypt, decrypt;
@@ -1021,11 +1031,11 @@ public:
 
 };
 
-// Tags for clumplets, passed from server to client
-inline constexpr UCHAR TAG_KEY_TYPE			= 0;
-inline constexpr UCHAR TAG_KEY_PLUGINS		= 1;
-inline constexpr UCHAR TAG_KNOWN_PLUGINS	= 2;
-inline constexpr UCHAR TAG_PLUGIN_SPECIFIC	= 3;
+inline constexpr UCHAR TAG_KEY_TYPE				= 0;
+inline constexpr UCHAR TAG_KEY_PLUGINS			= 1;
+inline constexpr UCHAR TAG_KNOWN_PLUGINS		= 2;
+inline constexpr UCHAR TAG_PLUGIN_SPECIFIC		= 3;
+inline constexpr UCHAR TAG_WIRECRYPT_VERSION	= 4;
 
 
 typedef Firebird::GetPlugins<Firebird::IClient> AuthClientPlugins;
@@ -1343,6 +1353,9 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	SLONG			port_dummy_timeout;	// time remaining until keepalive packet
 	SLONG			port_send_timeout;  // packet send timeout value
 	SLONG			port_receive_timeout; // packet receive timeout value
+	SLONG			port_auth_timeout;	// authentication handshake timeout
+	SINT64			port_auth_started;	// when the current authentication handshake started
+	FB_SIZE_T		port_auth_recv_bytes;	// auth bytes received during current handshake
 	SOCKET			port_handle;		// handle for INET socket
 	SOCKET			port_channel;		// handle for connection (from by OS)
 	struct linger	port_linger;		// linger value as defined by SO_LINGER
@@ -1385,6 +1398,8 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	Firebird::HalfStaticArray<InternalCryptKey*, 2>	port_crypt_keys;	// available wire crypt keys
 	bool			port_crypt_complete;	// wire crypt init is complete one way or another,
 											// up to being turned off in firebird.conf
+	bool			port_dual_wire;			// dual key is used for wire encryption
+	signed char		port_wirecrypt_version;	// wirecrypt handshake protocol version
 	signed char		port_crypt_level;		// encryption level for port
 	Firebird::ObjectsArray<KnownServerKey>	port_known_server_keys;	// Server sends to client
 											// keys known by it, they are stored here
@@ -1510,7 +1525,8 @@ public:
 		port_server(0), port_server_flags(0), port_protocol(0), port_buff_size((USHORT)(rpt / 2)),
 		port_flags(0), port_partial_data(false), port_z_data(false),
 		port_connect_timeout(0), port_dummy_packet_interval(0),
-		port_dummy_timeout(0), port_handle(INVALID_SOCKET), port_channel(INVALID_SOCKET), port_context(0),
+		port_dummy_timeout(0), port_auth_timeout(AUTH_HANDSHAKE_TIMEOUT), port_auth_started(0), port_auth_recv_bytes(0),
+		port_handle(INVALID_SOCKET), port_channel(INVALID_SOCKET), port_context(0),
 		port_thread_guard(0),
 #ifdef WIN_NT
 		port_pipe(INVALID_HANDLE_VALUE), port_event(INVALID_HANDLE_VALUE),
@@ -1525,9 +1541,9 @@ public:
 		port_rpr(0), port_statement(0), port_receive_rmtque(0),
 		port_requests_queued(0), port_xcc(0), port_deferred_packets(0), port_last_object_id(0),
 		port_queue(getPool()), port_qoffset(0),
-		port_srv_auth(NULL), port_srv_auth_block(NULL),
-		port_crypt_keys(getPool()), port_crypt_complete(false), port_crypt_level(WIRECRYPT_REQUIRED),
-		port_known_server_keys(getPool()), port_crypt_plugin(NULL),
+		port_srv_auth(NULL), port_srv_auth_block(NULL), port_crypt_keys(getPool()),
+		port_crypt_complete(false), port_dual_wire(false), port_wirecrypt_version(WIRECRYPT_VERSION1),
+		port_crypt_level(WIRECRYPT_REQUIRED), port_known_server_keys(getPool()), port_crypt_plugin(NULL),
 		port_client_crypt_callback(NULL), port_server_crypt_callback(NULL), port_crypt_name(getPool()),
 		port_replicator(NULL), port_buffer(FB_NEW_POOL(getPool()) UCHAR[rpt]),
 		port_snd_packets(0), port_rcv_packets(0), port_out_packets(0), port_in_packets(0),
@@ -1768,7 +1784,8 @@ public:
 	const Firebird::UCharBuffer* findSpecificData(const Firebird::PathName& type, const Firebird::PathName& plugin);
 	bool tryNewKey(InternalCryptKey* cryptKey);
 
-	void checkResponse(Firebird::IStatus* warning, const PACKET* packet, bool checkKeys = false);
+	void checkResponse(Firebird::IStatus* warning, const PACKET* packet, bool checkKeys = false,
+		ClntAuthBlock* cBlock = nullptr);
 
 private:
 	bool tryKeyType(const KnownServerKey& srvKey, InternalCryptKey* cryptKey);

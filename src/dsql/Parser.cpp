@@ -51,6 +51,7 @@ Parser::Parser(thread_db* tdbb, MemoryPool& pool, MemoryPool* aStatementPool, Ds
 	  requireSemicolon(aRequireSemicolon),
 	  transformedString(pool),
 	  strMarks(pool),
+	  namedParams(pool),
 	  stmt_ambiguous(false)
 {
 	charSet = INTL_charset_lookup(tdbb, charSetId);
@@ -225,6 +226,42 @@ ParameterNode* Parser::make_parameter()
 }
 
 
+// Make named parameter node.
+ParameterNode* Parser::makeNamedParameter(const MetaName& name)
+{
+	thread_db* tdbb = JRD_get_thread_data();
+
+	ParameterNode* node = FB_NEW_POOL(*tdbb->getDefaultPool()) ParameterNode(*tdbb->getDefaultPool());
+	node->dsqlParameterIndex = getNamedParamIndex(name);
+	node->dsqlName = name;
+
+	return node;
+}
+
+
+// Get the index of a named parameter, assigning a new one in the order of first appearance.
+// Names that turn out to be variables leave gaps, removed later by GEN_port.
+USHORT Parser::getNamedParamIndex(const MetaName& name)
+{
+	if (const auto index = namedParams.get(name))
+		return *index;
+
+	// Same limit of MAKE_parameter.
+	if (namedParams.count() >= MAX_USHORT / 2)
+	{
+		string msg;
+		msg.printf("Maximum number of parameters: %d", MAX_USHORT / 2);
+
+		ERRD_post(Arg::Gds(isc_imp_exc) << Arg::Gds(isc_random) << msg);
+	}
+
+	const USHORT index = static_cast<USHORT>(namedParams.count() + 1);
+	namedParams.put(name, index);
+
+	return index;
+}
+
+
 // Set the position of a left-hand non-terminal based on its right-hand rules.
 void Parser::yyReducePosn(YYPOSN& ret, YYPOSN* termPosns, YYSTYPE* /*termVals*/, int termNo,
 	int /*stkPos*/, int /*yychar*/, YYPOSN& /*yyposn*/, void*)
@@ -329,7 +366,11 @@ bool Parser::yylexSkipSpaces()
 			// multi-line
 
 			const TEXT& start_block = lex.ptr[-1];
+			const ULONG startLine = lex.lines;
+			const ULONG startColumn = lex.ptr - lex.line_start;
+
 			lex.ptr++;
+
 			while (lex.ptr < lex.end)
 			{
 				if (yylexSkipEol())
@@ -346,6 +387,8 @@ bool Parser::yylexSkipSpaces()
 				// I need this to report the correct beginning of the block,
 				// since it's not a token really.
 				lex.last_token = &start_block;
+				yyposn.firstLine = startLine;
+				yyposn.firstColumn = startColumn;
 				yyerror("unterminated block comment");
 				return false;
 			}
@@ -399,6 +442,10 @@ int Parser::yylexAux()
 	MemoryPool& pool = *tdbb->getDefaultPool();
 
 	SSHORT c = lex.ptr[-1];
+
+	if (c == '\0')
+		yyabandon(yyposn, -104, isc_token_err);
+
 	const USHORT tok_class = classes(c);
 	char string[MAX_TOKEN_LEN];
 
@@ -1280,8 +1327,7 @@ void Parser::yyerror_detailed(const TEXT* /*error_string*/, int yychar, YYSTYPE&
 void Parser::yyerror(const TEXT* error_string)
 {
 	YYSTYPE errt_value;
-	YYPOSN errt_posn;
-	yyerror_detailed(error_string, -1, errt_value, errt_posn);
+	yyerror_detailed(error_string, -1, errt_value, yyposn);
 }
 
 void Parser::yyerrorIncompleteCmd(const YYPOSN& pos)

@@ -41,7 +41,7 @@ marked as *NOT VALIDATED* in system catalogue. The index uniqueness is validated
 the index build is complete, when index contains keys for all records of table.  
 If uniqueness check succeed *NOT VALIDATED* mark is cleared.  
 If uniqueness check failed, index **remains active** and marked as *NOT VALIDATED*. 
-Later user can find and fix duplicates and validate uniquenes again or drop the index 
+Later user can find and fix duplicates and validate uniqueness again or drop the index 
 if appropriate.  
 Note, *NOT VALIDATED* unique index still not allows to enter duplicates into table.
 

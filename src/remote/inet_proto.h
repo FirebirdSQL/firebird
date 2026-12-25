@@ -35,7 +35,7 @@ namespace Firebird
 
 struct ParametersSet;
 
-rem_port*	INET_analyze(ClntAuthBlock*, const Firebird::PathName&, const TEXT*, bool,
+rem_port*	INET_analyze(ClntAuthBlock&, const Firebird::PathName&, const TEXT*, bool,
 						 Firebird::ClumpletReader&, const ParametersSet*, Firebird::RefPtr<const Firebird::Config>*,
 						 const Firebird::PathName*, Firebird::ICryptKeyCallback*, int af = AF_UNSPEC);
 rem_port*	INET_connect(const TEXT*, struct packet*, USHORT, Firebird::ClumpletReader*,

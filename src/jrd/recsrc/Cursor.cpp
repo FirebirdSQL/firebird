@@ -192,6 +192,18 @@ bool SubQuery::fetch(thread_db* tdbb) const
 // Cursor implementation
 // ---------------------
 
+Cursor::BusyGuard::BusyGuard(Request* request, const Cursor* cursor)
+	: impure(request->getImpure<Impure>(cursor->m_impure))
+{
+	cursor->checkNotBusy(request);
+	impure->irsb_busy = true;
+}
+
+Cursor::BusyGuard::~BusyGuard()
+{
+	impure->irsb_busy = false;
+}
+
 Cursor::Cursor(CompilerScratch* csb, const RecordSource* rsb, const RseNode* rse,
 			   bool updateCounters, ULONG line, ULONG column, const MetaName& name)
 	: Select(csb, rsb, rse, line, column, name),
@@ -449,6 +461,8 @@ bool Cursor::fetchRelative(thread_db* tdbb, SINT64 offset) const
 // Check if the cursor is in a good state for access a field.
 void Cursor::checkState(Request* request) const
 {
+	checkNotBusy(request);
+
 	const Impure* const impure = request->getImpure<Impure>(m_impure);
 
 	if (!impure->irsb_active)
@@ -463,4 +477,11 @@ void Cursor::checkState(Request* request) const
 			Arg::Gds(isc_cursor_not_positioned) <<
 			getName().toQuotedString());
 	}
+}
+
+// Check if the cursor is not being opened or fetched.
+void Cursor::checkNotBusy(Request* request) const
+{
+	if (request->getImpure<Impure>(m_impure)->irsb_busy)
+		status_exception::raise(Arg::Gds(isc_cursor_busy) << getName().toQuotedString());
 }

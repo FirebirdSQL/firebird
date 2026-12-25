@@ -511,13 +511,12 @@ void DFW_raiseRelationInUseError(const RelationPermanent* relation)
 	raiseObjectInUseError(obj_type, relation->getName());
 }
 
-void ProtectRelations::RelationLock::takeLock(thread_db* tdbb, jrd_tra* transaction)
+void ProtectRelations::RelationLock::takeLock(thread_db* tdbb, jrd_tra* transaction, SSHORT wait)
 {
 	m_lock = RLCK_transaction_relation_lock(tdbb, transaction, m_relation);
 	m_level = m_lock->lck_logical;
 	const auto physical = m_lock->lck_physical;		// lck_physical could be greater than lck_logical
 
-	const auto wait = transaction->getLockWait();
 	bool locked = false;
 
 	// Internal "compatible" locks requires special handling, details in lck.cpp

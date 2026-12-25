@@ -85,8 +85,13 @@ public:
 
 	void lock()
 	{
+		lock(m_transaction->getLockWait());
+	}
+
+	void lock(SSHORT wait)
+	{
 		for (auto& item : m_locks)
-			item.takeLock(m_tdbb, m_transaction);
+			item.takeLock(m_tdbb, m_transaction, wait);
 	}
 
 	void unlock()
@@ -105,7 +110,7 @@ private:
 		{
 		}
 
-		void takeLock(thread_db* tdbb, jrd_tra* transaction);
+		void takeLock(thread_db* tdbb, jrd_tra* transaction, SSHORT wait);
 		void releaseLock(thread_db* tdbb, jrd_tra* transaction);
 
 		static const USHORT generate(const RelationLock& item)

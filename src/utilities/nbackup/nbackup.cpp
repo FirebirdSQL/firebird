@@ -1580,7 +1580,8 @@ void NBackup::backup_database(int level, const string& guidStr, const PathName& 
 			in_sqlda->sqlvar[0].sqlind = &null_ind;
 		}
 
-		in_sqlda->sqlvar[1].sqldata = (char*) backup_guid.value().toString().c_str();
+		const auto guid_str = backup_guid->toString();
+		in_sqlda->sqlvar[1].sqldata = (char*) guid_str.c_str();
 		in_sqlda->sqlvar[1].sqlind = &null_flag;
 		in_sqlda->sqlvar[2].sqldata = (char*) &backup_scn;
 		in_sqlda->sqlvar[2].sqlind = &null_flag;
@@ -1673,17 +1674,24 @@ void NBackup::restore_database(const BackupFiles& files, bool repl_seq, bool inc
 						bakname = ".";
 					else
 					{
-						//Enter name of the backup file of level %d (\".\" - do not restore further):\n
-						printMsg(69, SafeArg() << curLevel);
+						printMsg(inc_rest ? 89 : 69, SafeArg() << curLevel);
+							//Msg 69: Enter name of the backup file of level %d (\".\" - do not restore further):\n
+							//Msg 89: Enter name of the incremental backup file (\".\" - do not restore further):\n
+
 						char temp[256];
-						std::ignore = scanf("%255s", temp);
-						bakname = temp;
+						if (scanf("%255s", temp) == 1)
+							bakname = temp;
+						else
+							bakname = ".";
 					}
 					if (bakname == ".")
 					{
 						close_database();
 						if (!curLevel)
 						{
+							if (inc_rest)
+								status_exception::raise(Arg::Gds(isc_nbackup_miss_backup_file));
+
 							remove(dbname.c_str());
 							status_exception::raise(Arg::Gds(isc_nbackup_failed_lzbk));
 						}
