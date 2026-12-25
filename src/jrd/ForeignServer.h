@@ -169,6 +169,8 @@ namespace Jrd
 	class ForeignTableStatement final : public EDS::IscStatement
 	{
 	public:
+		void setExternalParams(const Firebird::Array<dsc>* filterParams,
+			const Firebird::Array<dsc>* orderParams);
 		void openInternal(thread_db* tdbb, EDS::IscTransaction* transaction);
 		void executeInternal(thread_db* tdbb, EDS::IscTransaction* transaction, record_param* org_rpb,
 			record_param* new_rpb, bool usePrimaryKeys, const Firebird::SortedArray<int>* skippedOrgRpb = nullptr,
@@ -189,6 +191,10 @@ namespace Jrd
 			const USHORT offset,
 			const Firebird::SortedArray<int>* skippedParameters = nullptr,
 			const USHORT multiplier = 1);
+		void setInParamsInternal(thread_db* tdbb);
+
+		Firebird::Array<dsc> m_externalParams;
+		Firebird::UCharBuffer m_externalParamsBuffer;
 	};
 
 	class ForeignTableInfo final
@@ -270,7 +276,9 @@ namespace Jrd
 			ForeignTableConnection* connection = nullptr);
 
 		EDS::Statement* createStatement(record_param* org_rpb = nullptr, record_param* new_rpb = nullptr,
-			const Firebird::string& filter = {}, const Firebird::string& order = {});
+			const Firebird::string& filter = {}, const Firebird::string& order = {},
+			const Firebird::Array<dsc>* filterParams = nullptr,
+			const Firebird::Array<dsc>* orderParams = nullptr);
 		void execute(EDS::Statement* statement, record_param* org_rpb = nullptr,
 			record_param* new_rpb = nullptr);
 		static bool fetch(thread_db* tdbb, EDS::Statement* statement, Record* record);

@@ -1890,21 +1890,19 @@ namespace Jrd
 		bool checkBoolean(thread_db* tdbb, const BoolExprNode* boolean);
 		bool checkArgument(thread_db* tdbb, const ValueExprNode* node);
 		bool checkOperator(thread_db* tdbb, const UCHAR op);
-		void decomposeBoolean(thread_db* tdbb, Firebird::string& conjunctSql, const BoolExprNode* boolean,
-			bool isNotBoolNode = false) const;
-		void processArgument(thread_db* tdbb, Firebird::string& conjunctSql, const ValueExprNode* node,
-			bool isNotBoolNode = false) const;
-		void processOptionalArgument(thread_db* tdbb, Firebird::string& conjunctSql, const ValueExprNode* node,
+		void decomposeBoolean(thread_db* tdbb, Firebird::string& conjunctSql,
+			Firebird::Array<dsc>& params, const BoolExprNode* boolean, bool isNotBoolNode = false) const;
+		void processArgument(thread_db* tdbb, Firebird::string& conjunctSql,
+			Firebird::Array<dsc>& params, const ValueExprNode* node,
+			bool isNotBoolNode = false, bool castType = false) const;
+		void processOptionalArgument(thread_db* tdbb, Firebird::string& conjunctSql,
+			Firebird::Array<dsc>& params, const ValueExprNode* node,
 			const UCHAR op, bool isNotBoolNode = false) const;
 		void processOperation(thread_db* tdbb, Firebird::string& conjunctSql, const UCHAR op,
 			bool isNotBoolNode = false) const;
-		ULONG getDescString(thread_db* tdbb, const dsc* desc, Firebird::string& outString,
-			CSetId toCharset = CS_UTF8) const;
-		CSetId getServerCharset(thread_db* tdbb) const;
 		void appendFilterValue(const Firebird::string& value, Firebird::string& conjunctSql) const;
 		// Checks sql-feature support by external provider
 		const bool externalSqlFeatureSupport(thread_db* tdbb, info_sql_features feature) const;
-		static Firebird::string escapeValue(const Firebird::string& value);
 
 		const Rsc::Rel m_relation;
 		const Firebird::string m_alias;

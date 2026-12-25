@@ -29,11 +29,10 @@
 #include "../jrd/cmp_proto.h"
 #include "../jrd/met_proto.h"
 #include "../jrd/mov_proto.h"
-#include "../jrd/vio_proto.h"
 #include "../jrd/intl_proto.h"
 #include "../jrd/Mapping.h"
 #include "../jrd/tra.h"
-#include "../dsql/make_proto.h"
+#include "../jrd/align.h"
 
 using namespace Firebird;
 using namespace Jrd;
@@ -148,14 +147,76 @@ EDS::Statement* ForeignTableConnection::doCreateStatement()
 }
 
 ForeignTableStatement::ForeignTableStatement(ForeignTableConnection& connection)
-	: EDS::IscStatement(connection)
+	: EDS::IscStatement(connection),
+	m_externalParams(getPool()),
+	m_externalParamsBuffer(getPool())
 {
 }
 
-void ForeignTableConnection::attach(thread_db* tdbb)
+void ForeignTableStatement::setExternalParams(const Firebird::Array<dsc>* filterParams,
+	const Firebird::Array<dsc>* orderParams)
 {
-	EDS::IscConnection::attach(tdbb);
-	getProviderInfo(tdbb);
+	m_externalParams.clear();
+	m_externalParamsBuffer.clear();
+
+	if ((!filterParams || filterParams->isEmpty()) && (!orderParams || orderParams->isEmpty()))
+		return;
+
+	ULONG dataSize = 0;
+	auto calculateSize = [&](const Firebird::Array<dsc>* params)
+	{
+		if (!params)
+			return;
+
+		for (const dsc& param : *params)
+		{
+			const USHORT alignment = type_alignments[param.dsc_dtype];
+			if (alignment)
+				dataSize = FB_ALIGN(dataSize, alignment);
+
+			if (!param.isNull())
+				dataSize += param.dsc_length;
+		}
+	};
+
+	calculateSize(filterParams);
+	calculateSize(orderParams);
+
+	UCHAR* const buffer = m_externalParamsBuffer.getBuffer(dataSize + FB_DOUBLE_ALIGN);
+	UCHAR* data = reinterpret_cast<UCHAR*>(FB_ALIGN(reinterpret_cast<IPTR>(buffer), FB_DOUBLE_ALIGN));
+
+	auto copyParams = [&](const Firebird::Array<dsc>* params)
+	{
+		if (!params)
+			return;
+
+		for (const dsc& src : *params)
+		{
+			const USHORT alignment = type_alignments[src.dsc_dtype];
+			if (alignment)
+				data = reinterpret_cast<UCHAR*>(FB_ALIGN(reinterpret_cast<IPTR>(data), alignment));
+
+			dsc dst = src;
+			if (src.isNull())
+				dst.dsc_address = nullptr;
+			else
+			{
+				if (src.dsc_length)
+				{
+					fb_assert(src.dsc_address);
+					memcpy(data, src.dsc_address, src.dsc_length);
+				}
+
+				dst.dsc_address = data;
+				data += src.dsc_length;
+			}
+
+			m_externalParams.add(dst);
+		}
+	};
+
+	copyParams(filterParams);
+	copyParams(orderParams);
 }
 
 ForeignTableConnection* ForeignTableProvider::createForeignConnection(thread_db* tdbb, const ForeignServer* server)
@@ -311,6 +372,7 @@ void ForeignTableStatement::openInternal(thread_db* tdbb, EDS::IscTransaction* t
 
 	m_transaction = transaction;
 
+	setInParamsInternal(tdbb);
 	doOpen(tdbb);
 
 	m_active = true;
@@ -476,6 +538,54 @@ void ForeignTableStatement::setInParamsInternal(thread_db* tdbb,
 	}
 }
 
+void ForeignTableStatement::setInParamsInternal(thread_db* tdbb)
+{
+	const unsigned count = m_externalParams.getCount();
+
+	if (count != getInputs())
+	{
+		m_error = true;
+		status_exception::raise(Arg::Gds(isc_eds_input_prm_mismatch));
+	}
+
+	for (unsigned i = 0; i < count; ++i)
+	{
+		dsc src = m_externalParams[i];
+		dsc& dst = m_inDescs[i * 2];
+		dsc& null = m_inDescs[i * 2 + 1];
+
+		const bool srcNull = src.isNull();
+		*((SSHORT*) null.dsc_address) = srcNull ? -1 : 0;
+
+		if (srcNull)
+			memset(dst.dsc_address, 0, dst.dsc_length);
+		else if (!dst.isNull())
+		{
+			if (dst.isBlob())
+			{
+				dsc srcBlob;
+				srcBlob.clear();
+				ISC_QUAD srcBlobID;
+
+				if (src.isBlob())
+				{
+					srcBlob.makeBlob(src.getBlobSubType(), src.getTextType(), &srcBlobID);
+					memmove(srcBlob.dsc_address, src.dsc_address, src.dsc_length);
+				}
+				else
+				{
+					srcBlob.makeBlob(dst.getBlobSubType(), dst.getTextType(), &srcBlobID);
+					MOV_move(tdbb, &src, &srcBlob);
+				}
+
+				putExtBlob(tdbb, srcBlob, dst);
+			}
+			else
+				MOV_move(tdbb, &src, &dst);
+		}
+	}
+}
+
 bool ForeignTableStatement::fetchInternal(thread_db* tdbb, Record* record)
 {
 	fb_assert(isAllocated() && m_stmt_selectable);
@@ -576,7 +686,8 @@ void ForeignTableAdapter::ensureConnect()
 }
 
 EDS::Statement* ForeignTableAdapter::createStatement(record_param* org_rpb, record_param* new_rpb,
-	const string& filter, const string& order)
+	const string& filter, const string& order, const Firebird::Array<dsc>* filterParams,
+	const Firebird::Array<dsc>* orderParams)
 {
 	ensureConnect();
 
@@ -596,6 +707,7 @@ EDS::Statement* ForeignTableAdapter::createStatement(record_param* org_rpb, reco
 	// Create a statement and return it for later use
 	auto* const statement = static_cast<ForeignTableStatement*>(m_connection->createStatement(sql));
 	statement->setRawSql(sql);
+	statement->setExternalParams(filterParams, orderParams);
 	return statement;
 }
 

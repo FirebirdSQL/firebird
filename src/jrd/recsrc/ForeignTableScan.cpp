@@ -42,6 +42,124 @@
 using namespace Firebird;
 using namespace Jrd;
 
+namespace
+{
+	bool getParameterSqlType(const dsc* value, string& sqlType)
+	{
+		if (!value)
+		{
+			sqlType = "varchar(1)";
+			return true;
+		}
+
+		switch (value->dsc_dtype)
+		{
+			case dtype_text:
+				sqlType.printf("char(%u)", MAX(1U, (unsigned) value->dsc_length));
+				return true;
+
+			case dtype_cstring:
+				sqlType.printf("varchar(%u)", MAX(1U, (unsigned) value->dsc_length));
+				return true;
+
+			case dtype_varying:
+				sqlType.printf("varchar(%u)",
+					MAX(1U, (unsigned) value->dsc_length - (unsigned) sizeof(USHORT)));
+				return true;
+
+			case dtype_short:
+				if (!value->dsc_scale)
+					sqlType = "smallint";
+				else
+					sqlType.printf("numeric(4, %d)", -value->dsc_scale);
+				return true;
+
+			case dtype_long:
+				if (!value->dsc_scale)
+					sqlType = "integer";
+				else
+					sqlType.printf("numeric(9, %d)", -value->dsc_scale);
+				return true;
+
+			case dtype_int64:
+				if (!value->dsc_scale)
+					sqlType = "bigint";
+				else
+					sqlType.printf("numeric(18, %d)", -value->dsc_scale);
+				return true;
+
+			case dtype_int128:
+				sqlType.printf("numeric(38, %d)", -value->dsc_scale);
+				return true;
+
+			case dtype_real:
+				sqlType = "real";
+				return true;
+
+			case dtype_double:
+			case dtype_d_float:
+				sqlType = "double precision";
+				return true;
+
+			case dtype_dec64:
+			case dtype_dec128:
+				sqlType = "decfloat";
+				return true;
+
+			case dtype_sql_date:
+				sqlType = "date";
+				return true;
+
+			case dtype_sql_time:
+				sqlType = "time";
+				return true;
+
+			case dtype_timestamp:
+				sqlType = "timestamp";
+				return true;
+
+			case dtype_sql_time_tz:
+			case dtype_ex_time_tz:
+				sqlType = "time with time zone";
+				return true;
+
+			case dtype_timestamp_tz:
+			case dtype_ex_timestamp_tz:
+				sqlType = "timestamp with time zone";
+				return true;
+
+			case dtype_boolean:
+				sqlType = "boolean";
+				return true;
+
+			default:
+				return false;
+		}
+	}
+
+	void appendParameter(const dsc* value, string& sql, Array<dsc>& params, bool castType)
+	{
+		if (value)
+			params.add(*value);
+		else
+		{
+			dsc nullDesc;
+			nullDesc.makeNullString();
+			params.add(nullDesc);
+		}
+
+		string sqlType;
+		if (castType && getParameterSqlType(value, sqlType))
+		{
+			sql.append(" cast(? as ");
+			sql.append(sqlType);
+			sql.append(") ");
+		}
+		else
+			sql.append(" ? ");
+	}
+}
+
 ForeignTableScan::ForeignTableScan(CompilerScratch* csb, const string& alias,
 									StreamType stream, Rsc::Rel relation)
 	: RecordStream(csb, stream),
@@ -87,13 +205,15 @@ void ForeignTableScan::internalOpen(thread_db* tdbb) const
 		ForeignTableAdapter foreignAdapter(tdbb, m_relation(tdbb));
 
 		string filterSql;
+		Firebird::Array<dsc> filterParams(*tdbb->getDefaultPool());
 		for (const auto boolean : m_filterNodes)
 		{
 			appendFilterValue(" and ", filterSql);
-			decomposeBoolean(tdbb, filterSql, boolean);
+			decomposeBoolean(tdbb, filterSql, filterParams, boolean);
 		}
 
 		string orderSql;
+		Firebird::Array<dsc> orderParams(*tdbb->getDefaultPool());
 		if (m_sortNode)
 		{
 			orderSql.append(" order by ");
@@ -102,7 +222,7 @@ void ForeignTableScan::internalOpen(thread_db* tdbb) const
 			for (USHORT i = 0; i < sortCnt; i++)
 			{
 				const ValueExprNode* node = m_sortNode->expressions[i];
-				processArgument(tdbb, orderSql, node, nodeIs<NotBoolNode>(node));
+				processArgument(tdbb, orderSql, orderParams, node, nodeIs<NotBoolNode>(node));
 				const SortDirection direction = m_sortNode->direction[i];
 				const NullsPlacement nulls = m_sortNode->nullOrder[i];
 
@@ -122,7 +242,8 @@ void ForeignTableScan::internalOpen(thread_db* tdbb) const
 			orderSql.rtrim(", ");
 		}
 
-		impure->statement = foreignAdapter.createStatement(nullptr, nullptr, filterSql, orderSql);
+		impure->statement = foreignAdapter.createStatement(nullptr, nullptr, filterSql, orderSql,
+			&filterParams, &orderParams);
 		impure->statement->bindToRequest(request, &impure->statement);
 	}
 
@@ -371,18 +492,18 @@ bool ForeignTableScan::checkOperator(thread_db* tdbb, const UCHAR op)
 	}
 }
 
-void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, const BoolExprNode* boolean,
-	const bool isNotBoolNode) const
+void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, Array<dsc>& params,
+	const BoolExprNode* boolean, const bool isNotBoolNode) const
 {
 	if (const auto notNode = nodeAs<NotBoolNode>(boolean))
 	{
-		decomposeBoolean(tdbb, conjunctSql, notNode->arg, true);
+		decomposeBoolean(tdbb, conjunctSql, params, notNode->arg, true);
 	}
 	else if (const auto binaryNode = nodeAs<BinaryBoolNode>(boolean))
 	{
-		decomposeBoolean(tdbb, conjunctSql, binaryNode->arg1, isNotBoolNode);
+		decomposeBoolean(tdbb, conjunctSql, params, binaryNode->arg1, isNotBoolNode);
 		processOperation(tdbb, conjunctSql, binaryNode->blrOp, isNotBoolNode);
-		decomposeBoolean(tdbb, conjunctSql, binaryNode->arg2, isNotBoolNode);
+		decomposeBoolean(tdbb, conjunctSql, params, binaryNode->arg2, isNotBoolNode);
 	}
 	else if (const auto comparativeNode = nodeAs<ComparativeBoolNode>(boolean))
 	{
@@ -391,17 +512,18 @@ void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, co
 			appendFilterValue(" not ", conjunctSql);
 		appendFilterValue("(", conjunctSql);
 
-		processArgument(tdbb, conjunctSql, comparativeNode->arg1, isNotBoolNode);
+		processArgument(tdbb, conjunctSql, params, comparativeNode->arg1, isNotBoolNode);
 		processOperation(tdbb, conjunctSql, comparativeNode->blrOp, isNotBoolNode);
-		processArgument(tdbb, conjunctSql, comparativeNode->arg2, isNotBoolNode);
+		processArgument(tdbb, conjunctSql, params, comparativeNode->arg2, isNotBoolNode);
 		if (comparativeNode->arg3)
-			processOptionalArgument(tdbb, conjunctSql, comparativeNode->arg3, comparativeNode->blrOp, isNotBoolNode);
+			processOptionalArgument(tdbb, conjunctSql, params, comparativeNode->arg3,
+				comparativeNode->blrOp, isNotBoolNode);
 
 		appendFilterValue(")", conjunctSql);
 	}
 	else if (const auto missingBoolNode = nodeAs<MissingBoolNode>(boolean))
 	{
-		processArgument(tdbb, conjunctSql, missingBoolNode->arg, isNotBoolNode);
+		processArgument(tdbb, conjunctSql, params, missingBoolNode->arg, isNotBoolNode);
 		appendFilterValue(" is ", conjunctSql);
 
 		if (isNotBoolNode)
@@ -414,27 +536,27 @@ void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, co
 	}
 }
 
-void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, const ValueExprNode* node,
-	const bool isNotBoolNode) const
+void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, Array<dsc>& params,
+	const ValueExprNode* node, const bool isNotBoolNode, const bool castType) const
 {
 	if (const auto arithmeticNone = nodeAs<ArithmeticNode>(node))
 	{
 		appendFilterValue("(", conjunctSql);
-		processArgument(tdbb, conjunctSql, arithmeticNone->arg1, isNotBoolNode);
+		processArgument(tdbb, conjunctSql, params, arithmeticNone->arg1, isNotBoolNode, true);
 		processOperation(tdbb, conjunctSql, arithmeticNone->blrOp, isNotBoolNode);
-		processArgument(tdbb, conjunctSql, arithmeticNone->arg2, isNotBoolNode);
+		processArgument(tdbb, conjunctSql, params, arithmeticNone->arg2, isNotBoolNode, true);
 		appendFilterValue(")", conjunctSql);
 	}
 	else if (const auto concatenateNode = nodeAs<ConcatenateNode>(node))
 	{
-		processArgument(tdbb, conjunctSql, concatenateNode->arg1, isNotBoolNode);
+		processArgument(tdbb, conjunctSql, params, concatenateNode->arg1, isNotBoolNode, true);
 		appendFilterValue(" || ", conjunctSql);
-		processArgument(tdbb, conjunctSql, concatenateNode->arg2, isNotBoolNode);
+		processArgument(tdbb, conjunctSql, params, concatenateNode->arg2, isNotBoolNode, true);
 	}
 	else if (const auto negateNode = nodeAs<NegateNode>(node))
 	{
 		processOperation(tdbb, conjunctSql, blr_negate, isNotBoolNode);
-		processArgument(tdbb, conjunctSql, negateNode->arg, isNotBoolNode);
+		processArgument(tdbb, conjunctSql, params, negateNode->arg, isNotBoolNode, true);
 	}
 	else if (const auto strCaseNode = nodeAs<StrCaseNode>(node))
 	{
@@ -442,7 +564,7 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 		string strCaseArgSql;
 
 		processOperation(tdbb, strCaseOpSql, strCaseNode->blrOp, isNotBoolNode);
-		processArgument(tdbb, strCaseArgSql, strCaseNode->arg, isNotBoolNode);
+		processArgument(tdbb, strCaseArgSql, params, strCaseNode->arg, isNotBoolNode, true);
 		appendFilterValue(strCaseOpSql, conjunctSql);
 		appendFilterValue("(", conjunctSql);
 		appendFilterValue(strCaseArgSql, conjunctSql);
@@ -460,71 +582,46 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, con
 	}
 	else if (const auto literalNode = nodeAs<LiteralNode>(node))
 	{
-		const dsc* desc = &literalNode->litDesc;
-		string value;
-
-		if (desc->isNull())
-			appendFilterValue("null", conjunctSql);
-		else
-		{
-			getDescString(tdbb, desc, value, getServerCharset(tdbb));
-			if (desc->isNumeric())
-				appendFilterValue(value, conjunctSql);
-			else
-			{
-				appendFilterValue("'", conjunctSql);
-				appendFilterValue(escapeValue(value), conjunctSql);
-				appendFilterValue("'", conjunctSql);
-			}
-		}
+		appendParameter(&literalNode->litDesc, conjunctSql, params, castType);
 	}
 	else if (const auto parameterNode = nodeAs<ParameterNode>(node))
 	{
-		Request* request = tdbb->getRequest();
-		auto message = parameterNode->message;
-		auto argNumber = parameterNode->argNumber;
-		auto paramRequest = parameterNode->getParamRequest(request);
-		dsc desc = message->getFormat(paramRequest)->fmt_desc[argNumber];
-
-		string value;
-
-		desc.dsc_address = message->getBuffer(paramRequest) + (IPTR) desc.dsc_address;
-
-		if (desc.isNull())
-			appendFilterValue("null", conjunctSql);
-		else
+		const dsc* value = EVL_expr(tdbb, tdbb->getRequest(), node);
+		if (!value)
 		{
-			getDescString(tdbb, &desc, value, getServerCharset(tdbb));
-			appendFilterValue("'", conjunctSql);
-			appendFilterValue(escapeValue(value), conjunctSql);
-			appendFilterValue("'", conjunctSql);
+			Request* const request = tdbb->getRequest();
+			const auto paramRequest = parameterNode->getParamRequest(request);
+			dsc nullValue = parameterNode->message->getFormat(paramRequest)->fmt_desc[parameterNode->argNumber];
+			nullValue.setNull();
+			nullValue.dsc_address = nullptr;
+			appendParameter(&nullValue, conjunctSql, params, castType);
 		}
+		else
+			appendParameter(value, conjunctSql, params, castType);
 	}
 	else if (nodeIs<NullNode>(node))
-		appendFilterValue("null", conjunctSql);
+	{
+		appendParameter(nullptr, conjunctSql, params, castType);
+	}
 	else if (const auto variableNode = nodeAs<VariableNode>(node))
 	{
-		Request* request = tdbb->getRequest();
-		const auto impure = variableNode->getVarRequest(request)->
-			getImpure<impure_value>(variableNode->varDecl->impureOffset);
-
-		string value;
-		const auto desc = impure->vlu_desc;
-
-		if (desc.isNull())
-			appendFilterValue("null", conjunctSql);
-		else
+		const dsc* value = EVL_expr(tdbb, tdbb->getRequest(), node);
+		if (!value)
 		{
-			getDescString(tdbb, &desc, value, getServerCharset(tdbb));
-			appendFilterValue("'", conjunctSql);
-			appendFilterValue(escapeValue(value), conjunctSql);
-			appendFilterValue("'", conjunctSql);
+			dsc nullValue = variableNode->varDecl->varDesc;
+			nullValue.setNull();
+			nullValue.dsc_address = nullptr;
+			appendParameter(&nullValue, conjunctSql, params, castType);
 		}
+		else
+			appendParameter(value, conjunctSql, params, castType);
 	}
+	else
+		fb_assert(false);
 }
 
 void ForeignTableScan::processOptionalArgument(thread_db* tdbb, Firebird::string& conjunctSql,
-	const ValueExprNode* node, const UCHAR op, bool isNotBoolNode) const
+	Array<dsc>& params, const ValueExprNode* node, const UCHAR op, bool isNotBoolNode) const
 {
 	conjunctSql.append(" ");
 
@@ -540,7 +637,7 @@ void ForeignTableScan::processOptionalArgument(thread_db* tdbb, Firebird::string
 			fb_assert(false);
 	}
 
-	processArgument(tdbb, conjunctSql, node, isNotBoolNode);
+	processArgument(tdbb, conjunctSql, params, node, isNotBoolNode);
 	conjunctSql.append(" ");
 }
 
@@ -613,46 +710,6 @@ void ForeignTableScan::processOperation(thread_db* /*tdbb*/, string& conjunctSql
 	conjunctSql.append(" ");
 }
 
-ULONG ForeignTableScan::getDescString(thread_db* tdbb, const dsc* desc, Firebird::string& outString,
-	CSetId toCharset) const
-{
-	UCHAR* ptr = NULL;
-	MoveBuffer temp;
-	ULONG length;
-	if (desc->isText() && desc->getCharSet() == toCharset)
-		length = MOV_get_string(tdbb, desc, &ptr, NULL, 0);
-	else
-		length = MOV_make_string2(tdbb, desc, toCharset, &ptr, temp);
-
-	const string value(ptr, length);
-	appendFilterValue(value, outString);
-
-	return length;
-}
-
-CSetId ForeignTableScan::getServerCharset(thread_db* tdbb) const
-{
-	string serverCharset;
-	const ForeignTableInfo* const foreignTable = m_relation(tdbb)->getForeignTable();
-	fb_assert(foreignTable);
-	const ForeignServer* server = foreignTable->getServer();
-	ForeignOption option(m_relation()->getPool());
-	if (server->getOptions().get(MetaName(FOREIGN_SERVER_CHARSET), option))
-		serverCharset = option.getActualValue();
-
-	TTypeId charsetId = CS_UTF8;
-	if (serverCharset.hasData())
-	{
-		if (!MetadataCache::get_char_coll_subtype(tdbb, &charsetId, QualifiedName(serverCharset)))
-		{
-			// specified character set not found
-			(Arg::Gds(isc_charset_not_found) << Arg::Str(serverCharset)).raise();
-		}
-	}
-
-	return charsetId;
-}
-
 void ForeignTableScan::appendFilterValue(const string& value, string& conjunctSql) const
 {
 	conjunctSql.append(value);
@@ -685,21 +742,4 @@ const bool ForeignTableScan::externalSqlFeatureSupport(thread_db* tdbb, info_sql
 {
 	ForeignTableAdapter foreignAdapter(tdbb, m_relation(tdbb));
 	return foreignAdapter.testSqlFeature(feature);
-}
-
-string ForeignTableScan::escapeValue(const string& value)
-{
-    string out;
-
-    const char* p = value.c_str();
-    const char* end = p + value.length();
-
-    for (; p != end; ++p)
-    {
-        if (*p == '\'')
-            out.append("''", 2);
-        else
-            out.append(p, 1);
-    }
-    return out;
 }
