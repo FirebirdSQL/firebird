@@ -371,7 +371,7 @@ int SrpServer::authenticate(CheckStatusWrapper* status, IServerBlock* sb, IWrite
 
 		// Proof is a hash - its hex representation cannot exceed SRP_KEY_SIZE * 2
 		// Reject oversized input before parsing to avoid wasting CPU/memory in mp_read_radix
-		static const uint32_t MAX_PROOF_LENGTH = RemotePassword::SRP_KEY_SIZE * 2;
+		static const unsigned int MAX_PROOF_LENGTH = RemotePassword::SRP_KEY_SIZE * 2;
 		if (length > MAX_PROOF_LENGTH)
 			return AUTH_FAILED;
 
