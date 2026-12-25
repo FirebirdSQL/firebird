@@ -385,27 +385,17 @@ bool BackupManager::extendDatabase(thread_db* tdbb)
 
 	PageSpace *pgSpace = database->dbb_page_manager.findPageSpace(DB_PAGE_SPACE);
 	ULONG maxAllocPage = pgSpace->maxAlloc();
-	if (maxAllocPage >= maxPage)
+	if (maxAllocPage > maxPage)
 		return true;
 
-	if (pgSpace->extend(tdbb, maxPage, true))
-	{
-		maxAllocPage = pgSpace->maxAlloc();
-		if (maxAllocPage >= maxPage)
-			return true;
-	}
+	const ULONG pagesCount = maxPage - maxAllocPage + 1;
+	const auto extendedPages = pgSpace->extend(tdbb, maxAllocPage, pagesCount, true,
+		tdbb->tdbb_status_vector);
+	if (extendedPages != pagesCount)
+		return false;
 
-	// Fast file extension not succeeded for some reason, try file extension via direct file writes.
-	while (maxAllocPage < maxPage)
-	{
-		const USHORT ret = PIO_init_data(tdbb, pgSpace->file, tdbb->tdbb_status_vector,
-										 maxAllocPage, 256);
-
-		if (ret != 256)
-			return false;
-
-		maxAllocPage += ret;
-	}
+	if (maxPage >= pgSpace->maxAlloc())
+		return false;
 
 	return true;
 }
