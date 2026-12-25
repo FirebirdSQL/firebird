@@ -1935,8 +1935,8 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		WithClause* withClause = selNode->withClause;
 
 		// Use RAII instaed of try/catch because Windows grows stack usage on each catch
-		// witch can lead to satck overflow
-		const Cleanup cteCleanup([withClause, dsqlScratch]()
+		// witch can lead to stack overflow
+		const Cleanup cteCleanup([&]()
 		{
 			if (withClause != nullptr)
 				dsqlScratch->clearCTEs();
