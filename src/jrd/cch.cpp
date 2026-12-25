@@ -3380,7 +3380,7 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
  **************************************/
 	SET_TDBB(tdbb);
 
-	const bool oldBlocking = (bdb->bdb_ast_flags.exchangeBitOr(BDB_blocking) & BDB_blocking);
+	bdb->bdb_ast_flags |= BDB_blocking;
 	Lock* lock = bdb->bdb_lock;
 	Database* dbb = tdbb->getDatabase();
 	BufferControl* bcb = bdb->bdb_bcb;
@@ -3409,7 +3409,6 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 		// our (high) buffer to clear precedence and thus allow blocked (low)
 		// buffer to be downgraded. IO lock guarantees that there is no buffer
 		// modification in progress currently and it is safe to write it right now.
-		// No need to mark our buffer as blocking nor to change state of our lock.
 
 		bdb->lockIO(tdbb);
 		if (!(bdb->bdb_flags & BDB_dirty))
@@ -3418,9 +3417,6 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 			return; // true
 		}
 
-		if (!oldBlocking)
-			bdb->bdb_ast_flags &= ~BDB_blocking;
-
 		justWrite = true;
 	}
 
@@ -3428,9 +3424,15 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 
 	if (!(bdb->bdb_flags & BDB_dirty))
 	{
-		bdb->bdb_ast_flags &= ~BDB_blocking;
-		LCK_downgrade(tdbb, lock);
-		bdb->release(tdbb, false);
+		// The loop below could run no more than twice (EX -> SH -> None) and is
+		// more efficient than re-post plus AST call.
+		do
+		{
+			bdb->bdb_ast_flags &= ~BDB_blocking;
+			LCK_downgrade(tdbb, lock);
+		} while (bdb->bdb_ast_flags & BDB_blocking);
+
+		bdb->release(tdbb, true);
 		return; // true;
 	}
 
@@ -3467,8 +3469,14 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 				syncPrec.unlock();
 				down_grade(tdbb, blocking_bdb, high + 1);
 
-				if ((blocking_bdb->bdb_flags & BDB_dirty) && !(precedence->pre_flags & PRE_cleared))
+				syncPrec.lock(SYNC_EXCLUSIVE);
+				if ((blocking_bdb->bdb_flags & BDB_dirty) &&
+					(precedence->pre_low == bdb) && (precedence->pre_hi == blocking_bdb) &&
+					!(precedence->pre_flags & PRE_cleared))
+				{
 					in_use = true;
+				}
+				syncPrec.unlock();
 
 				if (blocking_bdb->bdb_flags & BDB_not_valid)
 				{
@@ -3488,7 +3496,7 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 			if (justWrite)
 				bdb->unLockIO(tdbb);
 			else
-				bdb->release(tdbb, false);
+				bdb->release(tdbb, true);
 
 			return; // false;
 		}
@@ -3519,8 +3527,11 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 	}
 	else if (!justWrite)
 	{
-		bdb->bdb_ast_flags &= ~BDB_blocking;
-		LCK_downgrade(tdbb, lock);
+		do
+		{
+			bdb->bdb_ast_flags &= ~BDB_blocking;
+			LCK_downgrade(tdbb, lock);
+		} while (bdb->bdb_ast_flags & BDB_blocking);
 	}
 
 	// Clear precedence relationships to lower precedence buffers.  Since it
@@ -3564,7 +3575,7 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 	if (justWrite)
 		bdb->unLockIO(tdbb);
 	else
-		bdb->release(tdbb, false);
+		bdb->release(tdbb, true);
 
 	return; // true;
 }
