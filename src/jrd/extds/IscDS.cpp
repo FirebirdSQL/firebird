@@ -30,6 +30,7 @@
 #include "../common/dsc.h"
 #include "../exe.h"
 #include "IscDS.h"
+#include "../ForeignServer.h"
 #include "ValidatePassword.h"
 #include "../tra.h"
 
@@ -54,7 +55,7 @@ class RegisterFBProvider
 public:
 	RegisterFBProvider()
 	{
-		Provider* provider = FB_NEW FBProvider(FIREBIRD_PROVIDER_NAME);
+		Provider* provider = FB_NEW Jrd::ForeignTableProvider(FIREBIRD_PROVIDER_NAME);
 		Manager::addProvider(provider);
 	}
 };

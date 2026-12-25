@@ -276,6 +276,7 @@ ForeignTableConnection* ForeignTableProvider::createForeignConnection(thread_db*
 			EDS::TraScope::traCommon));
 
 	fb_assert(connection != NULL);
+	connection->getProviderInfo(tdbb);
 
 	return connection;
 }
@@ -305,6 +306,9 @@ bool ForeignTableProvider::isGenericOption(const MetaName& option)
 
 void ForeignTableConnection::getProviderInfo(thread_db* tdbb)
 {
+	if (m_providerInfoLoaded)
+		return;
+
 	info_db_provider dbProvider = info_db_provider::isc_info_db_code_last_value;
 	memset(m_sqlFeatures, false, sizeof(m_sqlFeatures));
 
@@ -362,6 +366,8 @@ void ForeignTableConnection::getProviderInfo(thread_db* tdbb)
 			}
 		}
 	}
+
+	m_providerInfoLoaded = true;
 }
 
 void ForeignTableStatement::openInternal(thread_db* tdbb, EDS::IscTransaction* transaction)

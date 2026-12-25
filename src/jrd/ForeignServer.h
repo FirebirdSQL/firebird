@@ -132,8 +132,6 @@ namespace Jrd
 	class ForeignTableConnection final : public EDS::IscConnection
 	{
 	public:
-		void attach(thread_db* tdbb) override;
-
 		// Test specified SQL feature flag
 		bool testSqlFeature(info_sql_features value) const noexcept { return m_sqlFeatures[value]; }
 
@@ -148,6 +146,7 @@ namespace Jrd
 		EDS::Statement* doCreateStatement() override;
 
 		bool m_sqlFeatures[fb_feature_sql_max]{};
+		bool m_providerInfoLoaded = false;
 	};
 
 	class ForeignTableProvider final : public EDS::FBProvider
