@@ -1933,28 +1933,35 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	if (auto selNode = nodeAs<SelectExprNode>(input))
 	{
 		WithClause* withClause = selNode->withClause;
-		try
+
+		// Use RAII instaed of try/catch because Windows grows stack usage on each catch
+		// witch can lead to satck overflow
+		struct CteCleanup
 		{
-			if (withClause)
-				dsqlScratch->addCTEs(withClause);
+			DsqlCompilerScratch* scratch = nullptr;
 
-			RseNode* ret = pass1_rse(dsqlScratch, selNode->querySpec, selNode->orderClause,
-				selNode->rowsClause, updateLock, skipLocked, selNode->dsqlFlags);
-
-			if (withClause)
+			~CteCleanup()
 			{
-				dsqlScratch->checkUnusedCTEs();
-				dsqlScratch->clearCTEs();
+				if (scratch != nullptr)
+					scratch->clearCTEs();
 			}
+		} cleanup;
 
-			return ret;
-		}
-		catch (const Exception&)
+		if (withClause)
 		{
-			if (withClause)
-				dsqlScratch->clearCTEs();
-			throw;
+			cleanup.scratch = dsqlScratch;
+			dsqlScratch->addCTEs(withClause);
 		}
+
+		RseNode* ret = pass1_rse(dsqlScratch, selNode->querySpec, selNode->orderClause,
+			selNode->rowsClause, updateLock, skipLocked, selNode->dsqlFlags);
+
+		if (withClause)
+		{
+			dsqlScratch->checkUnusedCTEs();
+		}
+
+		return ret;
 	}
 	else if (auto unionNode = nodeAs<UnionSourceNode>(input))
 	{
