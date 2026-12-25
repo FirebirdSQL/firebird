@@ -212,6 +212,16 @@ namespace Jrd
 
 		void clearTableOptions();
 
+		bool isTableOptionsLoaded() const noexcept
+		{
+			return m_tableOptionsLoaded;
+		}
+
+		void setTableOptionsLoaded() noexcept
+		{
+			m_tableOptionsLoaded = true;
+		}
+
 		void addTableOption(const MetaName& name, const Firebird::string& value,
 			const ExternalValueType type);
 		void addTableField(const MetaName& fieldName, const MetaName& optionName, const Firebird::string& value,
@@ -220,18 +230,22 @@ namespace Jrd
 		const Firebird::string getOriginalTableName() const;
 		const Firebird::string getOriginalFieldName(const MetaName& name) const;
 		bool isFieldReadOnlyOrComputed(const jrd_fld* field) const;
+
 		bool isPrimaryKey(const MetaName& name) const
 		{
 			return m_foreignPKNames.exist(name);
 		}
+
 		bool hasPrimaryKeys() const noexcept
 		{
 			return m_foreignPKNames.hasData();
 		}
+
 		const Firebird::SortedArray<MetaName>& getPrimaryKeys() const noexcept
 		{
 			return m_foreignPKNames;
 		}
+
 		const ForeignServer* getServer() const noexcept
 		{
 			return m_server;
@@ -246,6 +260,7 @@ namespace Jrd
 		Firebird::LeftPooledMap<Firebird::MetaString, ForeignField*> m_foreignFields;
 		Firebird::SortedArray<MetaName> m_foreignPKNames;
 		Firebird::SortedArray<MetaName> m_readOnlyNames;
+		bool m_tableOptionsLoaded = false;
 	};
 
 	class ForeignTableAdapter

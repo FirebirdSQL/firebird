@@ -3622,7 +3622,8 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 			}
 		}
 
-		if (getForeignTable())
+		ForeignTableInfo* const foreignTable = getForeignTable();
+		if (foreignTable && !foreignTable->isTableOptionsLoaded())
 		{
 			// Load table options table field options if present
 			MET_load_table_options(tdbb, this);
@@ -6030,6 +6031,9 @@ void MET_load_table_options(thread_db* tdbb, jrd_rel* relation)
 	Attachment* attachment = tdbb->getAttachment();
 	ForeignTableInfo* const foreignTable = relation->getForeignTable();
 	fb_assert(foreignTable);
+	if (foreignTable->isTableOptionsLoaded())
+		return;
+
 	foreignTable->clearTableOptions();
 
 	// Find foreign table options in system table
@@ -6072,5 +6076,7 @@ void MET_load_table_options(thread_db* tdbb, jrd_rel* relation)
 			}
 		}
 	}
+
+	foreignTable->setTableOptionsLoaded();
 }
 

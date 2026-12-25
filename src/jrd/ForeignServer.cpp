@@ -847,6 +847,7 @@ void ForeignTableInfo::clearTableOptions()
 	m_tableOptions.clear();
 	m_foreignPKNames.clear();
 	m_readOnlyNames.clear();
+	m_tableOptionsLoaded = false;
 
 	Firebird::LeftPooledMap<Firebird::MetaString, ForeignField*>::Accessor accessor(&m_foreignFields);
 	for (bool found = accessor.getFirst(); found; found = accessor.getNext())
