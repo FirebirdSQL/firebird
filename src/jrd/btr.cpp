@@ -258,6 +258,46 @@ void BtrPageGCLock::enablePageGC(thread_db* tdbb)
 		LCK_release(tdbb, this);
 }
 
+void BtrPageGCLock::waitPageGCAllowed(thread_db* tdbb, const PageNumber& page)
+{
+	BtrPageGCLock lock(tdbb);
+	page.getLockStr(lock.getKeyPtr());
+
+	if (!LCK_lock(tdbb, &lock, LCK_write, LCK_WAIT))
+		ERR_punt();
+
+	LCK_release(tdbb, &lock);
+}
+
+namespace
+{
+	// A thread that changes the number of levels of an index tree must release the index
+	// root page and fetch it again for write. It holds this lock in between. The key of
+	// the lock is the number of the index root page (no index page has this number).
+	// BTR_delete_index() waits until nobody holds the lock, thus the tree is not deleted
+	// (and its slot is not used by a new index) in between.
+	// The lock must be taken while the index root page is latched.
+	class TreeChangeGuard
+	{
+	public:
+		TreeChangeGuard(thread_db* tdbb, const PageNumber& rootPage)
+			: m_tdbb(tdbb), m_lock(tdbb)
+		{
+			m_lock.disablePageGC(tdbb, rootPage);
+		}
+
+		~TreeChangeGuard()
+		{
+			if (m_lock.isActive())
+				m_lock.enablePageGC(m_tdbb);
+		}
+
+	private:
+		thread_db* const m_tdbb;
+		BtrPageGCLock m_lock;
+	};
+}
+
 bool BtrPageGCLock::isPageGCAllowed(thread_db* tdbb, const PageNumber& page)
 {
 	BtrPageGCLock lock(tdbb);
@@ -901,7 +941,7 @@ void BTR_create(thread_db* tdbb,
 }
 
 
-bool BTR_delete_index(thread_db* tdbb, WIN* window, USHORT id)
+bool BTR_delete_index(thread_db* tdbb, WIN* window, USHORT id, bool wait)
 {
 /**************************************
  *
@@ -919,7 +959,32 @@ bool BTR_delete_index(thread_db* tdbb, WIN* window, USHORT id)
 	CHECK_DBB(dbb);
 
 	// Get index descriptor.  If index doesn't exist, just leave.
-	index_root_page* const root = (index_root_page*) window->win_buffer;
+	index_root_page* root = (index_root_page*) window->win_buffer;
+
+	// A thread that adds a node (BTR_insert) or removes a node (BTR_remove) keeps the index
+	// root page latched, thus there is no such thread now. But a thread that adds or removes
+	// a level of the tree releases the index root page for a moment and holds the tree
+	// change lock. Wait for it: it must not find the pages of the tree released.
+	while (id < root->irt_count && root->irt_rpt[id].getRoot() &&
+		!BtrPageGCLock::isPageGCAllowed(tdbb, window->win_page))
+	{
+		const UCHAR flags = root->irt_rpt[id].irt_flags;
+		CCH_RELEASE(tdbb, window);
+
+		if (!wait)
+			return false;
+
+		BtrPageGCLock::waitPageGCAllowed(tdbb, window->win_page);
+
+		root = (index_root_page*) CCH_FETCH(tdbb, window, LCK_write, pag_root);
+
+		if (id >= root->irt_count || root->irt_rpt[id].irt_flags != flags)
+		{
+			// the state of the slot was changed meanwhile, leave it alone
+			CCH_RELEASE(tdbb, window);
+			return false;
+		}
+	}
 
 	bool tree_exists = false;
 	if (id >= root->irt_count)
@@ -1438,7 +1503,9 @@ void BTR_insert(thread_db* tdbb, WIN* root_window, index_insertion* insertion)
 		CCH_FETCH(tdbb, &window, LCK_write, pag_index);
 	}
 
-	CCH_RELEASE(tdbb, root_window);
+	// Keep the index root page latched while the node is added. BTR_delete_index() needs
+	// this page for write, thus it can't release the pages of the tree (and a new index
+	// can't use them) while add_node() works with page numbers that it has read before.
 
 	temporary_key key;
 	key.key_flags = 0;
@@ -1449,10 +1516,18 @@ void BTR_insert(thread_db* tdbb, WIN* root_window, index_insertion* insertion)
 	insertion->iib_dont_gc_lock = &lock;
 	ULONG split_page = add_node(tdbb, &window, insertion, &key, &recordNumber, NULL, NULL);
 	if (split_page == NO_SPLIT)
+	{
+		CCH_RELEASE(tdbb, root_window);
 		return;
+	}
 
 	// The top of the index has split.  We need to make a new level and
 	// update the index root page.  Oh boy.
+	// The index root page must be fetched again for write. The tree change lock does not
+	// let BTR_delete_index() delete the tree in between.
+	TreeChangeGuard treeChange(tdbb, root_window->win_page);
+	CCH_RELEASE(tdbb, root_window);
+
 	index_root_page* root = (index_root_page*) CCH_FETCH(tdbb, root_window, LCK_write, pag_root);
 
 	window.win_page = root->irt_rpt[idx->idx_id].getRoot();
@@ -2152,7 +2227,7 @@ bool BTR_next_index(thread_db* tdbb, jrd_rel* relation, jrd_tra* transaction, in
 				irt_desc = root->irt_rpt + id;
 
 				if (irt_desc->getTransaction() == trans)
-					BTR_delete_index(tdbb, window, id);
+					BTR_delete_index(tdbb, window, id, false);
 				else
 					CCH_RELEASE(tdbb, window);
 
@@ -2212,12 +2287,24 @@ void BTR_remove(thread_db* tdbb, WIN* root_window, index_insertion* insertion)
 	if ((result == contents_single) && (level > 1))
 	{
 		// we must first release the windows to obtain the root for write
-		// without getting deadlocked
+		// without getting deadlocked. The tree change lock does not let
+		// BTR_delete_index() delete the tree in between.
+
+		TreeChangeGuard treeChange(tdbb, root_window->win_page);
 
 		CCH_RELEASE(tdbb, &window);
 		CCH_RELEASE(tdbb, root_window);
 
 		index_root_page* root = (index_root_page*) CCH_FETCH(tdbb, root_window, LCK_write, pag_root);
+
+		// Another thread could add or remove a level meanwhile: then our page is not
+		// the top page now (it could even be released), leave the tree as it is
+		if (root->irt_rpt[idx->idx_id].getRoot() != window.win_page.getPageNum())
+		{
+			CCH_RELEASE(tdbb, root_window);
+			return;
+		}
+
 		page = (btree_page*) CCH_FETCH(tdbb, &window, LCK_write, pag_index);
 
 		// get the page number of the child, and check to make sure

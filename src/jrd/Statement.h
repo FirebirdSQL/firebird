@@ -43,6 +43,10 @@ public:
 	static const unsigned MAX_CLONES = 1000;
 	static const unsigned MAX_REQUEST_SIZE = 50 * 1048576;	// 50 MB - just to be safe
 
+	// How many times a statement is compiled again when an index was dropped or changed
+	// during its compilation (see isIndexChanged)
+	static const unsigned MAX_INDEX_RETRIES = 10;
+
 private:
 	Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb);
 
@@ -80,6 +84,10 @@ public:
 	void verifyAccess(thread_db* tdbb);
 	void release(thread_db* tdbb);
 
+	// True if an index of this statement (or of its sub statements) was dropped or changed
+	// after the optimizer has read its definition
+	bool isIndexChanged() const;
+
 	Firebird::string getPlan(thread_db* tdbb, bool detailed) const;
 
 private:
@@ -92,6 +100,7 @@ private:
 public:
 	MemoryPool* pool;
 	unsigned flags;						// statement flags
+	bool indexChanged = false;			// an index was changed during the compilation
 	unsigned blrVersion;
 	ULONG impureSize;					// Size of impure area
 	mutable StmtNumber id;				// statement identifier

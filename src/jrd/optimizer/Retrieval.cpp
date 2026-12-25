@@ -1141,7 +1141,7 @@ InversionNode* Retrieval::makeIndexScanNode(IndexScratch* indexScratch) const
 
 	// Check whether this is during a compile or during a SET INDEX operation
 	if (csb)
-		CMP_post_resource(&csb->csb_resources, relation, Resource::rsc_index, idx->idx_id);
+		CMP_post_index_resource(&csb->csb_resources, relation, idx);
 	else
 	{
 		CMP_post_resource(&tdbb->getRequest()->getStatement()->resources, relation,
