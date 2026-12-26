@@ -853,6 +853,27 @@ LocalTableSourceNode* LocalTableSourceNode::parse(thread_db* tdbb, CompilerScrat
 	return node;
 }
 
+// The compiled subquery doesn't list its parts as children, so walk them here (see
+// ExprNode::sessionDependency).
+static const char* sessionDependencyOf(thread_db* tdbb, CompilerScratch* csb, NestValueArray& values)
+{
+	for (auto& value : values)
+	{
+		if (value)
+		{
+			if (const auto dependency = value->sessionDependency(tdbb, csb))
+				return dependency;
+		}
+	}
+
+	return nullptr;
+}
+
+const char* LocalTableSourceNode::sessionDependency(thread_db*, CompilerScratch*)
+{
+	return nullptr;
+}
+
 string LocalTableSourceNode::internalPrint(NodePrinter& printer) const
 {
 	RecordSourceNode::internalPrint(printer);
@@ -1068,6 +1089,11 @@ RelationSourceNode* RelationSourceNode::parse(thread_db* tdbb, CompilerScratch* 
 	}
 
 	return node;
+}
+
+const char* RelationSourceNode::sessionDependency(thread_db*, CompilerScratch*)
+{
+	return nullptr;
 }
 
 string RelationSourceNode::internalPrint(NodePrinter& printer) const
@@ -1670,6 +1696,35 @@ ProcedureSourceNode* ProcedureSourceNode::parse(thread_db* tdbb, CompilerScratch
 	return node;
 }
 
+const char* ProcedureSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// The procedure body isn't checked, like a stored function's; its inputs are, and so is their
+	// conversion to the parameters' types.
+	if (!inputSources)
+		return nullptr;
+
+	if (const auto dependency = inputSources->childrenSessionDependency(tdbb, csb, false))
+		return dependency;
+
+	if (inputTargets && inputTargets->items.getCount() == inputSources->items.getCount())
+	{
+		for (FB_SIZE_T i = 0; i < inputSources->items.getCount(); ++i)
+		{
+			if (!inputSources->items[i] || !inputTargets->items[i])
+				continue;
+
+			dsc from, to;
+			inputSources->items[i]->getDesc(tdbb, csb, &from);
+			inputTargets->items[i]->getDesc(tdbb, csb, &to);
+
+			if (const auto dependency = ExprNode::conversionSessionDependency(from, to))
+				return dependency;
+		}
+	}
+
+	return nullptr;
+}
+
 string ProcedureSourceNode::internalPrint(NodePrinter& printer) const
 {
 	RecordSourceNode::internalPrint(printer);
@@ -2042,6 +2097,24 @@ AggregateSourceNode* AggregateSourceNode::parse(thread_db* tdbb, CompilerScratch
 	node->map = parseMap(tdbb, csb, node->stream, true);
 
 	return node;
+}
+
+
+const char* AggregateSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	if (group)
+	{
+		if (const auto dependency = sessionDependencyOf(tdbb, csb, group->expressions))
+			return dependency;
+	}
+
+	if (map)
+	{
+		if (const auto dependency = sessionDependencyOf(tdbb, csb, map->sourceList))
+			return dependency;
+	}
+
+	return rse ? rse->sessionDependency(tdbb, csb) : nullptr;
 }
 
 string AggregateSourceNode::internalPrint(NodePrinter& printer) const
@@ -2474,6 +2547,23 @@ UnionSourceNode* UnionSourceNode::parse(thread_db* tdbb, CompilerScratch* csb, c
 	return node;
 }
 
+const char* UnionSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	for (auto& map : maps)
+	{
+		if (const auto dependency = sessionDependencyOf(tdbb, csb, map->sourceList))
+			return dependency;
+	}
+
+	for (auto& clause : clauses)
+	{
+		if (const auto dependency = clause->sessionDependency(tdbb, csb))
+			return dependency;
+	}
+
+	return nullptr;
+}
+
 string UnionSourceNode::internalPrint(NodePrinter& printer) const
 {
 	RecordSourceNode::internalPrint(printer);
@@ -2820,6 +2910,64 @@ WindowSourceNode* WindowSourceNode::parse(thread_db* tdbb, CompilerScratch* csb)
 	}
 
 	return node;
+}
+
+const char* WindowSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	for (auto& window : windows)
+	{
+		for (const auto sort : {window.group.getObject(), window.regroup.getObject(), window.order.getObject()})
+		{
+			if (sort)
+			{
+				if (const auto dependency = sessionDependencyOf(tdbb, csb, sort->expressions))
+					return dependency;
+			}
+		}
+
+		if (window.map)
+		{
+			if (const auto dependency = sessionDependencyOf(tdbb, csb, window.map->sourceList))
+				return dependency;
+		}
+
+		// The frame bounds (ROWS BETWEEN <value> PRECEDING ...).
+		if (window.frameExtent)
+		{
+			if (const auto dependency = window.frameExtent->sessionDependency(tdbb, csb))
+				return dependency;
+
+			// A DECFLOAT offset is rounded into a count of rows or groups, or into days for a date key.
+			const auto frameExtent = window.frameExtent.getObject();
+
+			for (const auto frame : {frameExtent->frame1.getObject(), frameExtent->frame2.getObject()})
+			{
+				if (frame && frame->value)
+				{
+					dsc desc;
+					frame->value->getDesc(tdbb, csb, &desc);
+
+					if (desc.isDecFloat())
+						return "SET DECFLOAT ROUND";
+				}
+			}
+
+			// A RANGE bound is added to or taken from a DECFLOAT order key in the session's mode.
+			if (frameExtent->unit == WindowClause::FrameExtent::Unit::RANGE && window.order &&
+				window.order->expressions.hasData() &&
+				((frameExtent->frame1 && frameExtent->frame1->value) ||
+				 (frameExtent->frame2 && frameExtent->frame2->value)))
+			{
+				dsc desc;
+				window.order->expressions[0]->getDesc(tdbb, csb, &desc);
+
+				if (desc.isDecFloat())
+					return "SET DECFLOAT ROUND";
+			}
+		}
+	}
+
+	return rse ? rse->sessionDependency(tdbb, csb) : nullptr;
 }
 
 string WindowSourceNode::internalPrint(NodePrinter& printer) const
@@ -3233,6 +3381,53 @@ void WindowSourceNode::findDependentFromStreams(const CompilerScratch* csb,
 
 //--------------------
 
+
+const char* RseNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	// A DECFLOAT row count is rounded in the session's mode.
+	for (const auto count : {rse_first.getObject(), rse_skip.getObject()})
+	{
+		if (count)
+		{
+			dsc desc;
+			count->getDesc(tdbb, csb, &desc);
+
+			if (desc.isDecFloat())
+				return "SET DECFLOAT ROUND";
+		}
+	}
+
+	ExprNode* const parts[] = {rse_first, rse_skip, rse_boolean};
+
+	for (const auto part : parts)
+	{
+		if (part)
+		{
+			if (const auto dependency = part->sessionDependency(tdbb, csb))
+				return dependency;
+		}
+	}
+
+	for (const auto sort : {rse_sorted.getObject(), rse_projection.getObject()})
+	{
+		if (sort)
+		{
+			if (const auto dependency = sessionDependencyOf(tdbb, csb, sort->expressions))
+				return dependency;
+		}
+	}
+
+	for (auto& relation : rse_relations)
+	{
+		if (relation)
+		{
+			if (const auto dependency = relation->sessionDependency(tdbb, csb))
+				return dependency;
+		}
+	}
+
+	return nullptr;
+}
 
 string RseNode::internalPrint(NodePrinter& printer) const
 {
@@ -4548,6 +4743,33 @@ TableValueFunctionSourceNode* TableValueFunctionSourceNode::parseFunction(thread
 	}
 
 	return node;
+}
+
+const char* TableValueFunctionSourceNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	if (!inputList)
+		return nullptr;
+
+	if (const auto dependency = inputList->childrenSessionDependency(tdbb, csb, false))
+		return dependency;
+
+	// UNLIST reads its input as text, whatever its type, and moves each piece into the RETURNING type
+	// in the session's settings. GEN_SERIES returns exact numbers, which this never refuses.
+	const Format* const format = m_csbTableValueFun ? m_csbTableValueFun->recordFormat : nullptr;
+
+	if (format && m_csbTableValueFun->funcId == blr_table_value_fun_unlist)
+	{
+		dsc from;
+		from.makeText(1, CS_NONE);
+
+		for (const auto& to : format->fmt_desc)
+		{
+			if (const auto dependency = ExprNode::conversionSessionDependency(from, to))
+				return dependency;
+		}
+	}
+
+	return nullptr;
 }
 
 Firebird::string TableValueFunctionSourceNode::internalPrint(NodePrinter& printer) const

@@ -518,6 +518,18 @@ AggNode* LastValueWinNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
 
 static WinFuncNode::RegisterFactory0<NthValueWinNode> nthValueWinInfo("NTH_VALUE");
 
+// The row number is rounded from a DECFLOAT in the session's mode.
+const char* NthValueWinNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	if (const auto dependency = AggNode::sessionDependency(tdbb, csb))
+		return dependency;
+
+	dsc desc;
+	row->getDesc(tdbb, csb, &desc);
+
+	return desc.isDecFloat() ? "SET DECFLOAT ROUND" : nullptr;
+}
+
 NthValueWinNode::NthValueWinNode(MemoryPool& pool, ValueExprNode* aArg, ValueExprNode* aRow,
 			ValueExprNode* aFrom)
 	: WinFuncNode(pool, nthValueWinInfo, aArg),
@@ -618,6 +630,32 @@ AggNode* NthValueWinNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
 
 
 // A direction of -1 is LAG, and 1 is LEAD.
+// The offset is rounded from a DECFLOAT in the session's mode, and the default is moved into the
+// value's type.
+const char* LagLeadWinNode::sessionDependency(thread_db* tdbb, CompilerScratch* csb)
+{
+	if (const auto dependency = AggNode::sessionDependency(tdbb, csb))
+		return dependency;
+
+	dsc desc;
+	rows->getDesc(tdbb, csb, &desc);
+
+	if (desc.isDecFloat())
+		return "SET DECFLOAT ROUND";
+
+	if (outExpr)
+	{
+		dsc value;
+		arg->getDesc(tdbb, csb, &value);
+		outExpr->getDesc(tdbb, csb, &desc);
+
+		if (desc.dsc_dtype != dtype_unknown && value.dsc_dtype != dtype_unknown)
+			return ExprNode::conversionSessionDependency(desc, value);
+	}
+
+	return nullptr;
+}
+
 LagLeadWinNode::LagLeadWinNode(MemoryPool& pool, const AggInfo& aAggInfo, int aDirection,
 			ValueExprNode* aArg, ValueExprNode* aRows, ValueExprNode* aOutExpr)
 	: WinFuncNode(pool, aAggInfo, aArg),
