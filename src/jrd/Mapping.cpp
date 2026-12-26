@@ -27,6 +27,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <utility>
 #include "firebird/Interface.h"
 #include "../auth/SecureRemotePassword/Message.h"
@@ -726,7 +727,7 @@ public:
 		{
 			// did not find current process
 			// better ignore delivery than fail in it
-			gds__log("MappingIpc::clearCache() failed to find current process %d in shared memory", processId);
+			Logger::log("MappingIpc::clearCache() failed to find current process %d in shared memory", processId);
 			return;
 		}
 		MappingHeader::Process* current = &sMem->process[sMem->currentProcess];
@@ -1593,7 +1594,7 @@ ULONG Mapping::mapUser(string& name, string& trustedRole)
 			if (fstCtx)
 				msg += "<none>";
 
-			gds__log("%s", msg.c_str());
+			Logger::log("%s", msg.c_str());
 
 			Arg::Gds v(isc_sec_context);
 			v << (errorMessagesContext ? errorMessagesContext : mainAlias ? mainAlias : "<unknown object>");

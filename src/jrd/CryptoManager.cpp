@@ -27,6 +27,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "firebird/Interface.h"
 #include "iberror.h"
 #include "../jrd/CryptoManager.h"
@@ -264,7 +265,7 @@ namespace Jrd
 					{
 						if (retryCount++ == 3)
 						{
-							gds__log("IO error loop Unwind to avoid a hang\n");
+							Logger::log("IO error loop Unwind to avoid a hang\n");
 							ERR_punt();
 						}
 					}

@@ -35,6 +35,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -4720,7 +4721,7 @@ void JProvider::shutdown(CheckStatusWrapper* status, unsigned int timeout, const
 
 			if (attach_count > 0 || svc_count > 0)
 			{
-				gds__log("Shutting down the server with %d active connection(s) to %d database(s), "
+				Logger::log("Shutting down the server with %d active connection(s) to %d database(s), "
 						 "%d active service(s)",
 					attach_count, database_count, svc_count);
 			}
@@ -6759,7 +6760,7 @@ void JRD_print_procedure_info(thread_db* tdbb, const char* mesg)
 	FILE* fptr = os_utils::fopen(fname.c_str(), "a+");
 	if (!fptr)
 	{
-		gds__log("Failed to open %s\n", fname.c_str());
+		Logger::log("Failed to open %s\n", fname.c_str());
 		return;
 	}
 
@@ -8644,7 +8645,9 @@ static void purge_attachment(thread_db* tdbb, StableAttachmentPart* sAtt, unsign
 	MutexUnlockGuard coutBlocking(*sAtt->getBlockingMutex(), FB_FUNCTION);
 
 	// Try to close database if there are no attachments
+	// It may be destroyed now, don't leave our context pointing to it
 	tdbb->setAttachment(nullptr);
+	tdbb->setDatabase(nullptr);
 	JRD_shutdown_database(dbb, shutdownFlags);
 }
 
@@ -8939,6 +8942,10 @@ static void unwindAttach(thread_db* tdbb, const char* filename, const Exception&
 				}
 			}
 
+			// dbb may be destroyed now, don't leave our context pointing to it
+			tdbb->setAttachment(nullptr);
+			tdbb->setDatabase(nullptr);
+
 			JRD_shutdown_database(dbb, SHUT_DBB_RELEASE_POOLS |
 				(flags & UNWIND_INTERNAL ? SHUT_DBB_OVERWRITE_CHECK : 0));
 		}
@@ -9075,7 +9082,7 @@ static void waitForShutdown(Semaphore& shutdown_semaphore)
 
 	for (int i = 0; i < 5; i++)
 	{
-		gds__log("PID %d: engine shutdown is in progress with %s database(s) attached",
+		Logger::log("PID %d: engine shutdown is in progress with %s database(s) attached",
 			pid, databases == NULL ? "no" : "some");
 
 		timeout *= 2;
@@ -9090,7 +9097,7 @@ static void waitForShutdown(Semaphore& shutdown_semaphore)
 	{
 		if (databases == NULL)
 		{
-			gds__log("PID %d: wait for engine shutdown failed, terminating", pid);
+			Logger::logFatal("PID %d: wait for engine shutdown failed, terminating", pid);
 			if (Config::getBugcheckAbort())
 				abort();
 
@@ -9296,6 +9303,68 @@ void TimeoutTimer::stop() noexcept
 
 
 #endif // USE_ITIMER
+
+
+namespace
+{
+	const char* getLogDatabase(const void* arg, char*, unsigned)
+	{
+		const auto dbb = static_cast<const thread_db*>(arg)->getDatabase();
+
+		if (!dbb)
+			return nullptr;
+
+		return dbb->dbb_database_name.hasData() ? dbb->dbb_database_name.c_str() : dbb->dbb_filename.c_str();
+	}
+
+	const char* getLogAttachmentId(const void* arg, char* buffer, unsigned bufferSize)
+	{
+		const auto attachment = static_cast<const thread_db*>(arg)->getAttachment();
+
+		if (!attachment)
+			return nullptr;
+
+		snprintf(buffer, bufferSize, "%" UQUADFORMAT, attachment->att_attachment_id);
+		return buffer;
+	}
+
+	const char* getLogTransactionId(const void* arg, char* buffer, unsigned bufferSize)
+	{
+		const auto transaction = static_cast<const thread_db*>(arg)->getTransaction();
+
+		if (!transaction)
+			return nullptr;
+
+		snprintf(buffer, bufferSize, "%" UQUADFORMAT, transaction->tra_number);
+		return buffer;
+	}
+
+	const char* getLogRemoteAddress(const void* arg, char*, unsigned)
+	{
+		const auto attachment = static_cast<const thread_db*>(arg)->getAttachment();
+
+		return attachment ? attachment->att_remote_address.c_str() : nullptr;
+	}
+
+	const char* getLogUser(const void* arg, char*, unsigned)
+	{
+		const auto attachment = static_cast<const thread_db*>(arg)->getAttachment();
+
+		return attachment && attachment->att_user ? attachment->att_user->getUserName().c_str() : nullptr;
+	}
+} // namespace
+
+
+LogContextHolder::LogContextHolder(const thread_db* tdbb) noexcept
+{
+	// Values are evaluated when a message is logged, as they may change after the context is set.
+	holder.put(LogContext::KEY_DATABASE, getLogDatabase, tdbb);
+	holder.put(LogContext::KEY_ATTACHMENT_ID, getLogAttachmentId, tdbb);
+	holder.put(LogContext::KEY_TRANSACTION_ID, getLogTransactionId, tdbb);
+	holder.put(LogContext::KEY_USER, getLogUser, tdbb);
+	holder.put(LogContext::KEY_REMOTE_ADDRESS, getLogRemoteAddress, tdbb);
+}
+
 
 // begin thread_db methods
 

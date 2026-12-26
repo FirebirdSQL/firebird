@@ -22,6 +22,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "../jrd/jrd.h"
 #include "../jrd/ods.h"
 #include "../jrd/tra.h"
@@ -914,7 +915,7 @@ void TipCache::releaseSharedMemory(thread_db* tdbb, TraNumber oldest_old, TraNum
 		temp.setKey(blockNumber);
 		if (!LCK_lock(tdbb, &temp, LCK_EX, LCK_WAIT))
 		{
-			gds__log("TPC BUG: Unable to obtain cleanup lock for block %" UQUADFORMAT, blockNumber);
+			Logger::log("TPC BUG: Unable to obtain cleanup lock for block %" UQUADFORMAT, blockNumber);
 			fb_assert(false);
 			break;
 		}

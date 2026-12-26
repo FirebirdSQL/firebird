@@ -36,6 +36,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "memory_routines.h"
 #include <string.h>
 
@@ -307,7 +308,7 @@ blb* blb::create2(thread_db* tdbb,
 			}
 		}
 
-		gds__log("Too many temporary blobs (%u allowed)\n%s", MAX_TEMP_BLOBS, info.c_str());
+		Logger::log("Too many temporary blobs (%u allowed)\n%s", MAX_TEMP_BLOBS, info.c_str());
 
 		ERR_post(Arg::Gds(isc_random) << Arg::Str("Too many temporary blobs"));
 	}
@@ -484,7 +485,7 @@ void BLB_garbage_collect(thread_db* tdbb,
 						// garbage in user data but we can handle it without bugcheck - just
 						// ignore it. To be reconsider latter based on real user reports.
 						// The same about staying blob few lines below
-						gds__log("going blob (%ld:%ld) is not owned by relation (id = %d), ignored",
+						Logger::log("going blob (%ld:%ld) is not owned by relation (id = %d), ignored",
 							blob->bid_quad.bid_quad_high, blob->bid_quad.bid_quad_low, relation->getId());
 					}
 				}
@@ -524,7 +525,7 @@ void BLB_garbage_collect(thread_db* tdbb,
 					else if (!(relation->getPermanent()->rel_flags & REL_temp_frame) ||
 						blob->bid_internal.bid_relation_id)
 					{
-						gds__log("staying blob (%ld:%ld) is not owned by relation (id = %d), ignored",
+						Logger::log("staying blob (%ld:%ld) is not owned by relation (id = %d), ignored",
 							blob->bid_quad.bid_quad_high, blob->bid_quad.bid_quad_low, relation->getId());
 					}
 				}

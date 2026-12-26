@@ -27,6 +27,7 @@
  *
  */
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -987,7 +988,7 @@ void CCH_fetch_page(thread_db* tdbb, WIN* window, const bool read_shadow)
 				{
 					if (retryCount++ == 3)
 					{
-						gds__log("IO error loop Unwind to avoid a hang\n");
+						Logger::log("IO error loop Unwind to avoid a hang\n");
 						return false;
 					}
 				}
@@ -1677,7 +1678,7 @@ void CCH_init(thread_db* tdbb, ULONG number)
 
 	if (count != bcb->bcb_count)
 	{
-		gds__log("Database: %s\n\tAllocated %ld page buffers of %ld requested",
+		Logger::log("Database: %s\n\tAllocated %ld page buffers of %ld requested",
 			 tdbb->getAttachment()->att_filename.c_str(), bcb->bcb_count, count);
 	}
 

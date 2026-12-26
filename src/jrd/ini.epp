@@ -22,6 +22,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <string.h>
 #include "../jrd/flags.h"
@@ -1442,7 +1443,7 @@ void INI_upgrade(thread_db* tdbb)
 			   "Successfully upgraded ODS from version %u.%u to version %u.%u",
 			   attachment->att_filename.c_str(),
 			   majorVersion, minorVersion, majorVersion, ODS_CURRENT);
-	gds__log(msg.c_str());
+	Logger::log("%s", msg.c_str());
 }
 
 

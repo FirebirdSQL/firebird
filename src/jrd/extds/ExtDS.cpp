@@ -22,6 +22,7 @@
  */
 
 #include "firebird.h"
+#include "../../common/Logger.h"
 #include "fb_types.h"
 #include "../../include/fb_blk.h"
 #include "fb_exception.h"
@@ -62,11 +63,8 @@
 
 #ifdef EDS_DEBUG
 
-#undef FB_ASSERT_FAILURE_STRING
-#define FB_ASSERT_FAILURE_STRING	"Process ID %d: assertion (%s) failure: %s %" LINEFORMAT
-
 #undef fb_assert
-#define fb_assert(ex)	{if (!(ex)) {gds__log(FB_ASSERT_FAILURE_STRING, getpid(), #ex, __FILE__, __LINE__);}}
+#define fb_assert(ex)	{if (!(ex)) {Logger::logAssert(#ex);}}
 
 #endif
 
@@ -977,7 +975,7 @@ void ConnectionsPool::putConnection(thread_db* tdbb, Connection* conn)
 			string str;
 			str.printf("Before put Item 0x%08X into pool\n", item);
 			printPool(str);
-			gds__log("Process ID %d: connections pool is corrupted\n%s", getpid(), str.c_str());
+			Logger::log("Process ID %d: connections pool is corrupted\n%s", getpid(), str.c_str());
 		}
 #endif
 
@@ -996,7 +994,7 @@ void ConnectionsPool::putConnection(thread_db* tdbb, Connection* conn)
 #ifdef EDS_DEBUG
 				string str;
 				str.printf("Item 0x%08X to put into pool is oldest", item);
-				gds__log("Process ID %d: %s", getpid(), str.c_str());
+				Logger::log("Process ID %d: %s", getpid(), str.c_str());
 #endif
 				m_allCount++;
 				oldest = removeOldest();
@@ -1020,7 +1018,7 @@ void ConnectionsPool::putConnection(thread_db* tdbb, Connection* conn)
 			if (!ok)
 				printPool(str);
 
-			gds__log("Process ID %d: %s", getpid(), str.c_str());
+			Logger::log("Process ID %d: %s", getpid(), str.c_str());
 #endif
 		}
 		else
@@ -1047,7 +1045,7 @@ void ConnectionsPool::putConnection(thread_db* tdbb, Connection* conn)
 			string str;
 			str.printf("After put Item 0x%08X into pool\n", item);
 			printPool(str);
-			gds__log("Process ID %d: connections pool is corrupted\n%s", getpid(), str.c_str());
+			Logger::log("Process ID %d: connections pool is corrupted\n%s", getpid(), str.c_str());
 		}
 #endif
 	}
@@ -1080,7 +1078,7 @@ void ConnectionsPool::addConnection(thread_db* tdbb, Connection* conn, ULONG has
 			string str;
 			printPool(str);
 			str.printf("Before add Item 0x%08X into pool\n", item);
-			gds__log("Process ID %d: connections pool is corrupted\n%s", getpid(), str.c_str());
+			Logger::log("Process ID %d: connections pool is corrupted\n%s", getpid(), str.c_str());
 		}
 #endif
 		if (m_allCount >= m_maxCount)
@@ -1099,7 +1097,7 @@ void ConnectionsPool::addConnection(thread_db* tdbb, Connection* conn, ULONG has
 			string str;
 			printPool(str);
 			str.printf("After add Item 0x%08X into pool\n", item);
-			gds__log("Process ID %d: connections pool is corrupted\n%s", getpid(), str.c_str());
+			Logger::log("Process ID %d: connections pool is corrupted\n%s", getpid(), str.c_str());
 		}
 #endif
 	}
@@ -1120,7 +1118,7 @@ void ConnectionsPool::delConnection(thread_db* tdbb, Connection* conn, bool dest
 		{
 			string str;
 			str.printf("Item 0x%08X to delete from pool already not there", item);
-			gds__log("Process ID %d: %s", getpid(), str.c_str());
+			Logger::log("Process ID %d: %s", getpid(), str.c_str());
 		}
 #endif
 	}
@@ -1238,7 +1236,7 @@ void ConnectionsPool::clear(thread_db* tdbb)
 	{
 		string str;
 		printPool(str);
-		gds__log("Process ID %d: connections pool is corrupted (clear)\n%s", getpid(), str.c_str());
+		Logger::log("Process ID %d: connections pool is corrupted (clear)\n%s", getpid(), str.c_str());
 	}
 #endif
 
@@ -1286,7 +1284,7 @@ bool ConnectionsPool::checkBoundConnection(thread_db* tdbb, Connection* conn)
 	{
 		s.printf("Bound connection 0x%08X is not at the pool.\n", conn);
 		s.append(item->print());
-		gds__log(s.c_str());
+		Logger::log("%s", s.c_str());
 		return false;
 	}
 
@@ -1298,7 +1296,7 @@ bool ConnectionsPool::checkBoundConnection(thread_db* tdbb, Connection* conn)
 		s.printf("Bound connection 0x%08X is not at the pool list.\n", conn);
 		s.append(item->print());
 		pool->printPool(s);
-		gds__log(s.c_str());
+		Logger::log("%s", s.c_str());
 		return false;
 	}
 
@@ -1310,7 +1308,7 @@ bool ConnectionsPool::checkBoundConnection(thread_db* tdbb, Connection* conn)
 			s.printf("Bound connection 0x%08X is not found in idleArray.\n", conn);
 			s.append(item->print());
 			pool->printPool(s);
-			gds__log(s.c_str());
+			Logger::log("%s", s.c_str());
 			return false;
 		}
 		list = pool->m_idleList;
@@ -1323,7 +1321,7 @@ bool ConnectionsPool::checkBoundConnection(thread_db* tdbb, Connection* conn)
 		s.printf("Bound connection 0x%08X belongs to the empty list.\n", conn);
 		s.append(item->print());
 		pool->printPool(s);
-		gds__log(s.c_str());
+		Logger::log("%s", s.c_str());
 		return false;
 	}
 
@@ -1342,7 +1340,7 @@ bool ConnectionsPool::checkBoundConnection(thread_db* tdbb, Connection* conn)
 	s.printf("Bound connection 0x%08X is not found in pool lists.\n", conn);
 	s.append(item->print());
 	pool->printPool(s);
-	gds__log(s.c_str());
+	Logger::log("%s", s.c_str());
 	return false;
 }
 

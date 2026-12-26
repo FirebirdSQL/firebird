@@ -143,6 +143,26 @@ void	GDS_init_prefix();
 
 #ifdef __cplusplus
 } /* extern "C" */
+
+namespace Firebird
+{
+	class IPluginManager;
+	class ILogContext;
+}
+
+namespace Why
+{
+	void registerDefaultLogger(Firebird::IPluginManager* pluginManager);
+
+	// canLoad tells if the logger plugins may be loaded by this call.
+	void logWithContext(Firebird::ILogContext* context, bool canLoad);
+
+	// Loads the logger plugins, if not loaded yet, so they receive messages when new modules can't be loaded.
+	void loadLoggers();
+
+	// Releases the logger plugins. Messages logged after it go to the default log.
+	void releaseLoggers();
+}
 #endif
 
 

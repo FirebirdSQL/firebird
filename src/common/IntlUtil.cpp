@@ -25,6 +25,7 @@
  */
 
 #include "firebird.h"
+#include "Logger.h"
 #include "../common/IntlUtil.h"
 #include "../common/unicode_util.h"
 #include "../jrd/intl.h"
@@ -535,7 +536,7 @@ bool IntlUtil::initUnicodeCollation(texttype* tt, charset* cs, const ASCII* name
 	catch (...)
 	{
 		delete charSet;
-		gds__log("initUnicodeCollation failed - unexpected exception caught");
+		Logger::log("initUnicodeCollation failed - unexpected exception caught");
 		return false;
 	}
 
@@ -573,7 +574,7 @@ bool IntlUtil::initUnicodeCollation(texttype* tt, charset* cs, const ASCII* name
 
 	if (!collation)
 	{
-		gds__log("initUnicodeCollation failed - UnicodeUtil::Utf16Collation::create failed");
+		Logger::log("initUnicodeCollation failed - UnicodeUtil::Utf16Collation::create failed");
 		return false;
 	}
 

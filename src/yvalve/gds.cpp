@@ -54,6 +54,9 @@
 #include "../common/os/os_utils.h"
 #include "../common/os/mac_utils.h"
 #include "../common/classes/BlrReader.h"
+#include "../common/classes/GetPlugins.h"
+#include "../common/classes/ImplementHelper.h"
+#include "../common/Logger.h"
 
 #include "../common/classes/alloc.h"
 #include "../common/classes/locks.h"
@@ -75,6 +78,8 @@
 #include <errno.h>
 
 #include <stdarg.h>
+#include <memory>
+#include <vector>
 
 #if defined(WIN_NT)
 #include <io.h> // umask, close, lseek, read, open, _sopen
@@ -111,10 +116,6 @@
 #include <share.h>
 #undef leave
 #endif // WIN_NT
-
-#ifdef ANDROID
-#include <android/log.h>
-#endif
 
 static char fb_prefix_val[MAXPATHLEN];
 static char fb_prefix_lock_val[MAXPATHLEN];
@@ -1310,6 +1311,236 @@ void API_ROUTINE gds__trace(const TEXT* text)
 }
 
 
+namespace
+{
+	class DefaultLoggerPlugin final :
+		public Firebird::StdPlugin<Firebird::ILoggerPluginImpl<DefaultLoggerPlugin, Firebird::CheckStatusWrapper>>
+	{
+	public:
+		explicit DefaultLoggerPlugin(Firebird::IPluginConfig*)
+		{}
+
+	public:
+		// Context fields are ignored: the default log keeps its traditional format.
+		void log(Firebird::CheckStatusWrapper*, Firebird::ILogContext* context) override
+		{
+			if (const char* text = context->getFormattedMessage())
+				Firebird::Logger::logDefault(text);
+		}
+	};
+
+	Firebird::SimpleFactory<DefaultLoggerPlugin> defaultLoggerFactory;
+
+	using GetLogger = Firebird::GetPlugins<Firebird::ILoggerPlugin>;
+
+	// Instances of the plugins listed in LoggerPlugin.
+	class LoggerList final : public Firebird::RefCounted, public Firebird::GlobalStorage
+	{
+	public:
+		LoggerList()
+		{
+			Firebird::PathName names(
+				Firebird::Config::getDefaultConfig()->getPlugins(Firebird::IPluginManager::TYPE_LOGGER));
+			Firebird::PathName name;
+
+			// Load them one by one: a plugin that fails should not affect the others.
+			while (name.getWord(names, " \t,;"))
+			{
+				try
+				{
+					auto logger = std::make_unique<GetLogger>(Firebird::IPluginManager::TYPE_LOGGER, name.c_str());
+
+					if (logger->hasData())
+						loggers.push_back(std::move(logger));
+					else
+						Firebird::Logger::log("Logger plugin %s not found", name.c_str());
+				}
+				catch (const Firebird::Exception& ex)
+				{
+					Firebird::string text;
+					text.printf("Error loading logger plugin %s", name.c_str());
+					iscLogException(text.c_str(), ex);
+				}
+			}
+		}
+
+	public:
+		bool log(Firebird::ILogContext* context)
+		{
+			bool logged = false;
+
+			for (const auto& logger : loggers)
+			{
+				Firebird::LocalStatus ls;
+				Firebird::CheckStatusWrapper status(&ls);
+
+				logger->plugin()->log(&status, context);
+
+				if (!(status.getState() & Firebird::IStatus::STATE_ERRORS))
+					logged = true;
+			}
+
+			return logged;
+		}
+
+	private:
+		std::vector<std::unique_ptr<GetLogger>> loggers;
+	};
+
+	// Plugins may log too (and loading them may fail and log): don't recurse.
+	// This is the only dispatcher of the process, so a single guard is enough.
+	thread_local bool loggingActive = false;
+
+	// Loads the logger plugins when they are first needed and keeps them until the end of the shutdown.
+	//
+	// They are not obtained from the plugin manager for each message because releasing a plugin starts
+	// the timer thread, which must not exist when a Classic listener forks, and because plugins unloaded
+	// for being idle can't be loaded again to log the messages of the shutdown.
+	class LoggerHolder
+	{
+	public:
+		explicit LoggerHolder(Firebird::MemoryPool&)
+		{
+		}
+
+		~LoggerHolder()
+		{
+			close();
+		}
+
+	public:
+		// Returns null if there are no plugins to use at this moment.
+		// canLoad is false when this thread may own locks of the plugin manager.
+		Firebird::RefPtr<LoggerList> get(bool canLoad)
+		{
+			{	// scope
+				Firebird::MutexLockGuard guard(listMutex, FB_FUNCTION);
+
+				if (list.hasData() || closed)
+					return list;
+			}
+
+			// Don't even wait for a thread that is loading the loggers, as it needs the locks we may own.
+			if (!canLoad)
+				return {};
+
+			Firebird::MutexLockGuard loadGuard(loadMutex, FB_FUNCTION);
+
+			{	// scope
+				Firebird::MutexLockGuard guard(listMutex, FB_FUNCTION);
+
+				if (list.hasData() || closed)
+					return list;
+			}
+
+			// listMutex is not locked here, so threads that own locks of the plugin manager can log
+			Firebird::RefPtr<LoggerList> newList(FB_NEW LoggerList());
+
+			Firebird::MutexLockGuard guard(listMutex, FB_FUNCTION);
+
+			if (!closed)
+				list = newList;
+
+			return newList;
+		}
+
+		// Threads that are logging at this moment keep the plugins until they finish.
+		void close()
+		{
+			// Plugins may log when they are released
+			Firebird::AutoSetRestore<bool> autoActive(&loggingActive, true);
+
+			Firebird::RefPtr<LoggerList> oldList;	// released after listMutex
+
+			Firebird::MutexLockGuard guard(listMutex, FB_FUNCTION);
+			oldList.moveFrom(list);
+			closed = true;
+		}
+
+	private:
+		Firebird::Mutex loadMutex;	// serializes loading, taken before listMutex
+		Firebird::Mutex listMutex;	// protects the members below, never locked while calling other code
+		Firebird::RefPtr<LoggerList> list;
+		bool closed = false;
+	};
+
+	// It's null before the initialization and after the destruction of the global variables. Messages logged
+	// at these moments go to the default log. Destroyed before the plugin manager, as it owns plugins.
+	Firebird::GlobalPtr<LoggerHolder, Firebird::InstanceControl::PRIORITY_DELETE_FIRST> loggerHolder;
+
+	bool logToPlugins(Firebird::ILogContext* context, bool canLoad)
+	{
+		if (loggingActive || !loggerHolder)
+			return false;
+
+		Firebird::AutoSetRestore<bool> autoActive(&loggingActive, true);
+
+		try
+		{
+			const auto loggers = loggerHolder->get(canLoad);
+			return loggers.hasData() && loggers->log(context);
+		}
+		catch (...)
+		{
+			return false;
+		}
+	}
+}
+
+namespace Why
+{
+	void registerDefaultLogger(Firebird::IPluginManager* pluginManager)
+	{
+		// Registering the factory does not enable the plugin, it has to be listed in LoggerPlugin.
+		pluginManager->registerPluginFactory(Firebird::IPluginManager::TYPE_LOGGER, "Default_Logger",
+			&defaultLoggerFactory);
+	}
+}
+
+
+namespace Why
+{
+	void loadLoggers()
+	{
+		if (loggingActive || !loggerHolder)
+			return;
+
+		Firebird::AutoSetRestore<bool> autoActive(&loggingActive, true);
+
+		try
+		{
+			loggerHolder->get(true);
+		}
+		catch (...)
+		{
+			// Messages will go to the default log
+		}
+	}
+
+	void releaseLoggers()
+	{
+		if (loggerHolder)
+			loggerHolder->close();
+	}
+
+	// Post a message with context to logger plugins. If none handles it, write to the default log.
+	void logWithContext(Firebird::ILogContext* context, bool canLoad)
+	{
+		try
+		{
+			if (!logToPlugins(context, canLoad))
+			{
+				if (const char* text = context->getFormattedMessage())
+					Firebird::Logger::logDefault(text);
+			}
+		}
+		catch (...)
+		{
+		}
+	}
+}
+
+
 void API_ROUTINE gds__log(const TEXT* text, ...)
 {
 /**************************************
@@ -1319,87 +1550,16 @@ void API_ROUTINE gds__log(const TEXT* text, ...)
  **************************************
  *
  * Functional description
- *	Post an event to a log file.
+ *	Post an event to logger plugins.
  *
  **************************************/
 	va_list ptr;
-	time_t now;
 
-#ifdef HAVE_GETTIMEOFDAY
-	struct timeval tv;
-	GETTIMEOFDAY(&tv);
-	now = tv.tv_sec;
-#else
-	now = time((time_t *)0);
-#endif
-
-	TEXT hostName[MAXPATHLEN];
-	ISC_get_host(hostName, MAXPATHLEN);
-
-#ifdef DARWIN
-
-	if (isSandboxed())
-	{
-		static Firebird::GlobalPtr<Firebird::Mutex> logMutex;	// protects big static
-		static char buffer[10240];								// buffer for messages
-
-		Firebird::MutexLockGuard(logMutex, FB_FUNCTION);
-		fb_utils::snprintf(buffer, sizeof(buffer), "\n\n%s\t%.25s\t", hostName, ctime(&now));
-		unsigned hdrlen = strlen(buffer);
-		va_start(ptr, text);
-		VSNPRINTF(&buffer[hdrlen], sizeof(buffer) - hdrlen, text, ptr);
-		va_end(ptr);
-		buffer[sizeof(buffer) - 1] = '\0';		// be safe
-
-		osLog(buffer);
-		return;
-	}
-
-#endif // DARWIN
-
-	Firebird::PathName name = fb_utils::getPrefix(Firebird::IConfigManager::DIR_LOG, LOGFILE);
-
-#ifdef WIN_NT
-	LogGuard guard;
-#endif
-
-	FILE* file = os_utils::fopen(name.c_str(), "a");
-	if (file != NULL)
-	{
-#ifndef WIN_NT
-		// Get an exclusive lock on the file. That way potential race conditions
-		// are avoided - both between threads and between processes.
-#ifdef HAVE_FLOCK
-		if (flock(fileno(file), LOCK_EX))
-#else
-		if (os_utils::lockf(fileno(file), F_LOCK, 0))
-#endif
-		{
-			// give up
-			fclose(file);
-			return;
-		}
-
-		// Now make sure file is correctly positioned after lock is got
-		fseek(file, 0, SEEK_END);
-#endif
-
-		fprintf(file, "\n%s\t%.25s\t", hostName, ctime(&now));
-		va_start(ptr, text);
-		vfprintf(file, text, ptr);
-		va_end(ptr);
-		fprintf(file, "\n\n");
-
-		// This will release file lock set in posix case
-		fclose(file);
-	}
-
-#ifdef ANDROID
 	va_start(ptr, text);
-	__android_log_vprint(ANDROID_LOG_INFO, "FIREBIRD", text, ptr);
+	Firebird::Logger::vlog(text, ptr);
 	va_end(ptr);
-#endif
 }
+
 
 #ifdef NOT_USED_OR_REPLACED
 void gds__print_pool(MemoryPool* pool, const TEXT* text, ...)

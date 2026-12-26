@@ -25,6 +25,8 @@
 #include "iberror.h"
 #include "../yvalve/PluginManager.h"
 #include "../yvalve/MasterImplementation.h"
+#include "../yvalve/gds_proto.h"
+#include "../common/Logger.h"
 
 #include "firebird/impl/sqlda_pub.h"
 #include "../yvalve/why_proto.h"
@@ -115,6 +117,11 @@ namespace
 	}
 
 	bool flShutdown = false;
+
+	// Set while the plugin manager holds its locks (loading modules, detaching threads). Anything
+	// logged meanwhile must not load logger plugins, as this would re-enter the plugin manager
+	// and deadlock. If they are not loaded yet, such messages go to the default log.
+	thread_local bool pluginManagerActive = false;
 
 	class ConfigParameterAccess final :
 		public RefCntIface<IConfigEntryImpl<ConfigParameterAccess, CheckStatusWrapper> >
@@ -377,7 +384,9 @@ namespace
 			}
 			else
 			{
-				gds__log("Failed to reset cleanup %p\n", c);
+				string msg;
+				msg.printf("Failed to reset cleanup %p\n", c);
+				Logger::logDefault(msg.c_str());
 			}
 		}
 
@@ -900,6 +909,8 @@ namespace
 	// ************************************* //
 	void PluginSet::next(CheckStatusWrapper* status)
 	{
+		AutoSetRestore autoPluginManagerActive(&pluginManagerActive, true);
+
 		try
 		{
 			if (currentPlugin.hasData())
@@ -995,9 +1006,13 @@ namespace
 		ISC_STATUS_ARRAY stArray;
 		if (module->findSymbol(stArray, STRINGIZE(FB_PLUGIN_ENTRY_POINT), startModule))
 		{
+			// Registration of builtin plugins is closed when the first module is loaded. Loggers are an
+			// exception: they are loaded by the first message, which may precede that registration.
+			PluginModule* const nextCurrent = interfaceType == IPluginManager::TYPE_LOGGER ? current : nullptr;
+
 			current = rc;
 			startModule(masterInterface);
-			current = NULL;
+			current = nextCurrent;
 #ifdef DARWIN	// Plugin unload disabled in MacOS - GH-7112
 			rc->addRef();
 #endif
@@ -1038,6 +1053,8 @@ namespace
 		{
 			PluginManagerInterfacePtr pi;
 			Remote::registerRedirector(pi);
+			// Registered always: it is used only if listed in LoggerPlugin.
+			Why::registerDefaultLogger(pi);
 		}
 
 		static void cleanup()
@@ -1071,7 +1088,9 @@ void PluginManager::registerPluginFactory(unsigned int interfaceType, const char
 		if (!current)
 		{
 			// not good time to call this function - ignore request
-			gds__log("Unexpected call to register plugin %s, type %d - ignored\n", defaultName, interfaceType);
+			string msg;
+			msg.printf("Unexpected call to register plugin %s, type %d - ignored\n", defaultName, interfaceType);
+			Logger::logDefault(msg.c_str());
 			return;
 		}
 
@@ -1124,7 +1143,7 @@ void PluginManager::registerModule(IPluginModule* cleanup)
 	if (!current)
 	{
 		// not good time to call this function - ignore request
-		gds__log("Unexpected call to set module cleanup - ignored\n");
+		Logger::logDefault("Unexpected call to set module cleanup - ignored\n");
 		return;
 	}
 
@@ -1250,6 +1269,8 @@ void PluginManager::waitForType(unsigned int typeThatMustGoAway)
 
 void PluginManager::threadDetach()
 {
+	AutoSetRestore autoPluginManagerActive(&pluginManagerActive, true);
+
 	MutexLockGuard g(plugins->mutex, FB_FUNCTION);
 	if (modules)
 		modules->threadDetach();
@@ -1258,6 +1279,11 @@ void PluginManager::threadDetach()
 void PluginManager::deleteDelayed()
 {
 	ConfiguredPlugin::processDelayedDelete();
+}
+
+bool PluginManager::isActive() noexcept
+{
+	return pluginManagerActive;
 }
 
 }	// namespace Firebird

@@ -20,6 +20,7 @@
  */
 
 #include "firebird.h"
+#include "../Logger.h"
 #include "../common/config/config.h"
 #include "../common/config/dir_list.h"
 #include "../common/os/path_utils.h"
@@ -175,7 +176,7 @@ void DirectoryList::initialize(bool simple_mode)
 		}
 		if (! keyword(Restrict, val, "Restrict", " \t"))
 		{
-			gds__log("DirectoryList: unknown parameter '%s', defaulting to None", val.c_str());
+			Logger::log("DirectoryList: unknown parameter '%s', defaulting to None", val.c_str());
 			mode = None;
 			return;
 		}

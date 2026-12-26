@@ -27,6 +27,7 @@
 
 #include <stdlib.h>		// abort()
 #include <stdio.h>
+#include "../common/Logger.h"
 
 #ifdef WIN_NT
 #include <io.h> 		// isatty()
@@ -41,8 +42,10 @@ inline void fb_assert_impl(const char* msg, const char* file, int line, bool do_
 
 	if (isatty(2))
 		fprintf(stderr, ASSERT_FAILURE_STRING, msg, file, line);
+	else if (do_abort)
+		Firebird::Logger::logFatal(ASSERT_FAILURE_STRING, msg, file, line);
 	else
-		gds__log(ASSERT_FAILURE_STRING, msg, file, line);
+		Firebird::Logger::log(ASSERT_FAILURE_STRING, msg, file, line);
 
 	if (do_abort)
 		abort();

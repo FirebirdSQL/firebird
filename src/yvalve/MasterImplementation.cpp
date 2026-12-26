@@ -47,6 +47,7 @@
 #include "../common/status.h"
 #include "ibase.h"
 #include "../yvalve/utl_proto.h"
+#include "../yvalve/gds_proto.h"
 
 using namespace Firebird;
 
@@ -138,6 +139,19 @@ void abortShutdown()
 }
 
 Thread timerThread;
+
+void MasterImplementation::log(CheckStatusWrapper* status, ILogContext* context)
+{
+	try
+	{
+		status->init();
+		logWithContext(context, !PluginManager::isActive());
+	}
+	catch (const Exception& ex)
+	{
+		ex.stuffException(status);
+	}
+}
 
 FB_BOOLEAN MasterImplementation::getProcessExiting()
 {

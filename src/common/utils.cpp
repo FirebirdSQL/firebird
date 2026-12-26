@@ -27,6 +27,7 @@
 // Utility functions
 
 #include "firebird.h"
+#include "Logger.h"
 #include "../common/os/guid.h"
 
 #ifdef HAVE_SYS_TYPES_H
@@ -458,7 +459,7 @@ bool isGlobalKernelPrefix() noexcept
 	HANDLE hToken;
 	if (OpenProcessToken(hProcess, TOKEN_QUERY, &hToken) == 0)
 	{
-		gds__log("OpenProcessToken failed. Error code: %lu", GetLastError());
+		Firebird::Logger::log("OpenProcessToken failed. Error code: %lu", GetLastError());
 		return false;
 	}
 
@@ -477,7 +478,7 @@ bool isGlobalKernelPrefix() noexcept
 	BOOL checkResult;
 	if (PrivilegeCheck(hToken, &ps, &checkResult) == 0)
 	{
-		gds__log("PrivilegeCheck failed. Error code: %lu", GetLastError());
+		Firebird::Logger::log("PrivilegeCheck failed. Error code: %lu", GetLastError());
 		CloseHandle(hToken);
 		return false;
 	}
@@ -1452,7 +1453,7 @@ void random64(Firebird::string& randomValue, FB_SIZE_T length)
 
 [[noreturn]] void logAndDie(const char* text)
 {
-	gds__log(text);
+	Firebird::Logger::logFatal("%s", text);
 	Firebird::Syslog::Record(Firebird::Syslog::Error, text);
 	abort();
 }

@@ -143,6 +143,9 @@ namespace Firebird
 	class IReplicatedRecord;
 	class IReplicatedTransaction;
 	class IReplicatedSession;
+	class ILogContext;
+	class ILogContextBuilder;
+	class ILoggerPlugin;
 	class IProfilerPlugin;
 	class IProfilerSession;
 	class IProfilerStats;
@@ -331,7 +334,7 @@ namespace Firebird
 		}
 	};
 
-#define FIREBIRD_IMASTER_VERSION 2u
+#define FIREBIRD_IMASTER_VERSION 3u
 
 	class IMaster : public IVersioned
 	{
@@ -350,6 +353,7 @@ namespace Firebird
 			IUtil* (CLOOP_CARG *getUtilInterface)(IMaster* self) CLOOP_NOEXCEPT;
 			IConfigManager* (CLOOP_CARG *getConfigManager)(IMaster* self) CLOOP_NOEXCEPT;
 			FB_BOOLEAN (CLOOP_CARG *getProcessExiting)(IMaster* self) CLOOP_NOEXCEPT;
+			void (CLOOP_CARG *log)(IMaster* self, IStatus* status, ILogContext* context) CLOOP_NOEXCEPT;
 		};
 
 	protected:
@@ -437,6 +441,19 @@ namespace Firebird
 		{
 			FB_BOOLEAN ret = static_cast<VTable*>(this->cloopVTable)->getProcessExiting(this);
 			return ret;
+		}
+
+		template <typename StatusType> void log(StatusType* status, ILogContext* context)
+		{
+			if (cloopVTable->version < 3)
+			{
+				StatusType::setVersionError(status, "IMaster", cloopVTable->version, 3);
+				StatusType::checkException(status);
+				return;
+			}
+			StatusType::clearException(status);
+			static_cast<VTable*>(this->cloopVTable)->log(this, status, context);
+			StatusType::checkException(status);
 		}
 	};
 
@@ -881,7 +898,8 @@ namespace Firebird
 		static CLOOP_CONSTEXPR unsigned TYPE_KEY_HOLDER = 10;
 		static CLOOP_CONSTEXPR unsigned TYPE_REPLICATOR = 11;
 		static CLOOP_CONSTEXPR unsigned TYPE_PROFILER = 12;
-		static CLOOP_CONSTEXPR unsigned TYPE_COUNT = 13;
+		static CLOOP_CONSTEXPR unsigned TYPE_LOGGER = 13;
+		static CLOOP_CONSTEXPR unsigned TYPE_COUNT = 14;
 
 		void registerPluginFactory(unsigned pluginType, const char* defaultName, IPluginFactory* factory)
 		{
@@ -4961,6 +4979,7 @@ namespace Firebird
 			void (CLOOP_CARG *decodeTimeStampTzEx)(IUtil* self, IStatus* status, const ISC_TIMESTAMP_TZ_EX* timeStampTz, unsigned* year, unsigned* month, unsigned* day, unsigned* hours, unsigned* minutes, unsigned* seconds, unsigned* fractions, unsigned timeZoneBufferLength, char* timeZoneBuffer) CLOOP_NOEXCEPT;
 			void (CLOOP_CARG *convert)(IUtil* self, IStatus* status, unsigned sourceType, unsigned sourceScale, unsigned sourceLength, const void* source, unsigned targetType, unsigned targetScale, unsigned targetLength, void* target) CLOOP_NOEXCEPT;
 			IAttachment* (CLOOP_CARG *executeCreateDatabase2)(IUtil* self, IStatus* status, unsigned stmtLength, const char* creatDBstatement, unsigned dialect, unsigned dpbLength, const unsigned char* dpb, FB_BOOLEAN* stmtIsCreateDb) CLOOP_NOEXCEPT;
+			ILogContextBuilder* (CLOOP_CARG *getLogContextBuilder)(IUtil* self, IStatus* status) CLOOP_NOEXCEPT;
 		};
 
 	protected:
@@ -5205,6 +5224,20 @@ namespace Firebird
 			}
 			StatusType::clearException(status);
 			IAttachment* ret = static_cast<VTable*>(this->cloopVTable)->executeCreateDatabase2(this, status, stmtLength, creatDBstatement, dialect, dpbLength, dpb, stmtIsCreateDb);
+			StatusType::checkException(status);
+			return ret;
+		}
+
+		template <typename StatusType> ILogContextBuilder* getLogContextBuilder(StatusType* status)
+		{
+			if (cloopVTable->version < 6)
+			{
+				StatusType::setVersionError(status, "IUtil", cloopVTable->version, 6);
+				StatusType::checkException(status);
+				return 0;
+			}
+			StatusType::clearException(status);
+			ILogContextBuilder* ret = static_cast<VTable*>(this->cloopVTable)->getLogContextBuilder(this, status);
 			StatusType::checkException(status);
 			return ret;
 		}
@@ -7578,6 +7611,161 @@ namespace Firebird
 		}
 	};
 
+#define FIREBIRD_ILOG_CONTEXT_VERSION 2u
+
+	class ILogContext : public IVersioned
+	{
+	public:
+		struct VTable : public IVersioned::VTable
+		{
+			const char* (CLOOP_CARG *getFormattedMessage)(ILogContext* self) CLOOP_NOEXCEPT;
+			unsigned (CLOOP_CARG *getFlags)(ILogContext* self) CLOOP_NOEXCEPT;
+			unsigned (CLOOP_CARG *getFieldCount)(ILogContext* self) CLOOP_NOEXCEPT;
+			const char* (CLOOP_CARG *getFieldKey)(ILogContext* self, unsigned index) CLOOP_NOEXCEPT;
+			const char* (CLOOP_CARG *getFieldValue)(ILogContext* self, unsigned index) CLOOP_NOEXCEPT;
+		};
+
+	protected:
+		ILogContext(DoNotInherit)
+			: IVersioned(DoNotInherit())
+		{
+		}
+
+		~ILogContext()
+		{
+		}
+
+	public:
+		static CLOOP_CONSTEXPR unsigned VERSION = FIREBIRD_ILOG_CONTEXT_VERSION;
+
+		static CLOOP_CONSTEXPR unsigned FLAG_FATAL = 0x1;
+
+		const char* getFormattedMessage()
+		{
+			const char* ret = static_cast<VTable*>(this->cloopVTable)->getFormattedMessage(this);
+			return ret;
+		}
+
+		unsigned getFlags()
+		{
+			unsigned ret = static_cast<VTable*>(this->cloopVTable)->getFlags(this);
+			return ret;
+		}
+
+		unsigned getFieldCount()
+		{
+			unsigned ret = static_cast<VTable*>(this->cloopVTable)->getFieldCount(this);
+			return ret;
+		}
+
+		const char* getFieldKey(unsigned index)
+		{
+			const char* ret = static_cast<VTable*>(this->cloopVTable)->getFieldKey(this, index);
+			return ret;
+		}
+
+		const char* getFieldValue(unsigned index)
+		{
+			const char* ret = static_cast<VTable*>(this->cloopVTable)->getFieldValue(this, index);
+			return ret;
+		}
+	};
+
+#define FIREBIRD_ILOG_CONTEXT_BUILDER_VERSION 3u
+
+	class ILogContextBuilder : public IDisposable
+	{
+	public:
+		struct VTable : public IDisposable::VTable
+		{
+			void (CLOOP_CARG *setFormattedMessage)(ILogContextBuilder* self, IStatus* status, const char* formattedMessage) CLOOP_NOEXCEPT;
+			void (CLOOP_CARG *setFlags)(ILogContextBuilder* self, IStatus* status, unsigned flags) CLOOP_NOEXCEPT;
+			void (CLOOP_CARG *addField)(ILogContextBuilder* self, IStatus* status, const char* key, const char* value) CLOOP_NOEXCEPT;
+			void (CLOOP_CARG *clearFields)(ILogContextBuilder* self, IStatus* status) CLOOP_NOEXCEPT;
+			ILogContext* (CLOOP_CARG *getContext)(ILogContextBuilder* self, IStatus* status) CLOOP_NOEXCEPT;
+		};
+
+	protected:
+		ILogContextBuilder(DoNotInherit)
+			: IDisposable(DoNotInherit())
+		{
+		}
+
+		~ILogContextBuilder()
+		{
+		}
+
+	public:
+		static CLOOP_CONSTEXPR unsigned VERSION = FIREBIRD_ILOG_CONTEXT_BUILDER_VERSION;
+
+		template <typename StatusType> void setFormattedMessage(StatusType* status, const char* formattedMessage)
+		{
+			StatusType::clearException(status);
+			static_cast<VTable*>(this->cloopVTable)->setFormattedMessage(this, status, formattedMessage);
+			StatusType::checkException(status);
+		}
+
+		template <typename StatusType> void setFlags(StatusType* status, unsigned flags)
+		{
+			StatusType::clearException(status);
+			static_cast<VTable*>(this->cloopVTable)->setFlags(this, status, flags);
+			StatusType::checkException(status);
+		}
+
+		template <typename StatusType> void addField(StatusType* status, const char* key, const char* value)
+		{
+			StatusType::clearException(status);
+			static_cast<VTable*>(this->cloopVTable)->addField(this, status, key, value);
+			StatusType::checkException(status);
+		}
+
+		template <typename StatusType> void clearFields(StatusType* status)
+		{
+			StatusType::clearException(status);
+			static_cast<VTable*>(this->cloopVTable)->clearFields(this, status);
+			StatusType::checkException(status);
+		}
+
+		template <typename StatusType> ILogContext* getContext(StatusType* status)
+		{
+			StatusType::clearException(status);
+			ILogContext* ret = static_cast<VTable*>(this->cloopVTable)->getContext(this, status);
+			StatusType::checkException(status);
+			return ret;
+		}
+	};
+
+#define FIREBIRD_ILOGGER_PLUGIN_VERSION 4u
+
+	class ILoggerPlugin : public IPluginBase
+	{
+	public:
+		struct VTable : public IPluginBase::VTable
+		{
+			void (CLOOP_CARG *log)(ILoggerPlugin* self, IStatus* status, ILogContext* context) CLOOP_NOEXCEPT;
+		};
+
+	protected:
+		ILoggerPlugin(DoNotInherit)
+			: IPluginBase(DoNotInherit())
+		{
+		}
+
+		~ILoggerPlugin()
+		{
+		}
+
+	public:
+		static CLOOP_CONSTEXPR unsigned VERSION = FIREBIRD_ILOGGER_PLUGIN_VERSION;
+
+		template <typename StatusType> void log(StatusType* status, ILogContext* context)
+		{
+			StatusType::clearException(status);
+			static_cast<VTable*>(this->cloopVTable)->log(this, status, context);
+			StatusType::checkException(status);
+		}
+	};
+
 #define FIREBIRD_IPROFILER_PLUGIN_VERSION 4u
 
 	class IProfilerPlugin : public IPluginBase
@@ -8315,6 +8503,7 @@ namespace Firebird
 					this->getUtilInterface = &Name::cloopgetUtilInterfaceDispatcher;
 					this->getConfigManager = &Name::cloopgetConfigManagerDispatcher;
 					this->getProcessExiting = &Name::cloopgetProcessExitingDispatcher;
+					this->log = &Name::clooplogDispatcher;
 				}
 			} vTable;
 
@@ -8478,6 +8667,20 @@ namespace Firebird
 				return static_cast<FB_BOOLEAN>(0);
 			}
 		}
+
+		static void CLOOP_CARG clooplogDispatcher(IMaster* self, IStatus* status, ILogContext* context) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				static_cast<Name*>(self)->Name::log(&status2, context);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+			}
+		}
 	};
 
 	template <typename Name, typename StatusType, typename Base = IVersionedImpl<Name, StatusType, Inherit<IMaster> > >
@@ -8505,6 +8708,7 @@ namespace Firebird
 		virtual IUtil* getUtilInterface() = 0;
 		virtual IConfigManager* getConfigManager() = 0;
 		virtual FB_BOOLEAN getProcessExiting() = 0;
+		virtual void log(StatusType* status, ILogContext* context) = 0;
 	};
 
 	template <typename Name, typename StatusType, typename Base>
@@ -17079,6 +17283,7 @@ namespace Firebird
 					this->decodeTimeStampTzEx = &Name::cloopdecodeTimeStampTzExDispatcher;
 					this->convert = &Name::cloopconvertDispatcher;
 					this->executeCreateDatabase2 = &Name::cloopexecuteCreateDatabase2Dispatcher;
+					this->getLogContextBuilder = &Name::cloopgetLogContextBuilderDispatcher;
 				}
 			} vTable;
 
@@ -17419,6 +17624,21 @@ namespace Firebird
 				return static_cast<IAttachment*>(0);
 			}
 		}
+
+		static ILogContextBuilder* CLOOP_CARG cloopgetLogContextBuilderDispatcher(IUtil* self, IStatus* status) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				return static_cast<Name*>(self)->Name::getLogContextBuilder(&status2);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+				return static_cast<ILogContextBuilder*>(0);
+			}
+		}
 	};
 
 	template <typename Name, typename StatusType, typename Base = IVersionedImpl<Name, StatusType, Inherit<IUtil> > >
@@ -17458,6 +17678,7 @@ namespace Firebird
 		virtual void decodeTimeStampTzEx(StatusType* status, const ISC_TIMESTAMP_TZ_EX* timeStampTz, unsigned* year, unsigned* month, unsigned* day, unsigned* hours, unsigned* minutes, unsigned* seconds, unsigned* fractions, unsigned timeZoneBufferLength, char* timeZoneBuffer) = 0;
 		virtual void convert(StatusType* status, unsigned sourceType, unsigned sourceScale, unsigned sourceLength, const void* source, unsigned targetType, unsigned targetScale, unsigned targetLength, void* target) = 0;
 		virtual IAttachment* executeCreateDatabase2(StatusType* status, unsigned stmtLength, const char* creatDBstatement, unsigned dialect, unsigned dpbLength, const unsigned char* dpb, FB_BOOLEAN* stmtIsCreateDb) = 0;
+		virtual ILogContextBuilder* getLogContextBuilder(StatusType* status) = 0;
 	};
 
 	template <typename Name, typename StatusType, typename Base>
@@ -22074,6 +22295,350 @@ namespace Firebird
 		virtual void cleanupTransaction(StatusType* status, ISC_INT64 number) = 0;
 		virtual void deprecatedSetSequence(StatusType* status, const char* name, ISC_INT64 value) = 0;
 		virtual void setSequence2(StatusType* status, const char* schemaName, const char* genName, ISC_INT64 value) = 0;
+	};
+
+	template <typename Name, typename StatusType, typename Base>
+	class ILogContextBaseImpl : public Base
+	{
+	public:
+		typedef ILogContext Declaration;
+
+		ILogContextBaseImpl(DoNotInherit = DoNotInherit())
+		{
+			static struct VTableImpl : Base::VTable
+			{
+				VTableImpl()
+				{
+					this->version = Base::VERSION;
+					this->getFormattedMessage = &Name::cloopgetFormattedMessageDispatcher;
+					this->getFlags = &Name::cloopgetFlagsDispatcher;
+					this->getFieldCount = &Name::cloopgetFieldCountDispatcher;
+					this->getFieldKey = &Name::cloopgetFieldKeyDispatcher;
+					this->getFieldValue = &Name::cloopgetFieldValueDispatcher;
+				}
+			} vTable;
+
+			this->cloopVTable = &vTable;
+		}
+
+		static const char* CLOOP_CARG cloopgetFormattedMessageDispatcher(ILogContext* self) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				return static_cast<Name*>(self)->Name::getFormattedMessage();
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+				return static_cast<const char*>(0);
+			}
+		}
+
+		static unsigned CLOOP_CARG cloopgetFlagsDispatcher(ILogContext* self) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				return static_cast<Name*>(self)->Name::getFlags();
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+				return static_cast<unsigned>(0);
+			}
+		}
+
+		static unsigned CLOOP_CARG cloopgetFieldCountDispatcher(ILogContext* self) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				return static_cast<Name*>(self)->Name::getFieldCount();
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+				return static_cast<unsigned>(0);
+			}
+		}
+
+		static const char* CLOOP_CARG cloopgetFieldKeyDispatcher(ILogContext* self, unsigned index) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				return static_cast<Name*>(self)->Name::getFieldKey(index);
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+				return static_cast<const char*>(0);
+			}
+		}
+
+		static const char* CLOOP_CARG cloopgetFieldValueDispatcher(ILogContext* self, unsigned index) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				return static_cast<Name*>(self)->Name::getFieldValue(index);
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+				return static_cast<const char*>(0);
+			}
+		}
+	};
+
+	template <typename Name, typename StatusType, typename Base = IVersionedImpl<Name, StatusType, Inherit<ILogContext> > >
+	class ILogContextImpl : public ILogContextBaseImpl<Name, StatusType, Base>
+	{
+	protected:
+		ILogContextImpl(DoNotInherit = DoNotInherit())
+		{
+		}
+
+	public:
+		virtual ~ILogContextImpl()
+		{
+		}
+
+		virtual const char* getFormattedMessage() = 0;
+		virtual unsigned getFlags() = 0;
+		virtual unsigned getFieldCount() = 0;
+		virtual const char* getFieldKey(unsigned index) = 0;
+		virtual const char* getFieldValue(unsigned index) = 0;
+	};
+
+	template <typename Name, typename StatusType, typename Base>
+	class ILogContextBuilderBaseImpl : public Base
+	{
+	public:
+		typedef ILogContextBuilder Declaration;
+
+		ILogContextBuilderBaseImpl(DoNotInherit = DoNotInherit())
+		{
+			static struct VTableImpl : Base::VTable
+			{
+				VTableImpl()
+				{
+					this->version = Base::VERSION;
+					this->dispose = &Name::cloopdisposeDispatcher;
+					this->setFormattedMessage = &Name::cloopsetFormattedMessageDispatcher;
+					this->setFlags = &Name::cloopsetFlagsDispatcher;
+					this->addField = &Name::cloopaddFieldDispatcher;
+					this->clearFields = &Name::cloopclearFieldsDispatcher;
+					this->getContext = &Name::cloopgetContextDispatcher;
+				}
+			} vTable;
+
+			this->cloopVTable = &vTable;
+		}
+
+		static void CLOOP_CARG cloopsetFormattedMessageDispatcher(ILogContextBuilder* self, IStatus* status, const char* formattedMessage) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				static_cast<Name*>(self)->Name::setFormattedMessage(&status2, formattedMessage);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+			}
+		}
+
+		static void CLOOP_CARG cloopsetFlagsDispatcher(ILogContextBuilder* self, IStatus* status, unsigned flags) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				static_cast<Name*>(self)->Name::setFlags(&status2, flags);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+			}
+		}
+
+		static void CLOOP_CARG cloopaddFieldDispatcher(ILogContextBuilder* self, IStatus* status, const char* key, const char* value) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				static_cast<Name*>(self)->Name::addField(&status2, key, value);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+			}
+		}
+
+		static void CLOOP_CARG cloopclearFieldsDispatcher(ILogContextBuilder* self, IStatus* status) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				static_cast<Name*>(self)->Name::clearFields(&status2);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+			}
+		}
+
+		static ILogContext* CLOOP_CARG cloopgetContextDispatcher(ILogContextBuilder* self, IStatus* status) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				return static_cast<Name*>(self)->Name::getContext(&status2);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+				return static_cast<ILogContext*>(0);
+			}
+		}
+
+		static void CLOOP_CARG cloopdisposeDispatcher(IDisposable* self) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				static_cast<Name*>(self)->Name::dispose();
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+			}
+		}
+	};
+
+	template <typename Name, typename StatusType, typename Base = IDisposableImpl<Name, StatusType, Inherit<IVersionedImpl<Name, StatusType, Inherit<ILogContextBuilder> > > > >
+	class ILogContextBuilderImpl : public ILogContextBuilderBaseImpl<Name, StatusType, Base>
+	{
+	protected:
+		ILogContextBuilderImpl(DoNotInherit = DoNotInherit())
+		{
+		}
+
+	public:
+		virtual ~ILogContextBuilderImpl()
+		{
+		}
+
+		virtual void setFormattedMessage(StatusType* status, const char* formattedMessage) = 0;
+		virtual void setFlags(StatusType* status, unsigned flags) = 0;
+		virtual void addField(StatusType* status, const char* key, const char* value) = 0;
+		virtual void clearFields(StatusType* status) = 0;
+		virtual ILogContext* getContext(StatusType* status) = 0;
+	};
+
+	template <typename Name, typename StatusType, typename Base>
+	class ILoggerPluginBaseImpl : public Base
+	{
+	public:
+		typedef ILoggerPlugin Declaration;
+
+		ILoggerPluginBaseImpl(DoNotInherit = DoNotInherit())
+		{
+			static struct VTableImpl : Base::VTable
+			{
+				VTableImpl()
+				{
+					this->version = Base::VERSION;
+					this->addRef = &Name::cloopaddRefDispatcher;
+					this->release = &Name::cloopreleaseDispatcher;
+					this->setOwner = &Name::cloopsetOwnerDispatcher;
+					this->getOwner = &Name::cloopgetOwnerDispatcher;
+					this->log = &Name::clooplogDispatcher;
+				}
+			} vTable;
+
+			this->cloopVTable = &vTable;
+		}
+
+		static void CLOOP_CARG clooplogDispatcher(ILoggerPlugin* self, IStatus* status, ILogContext* context) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				static_cast<Name*>(self)->Name::log(&status2, context);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+			}
+		}
+
+		static void CLOOP_CARG cloopsetOwnerDispatcher(IPluginBase* self, IReferenceCounted* r) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				static_cast<Name*>(self)->Name::setOwner(r);
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+			}
+		}
+
+		static IReferenceCounted* CLOOP_CARG cloopgetOwnerDispatcher(IPluginBase* self) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				return static_cast<Name*>(self)->Name::getOwner();
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+				return static_cast<IReferenceCounted*>(0);
+			}
+		}
+
+		static void CLOOP_CARG cloopaddRefDispatcher(IReferenceCounted* self) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				static_cast<Name*>(self)->Name::addRef();
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+			}
+		}
+
+		static int CLOOP_CARG cloopreleaseDispatcher(IReferenceCounted* self) CLOOP_NOEXCEPT
+		{
+			try
+			{
+				return static_cast<Name*>(self)->Name::release();
+			}
+			catch (...)
+			{
+				StatusType::catchException(0);
+				return static_cast<int>(0);
+			}
+		}
+	};
+
+	template <typename Name, typename StatusType, typename Base = IPluginBaseImpl<Name, StatusType, Inherit<IReferenceCountedImpl<Name, StatusType, Inherit<IVersionedImpl<Name, StatusType, Inherit<ILoggerPlugin> > > > > > >
+	class ILoggerPluginImpl : public ILoggerPluginBaseImpl<Name, StatusType, Base>
+	{
+	protected:
+		ILoggerPluginImpl(DoNotInherit = DoNotInherit())
+		{
+		}
+
+	public:
+		virtual ~ILoggerPluginImpl()
+		{
+		}
+
+		virtual void log(StatusType* status, ILogContext* context) = 0;
 	};
 
 	template <typename Name, typename StatusType, typename Base>

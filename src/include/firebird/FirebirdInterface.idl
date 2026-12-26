@@ -104,6 +104,11 @@ interface Master : Versioned
 	Util getUtilInterface();
 	ConfigManager getConfigManager();
 	boolean getProcessExiting();
+
+version:	// 5.0 => 6.0 Alpha1
+	// Delivers the message to the logger plugins, falling back to the default log (firebird.log).
+	// The message needs to stay valid only during the call.
+	void log(Status status, LogContext context);
 }
 
 
@@ -251,7 +256,8 @@ interface PluginManager : Versioned
 	const uint TYPE_KEY_HOLDER = 10;
 	const uint TYPE_REPLICATOR = 11;
 	const uint TYPE_PROFILER = 12;
-	const uint TYPE_COUNT = 13;	// keep in sync
+	const uint TYPE_LOGGER = 13;
+	const uint TYPE_COUNT = 14;	// keep in sync
 	//// TYPE_COUNT is not count. And these constants starts from 1, different than DIR_* ones.
 
 	// Main function called by plugin modules in firebird_plugin()
@@ -1292,6 +1298,7 @@ version:	// 5.0 => 6.0 Alpha1
 		uint stmtLength, const string creatDBstatement, uint dialect,
 		uint dpbLength, const uchar* dpb,
 		boolean* stmtIsCreateDb);
+	LogContextBuilder getLogContextBuilder(Status status);
 }
 
 interface OffsetsCallback : Versioned
@@ -1875,6 +1882,45 @@ interface ReplicatedSession : PluginBase
 
 version:	// 5.0 => 6.0 Alpha1
 	void setSequence2(Status status, const string schemaName, const string genName, int64 value);
+}
+
+interface LogContext : Versioned
+{
+	const uint FLAG_FATAL = 0x1;	// the process is about to terminate
+
+	// Formatted message
+	const string getFormattedMessage();
+
+	// Combination of FLAG_* constants
+	uint getFlags();
+
+	// Key/value fields describing the context in which the message was logged
+	uint getFieldCount();
+
+	// Return nullptr if index is invalid
+	const string getFieldKey(uint index);
+
+	// Return nullptr if index is invalid
+	const string getFieldValue(uint index);
+}
+
+interface LogContextBuilder : Disposable
+{
+	void setFormattedMessage(Status status, const string formattedMessage);
+	void setFlags(Status status, uint flags);	// combination of LogContext::FLAG_*
+
+	// Key and value are copied. Fields with null key or value are ignored.
+	void addField(Status status, const string key, const string value);
+	void clearFields(Status status);
+
+	// The returned object is owned by the builder and valid until the builder is changed or disposed.
+	LogContext getContext(Status status);
+}
+
+interface LoggerPlugin : PluginBase
+{
+	// The message, and the strings returned by it, are valid only during the call
+	void log(Status status, LogContext context);
 }
 
 // Profiler interfaces

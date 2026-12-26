@@ -25,6 +25,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "../jrd/IntlManager.h"
 #include "../common/os/mod_loader.h"
 #include "../common/intlobj_new.h"
@@ -522,7 +523,7 @@ bool IntlManager::initialize()
 								string err_msg;
 								err_msg.printf("INTL module '%s' is of incompatible version number %d",
 									filename.c_str(), version);
-								gds__log(err_msg.c_str());
+								Logger::log("%s", err_msg.c_str());
 								ok = false;
 								// Shouldn't mod be deleted here? It looks like a leak.
 							}
@@ -831,7 +832,7 @@ bool IntlManager::registerCharSetCollation(const QualifiedMetaString& charSetNam
 
 	if (charSetCollations->get({charSetName, collationName}, conflict))
 	{
-		gds__log((string("INTL plugin conflict: ") + charSetName.toQuotedString() + ":" + collationName +
+		Logger::log("%s", (string("INTL plugin conflict: ") + charSetName.toQuotedString() + ":" + collationName +
 			" defined in " + (conflict.moduleName.isEmpty() ? "<builtin>" : conflict.moduleName.c_str()) +
 			" and " + filename.c_str()).c_str());
 		return false;
@@ -854,14 +855,14 @@ bool IntlManager::validateCharSet(const QualifiedMetaString& charSetName, charse
 	{
 		valid = false;
 		s.printf("%s. Only ASCII-based character sets are supported yet.", unsupportedMsg.c_str());
-		gds__log(s.c_str());
+		Logger::log("%s", s.c_str());
 	}
 
 	if (cs->charset_min_bytes_per_char != 1)
 	{
 		valid = false;
 		s.printf("%s. Wide character sets are not supported yet.", unsupportedMsg.c_str());
-		gds__log(s.c_str());
+		Logger::log("%s", s.c_str());
 	}
 
 	/***
@@ -870,14 +871,14 @@ bool IntlManager::validateCharSet(const QualifiedMetaString& charSetName, charse
 		valid = false;
 		s.printf("%s. Only ASCII space is supported in charset_space_character yet.",
 			unsupportedMsg.c_str());
-		gds__log(s.c_str());
+		Logger::log("%s", s.c_str());
 	}
 	***/
 	if (cs->charset_space_length != 1)
 	{
 		valid = false;
 		s.printf("%s. Wide space is not supported yet.", unsupportedMsg.c_str());
-		gds__log(s.c_str());
+		Logger::log("%s", s.c_str());
 	}
 
 	return valid;

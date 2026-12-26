@@ -35,6 +35,7 @@
  */
 
 #include "firebird.h"
+#include "Logger.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -546,7 +547,7 @@ void iscLogStatus(const TEXT* text, const ISC_STATUS* status_vector)
 			buffer += temp;
 		}
 
-		gds__log("%s", buffer.c_str());
+		Firebird::Logger::log("%s", buffer.c_str());
 	}
 	catch (const Firebird::Exception&)
 	{} // no-op

@@ -667,6 +667,12 @@ const char* Config::getPlugins(unsigned int type) const
 			aKey = key;
 			break;
 		}
+		case IPluginManager::TYPE_LOGGER:
+		{
+			DECLARE_GLOBAL_KEY(KEY_PLUG_LOGGER);
+			aKey = key;
+			break;
+		}
 		case IPluginManager::TYPE_PROFILER:
 		{
 			DECLARE_PER_DB_KEY(KEY_PLUG_PROFILER);
