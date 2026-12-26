@@ -27,6 +27,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include "../common/classes/Hash.h"
 #include "../jrd/jrd.h"
@@ -907,7 +908,7 @@ static void bug_lck(const TEXT* string)
  **************************************/
 	TEXT s[BUFFER_TINY];
 	snprintf(s, sizeof(s), "Fatal lock interface error: %s", string);
-	gds__log(s);
+	Logger::log("%s", s);
 	ERR_post(Arg::Gds(isc_db_corrupt) << Arg::Str(string));
 }
 
@@ -1509,7 +1510,7 @@ Lock::~Lock()
 	if (lck_attachment || lck_next || lck_prior)
 	{
 #ifdef DEBUG_LCK_LIST
-		gds__log("DEBUG_LCK_LIST: Lock::~Lock(): this 0x%p, attachment 0x%p, lck_type %d, lck_next 0x%p, lck_prior 0x%p",
+		Logger::log("DEBUG_LCK_LIST: Lock::~Lock(): this 0x%p, attachment 0x%p, lck_type %d, lck_next 0x%p, lck_prior 0x%p",
 			this, lck_attachment ? lck_attachment->getHandle() : NULL,
 			(int) lck_type, lck_next, lck_prior);
 #endif

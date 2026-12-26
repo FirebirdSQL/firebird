@@ -55,6 +55,7 @@
 #include "iberror.h"
 #include "../yvalve/gds_proto.h"
 #include "../common/isc_proto.h"
+#include "../common/Logger.h"
 #include "../common/os/isc_i_proto.h"
 #include "../common/os/os_utils.h"
 #include "../common/os/mac_utils.h"
@@ -933,7 +934,7 @@ ULONG ISC_exception_post(ULONG sig_num, const TEXT* err_msg, ISC_STATUS& /*isc_e
 
 	if (err_msg)
 	{
-		gds__log(log_msg);
+		Logger::logFatal("%s", log_msg);
 	}
 
 	gds__free(log_msg);
@@ -1100,7 +1101,7 @@ ULONG ISC_exception_post(ULONG except_code, const TEXT* err_msg, ISC_STATUS& isc
 
 	if (is_critical)
 	{
-		gds__log(log_msg);
+		Logger::logFatal("%s", log_msg);
 	}
 
 	gds__free(log_msg);

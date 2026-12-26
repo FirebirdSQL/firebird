@@ -27,6 +27,7 @@
  */
 
 #include "firebird.h"
+#include "../../common/Logger.h"
 
 #include "../../jrd/trace/TraceManager.h"
 #include "../../jrd/trace/TraceObjects.h"
@@ -55,7 +56,7 @@ bool TraceManager::check_result(ITracePlugin* plugin, const char* module, const 
 
 	if (!plugin)
 	{
-		gds__log("Trace plugin %s returned error on call %s, "
+		Logger::log("Trace plugin %s returned error on call %s, "
 			"did not create plugin and provided no additional details on reasons of failure",
 			module, function);
 		return false;
@@ -65,12 +66,12 @@ bool TraceManager::check_result(ITracePlugin* plugin, const char* module, const 
 
 	if (!errorStr)
 	{
-		gds__log("Trace plugin %s returned error on call %s, "
+		Logger::log("Trace plugin %s returned error on call %s, "
 			"but provided no additional details on reasons of failure", module, function);
 		return false;
 	}
 
-	gds__log("Trace plugin %s returned error on call %s.\n\tError details: %s",
+	Logger::log("Trace plugin %s returned error on call %s.\n\tError details: %s",
 		module, function, errorStr);
 	return false;
 }

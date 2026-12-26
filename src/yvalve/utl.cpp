@@ -1245,6 +1245,158 @@ IXpbBuilder* UtilInterface::getXpbBuilder(CheckStatusWrapper* status,
 	}
 }
 
+class LogContextBuilder final :
+	public DisposeIface<ILogContextBuilderImpl<LogContextBuilder, CheckStatusWrapper> >
+{
+public:
+	LogContextBuilder()
+		: formattedMessage(getPool()),
+		  fields(getPool()),
+		  keyPointers(getPool()),
+		  valuePointers(getPool())
+	{
+	}
+
+public:
+	void setFormattedMessage(CheckStatusWrapper* status, const char* value) override
+	{
+		try
+		{
+			formattedMessage = value ? value : "";
+		}
+		catch (const Exception& ex)
+		{
+			ex.stuffException(status);
+		}
+	}
+
+	void setFlags(CheckStatusWrapper* /*status*/, unsigned value) override
+	{
+		flags = value;
+	}
+
+	void addField(CheckStatusWrapper* status, const char* key, const char* value) override
+	{
+		if (!key || !value)
+			return;
+
+		try
+		{
+			// Key and value are added together, so a failure can't leave one without the other.
+			fields.add(Field(getPool(), key, value));
+		}
+		catch (const Exception& ex)
+		{
+			ex.stuffException(status);
+		}
+	}
+
+	void clearFields(CheckStatusWrapper* status) override
+	{
+		fields.clear();
+	}
+
+	ILogContext* getContext(CheckStatusWrapper* status) override
+	{
+		try
+		{
+			keyPointers.clear();
+			valuePointers.clear();
+
+			for (const auto& field : fields)
+			{
+				keyPointers.add(field.key.c_str());
+				valuePointers.add(field.value.c_str());
+			}
+
+			return &context;
+		}
+		catch (const Exception& ex)
+		{
+			ex.stuffException(status);
+			return nullptr;
+		}
+	}
+
+private:
+	class Context final : public AutoIface<ILogContextImpl<Context, CheckStatusWrapper> >
+	{
+	public:
+		explicit Context(LogContextBuilder& aOwner)
+			: owner(aOwner)
+		{
+		}
+
+	public:
+		const char* getFormattedMessage() override
+		{
+			return owner.formattedMessage.c_str();
+		}
+
+		unsigned getFlags() override
+		{
+			return owner.flags;
+		}
+
+		unsigned getFieldCount() override
+		{
+			return owner.keyPointers.getCount();
+		}
+
+		const char* getFieldKey(unsigned index) override
+		{
+			return index < owner.keyPointers.getCount() ? owner.keyPointers[index] : nullptr;
+		}
+
+		const char* getFieldValue(unsigned index) override
+		{
+			return index < owner.valuePointers.getCount() ? owner.valuePointers[index] : nullptr;
+		}
+
+	private:
+		LogContextBuilder& owner;
+	};
+
+	struct Field
+	{
+		Field(MemoryPool& p, const char* aKey, const char* aValue)
+			: key(p, aKey),
+			  value(p, aValue)
+		{
+		}
+
+		Field(MemoryPool& p, const Field& other)
+			: key(p, other.key),
+			  value(p, other.value)
+		{
+		}
+
+		string key;
+		string value;
+	};
+
+private:
+	string formattedMessage;
+	unsigned flags = 0;
+	ObjectsArray<Field> fields;
+	HalfStaticArray<const char*, 16> keyPointers;
+	HalfStaticArray<const char*, 16> valuePointers;
+	Context context{*this};
+};
+
+ILogContextBuilder* UtilInterface::getLogContextBuilder(CheckStatusWrapper* status)
+{
+	try
+	{
+		return FB_NEW LogContextBuilder();
+	}
+	catch (const Exception& ex)
+	{
+		ex.stuffException(status);
+		return nullptr;
+	}
+}
+
 class DecFloat16 final : public AutoIface<IDecFloat16Impl<DecFloat16, CheckStatusWrapper> >
 {
 public:

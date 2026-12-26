@@ -56,6 +56,9 @@ public:
 	static void waitForType(unsigned int typeThatMustGoAway);
 	static void threadDetach();
 	static void deleteDelayed();
+
+	// Is the current thread inside the plugin manager, possibly with its locks taken?
+	static bool isActive() noexcept;
 };
 
 }	// namespace Firebird

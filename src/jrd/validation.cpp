@@ -540,6 +540,7 @@ VI. ADDITIONAL NOTES
 */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "memory_routines.h"
 #include <stdio.h>
 #include <stdarg.h>
@@ -1047,7 +1048,7 @@ bool Validation::run(thread_db* tdbb, USHORT flags)
 
 		ThreadSweepGuard sweepGuard(tdbb);
 
-		gds__log("Database: %s\n\tValidation started", fileName.c_str());
+		Logger::log("Database: %s\n\tValidation started", fileName.c_str());
 
 		walk_database();
 		if (vdr_errors || vdr_warns)
@@ -1066,7 +1067,7 @@ bool Validation::run(thread_db* tdbb, USHORT flags)
 
 		cleanup();
 
-		gds__log("Database: %s\n\tValidation finished: %d errors, %d warnings, %d fixed",
+		Logger::log("Database: %s\n\tValidation finished: %d errors, %d warnings, %d fixed",
 			fileName.c_str(), vdr_errors, vdr_warns, vdr_fixed);
 	}	// try
 	catch (const Firebird::Exception& ex)
@@ -1183,11 +1184,11 @@ Validation::RTN Validation::corrupt(int err_code, const jrd_rel* relation, ...)
 
 	if (relation)
 	{
-		gds__log("Database: %s\n\t%s in table %s (%d)",
+		Logger::log("Database: %s\n\t%s in table %s (%d)",
 			fn, s.c_str(), relation->getName().toQuotedString().c_str(), relation->getId());
 	}
 	else
-		gds__log("Database: %s\n\t%s", fn, s.c_str());
+		Logger::log("Database: %s\n\t%s", fn, s.c_str());
 
 	s.append("\n");
 	output(s.c_str());
@@ -3272,11 +3273,11 @@ Validation::RTN Validation::walk_relation(jrd_rel* relation)
 		{
 			if (relation->getName().hasData())
 			{
-				gds__log("bugcheck during scan of table %d (%s)",
+				Logger::log("bugcheck during scan of table %d (%s)",
 					relation->getId(), relation->getName().toQuotedString().c_str());
 			}
 			else
-				gds__log("bugcheck during scan of table %d", relation->getId());
+				Logger::log("bugcheck during scan of table %d", relation->getId());
 		}
 #ifdef DEBUG_VAL_VERBOSE
 		if (VAL_debug_level)

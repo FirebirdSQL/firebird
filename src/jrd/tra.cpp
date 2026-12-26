@@ -26,6 +26,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <string.h>
 #include "../jrd/jrd.h"
 #include "../jrd/tra.h"
@@ -2470,9 +2471,11 @@ void jrd_tra::tra_abort(const char* reason)
 	string buff;
 	buff.printf("Failure working with transactions list: %s", reason);
 	Syslog::Record(Syslog::Error, buff.c_str());
-	gds__log(buff.c_str());
 #ifdef DEV_BUILD
+	Logger::logFatal("%s", buff.c_str());
 	abort();
+#else
+	Logger::log("%s", buff.c_str());
 #endif
 }
 
@@ -4388,7 +4391,7 @@ TraceSweepEvent::TraceSweepEvent(thread_db* tdbb)
 
 	Attachment* att = m_tdbb->getAttachment();
 
-	gds__log("Sweep is started by %s\n"
+	Logger::log("Sweep is started by %s\n"
 		"\tDatabase \"%s\" \n"
 		"\tOIT %" SQUADFORMAT", OAT %" SQUADFORMAT", OST %" SQUADFORMAT", Next %" SQUADFORMAT,
 		att->getUserName("<Unknown user>").c_str(),
@@ -4473,7 +4476,7 @@ void TraceSweepEvent::report(ntrace_process_state_t state)
 	{
 		const SINT64 timeMs = finiTime * 1000 / fb_utils::query_performance_frequency();
 
-		gds__log("Sweep is finished\n"
+		Logger::log("Sweep is finished\n"
 			"\tDatabase \"%s\" \n"
 			"\t%i workers, time %" SLONGFORMAT ".%03d sec \n"
 			"\tOIT %" SQUADFORMAT", OAT %" SQUADFORMAT", OST %" SQUADFORMAT", Next %" SQUADFORMAT,

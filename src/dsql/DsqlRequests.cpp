@@ -20,6 +20,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "../dsql/DsqlRequests.h"
 #include "../dsql/dsql.h"
 #include "../dsql/DsqlBatch.h"
@@ -774,7 +775,7 @@ void DsqlDmlRequest::executeReceiveWithRestarts(thread_db* tdbb, jrd_tra** traHa
 		numTries++;
 		if (numTries >= MAX_RESTARTS)
 		{
-			gds__log("Update conflict: unable to get a stable set of rows in the source tables\n"
+			Logger::log("Update conflict: unable to get a stable set of rows in the source tables\n"
 				"\tafter %d attempts of restart.\n"
 				"\tQuery:\n%s\n", numTries, request->getStatement()->sqlText->c_str() );
 		}

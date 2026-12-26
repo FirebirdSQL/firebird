@@ -26,6 +26,7 @@
  */
 
 #include "firebird.h"
+#include "../../common/Logger.h"
 
 #include <vector>
 #include "../../common/classes/TempFile.h"
@@ -257,7 +258,7 @@ void ConfigStorage::checkAudit()
 		}
 		else
 		{
-			gds__log("Audit configuration file \"%s\" is empty", configFileName.c_str());
+			Logger::log("Audit configuration file \"%s\" is empty", configFileName.c_str());
 			return;
 		}
 

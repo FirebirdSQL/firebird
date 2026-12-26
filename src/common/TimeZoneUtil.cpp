@@ -25,6 +25,7 @@
  */
 
 #include "firebird.h"
+#include "Logger.h"
 #include "../common/TimeZoneUtil.h"
 #include "../common/TimeZones.h"
 #include "../common/StatusHolder.h"
@@ -430,7 +431,7 @@ namespace
 
 							if (count < FB_NELEM(BUILTIN_TIME_ZONE_LIST))
 							{
-								gds__log("tzdata ids.dat file is older than builtin time zone list.");
+								Logger::log("tzdata ids.dat file is older than builtin time zone list.");
 								return false;
 							}
 							else if (count == FB_NELEM(BUILTIN_TIME_ZONE_LIST) &&
@@ -463,7 +464,7 @@ namespace
 				}
 			}
 
-			gds__log("tzdata ids.dat file is corrupted.");
+			Logger::log("tzdata ids.dat file is corrupted.");
 
 			timeZoneList.clear();
 
@@ -549,7 +550,7 @@ USHORT TimeZoneUtil::getSystemTimeZone()
 		}
 		else
 		{
-			gds__log("ICU error (%d) retrieving the system time zone. Falling back to displacement.",
+			Logger::log("ICU error (%d) retrieving the system time zone. Falling back to displacement.",
 				int(icuErrorCode));
 		}
 	}
@@ -578,7 +579,7 @@ USHORT TimeZoneUtil::getSystemTimeZone()
 		}
 		catch (status_exception&)
 		{
-			gds__log("Invalid time zone (%s). Falling back to displacement.", str);
+			Logger::log("Invalid time zone (%s). Falling back to displacement.", str);
 		}
 	}
 
@@ -588,7 +589,7 @@ USHORT TimeZoneUtil::getSystemTimeZone()
 
 	if (!icuCalendar)
 	{
-		gds__log("ICU's ucal_open error opening the default calendar.");
+		Logger::log("ICU's ucal_open error opening the default calendar.");
 		cachedError = true;
 		return cachedTimeZoneId;	// GMT
 	}
@@ -606,7 +607,7 @@ USHORT TimeZoneUtil::getSystemTimeZone()
 		cachedTimeZoneId = makeFromOffset(sign, tzh, tzm);
 	}
 	else
-		gds__log("Cannot retrieve the system time zone: %d.", int(icuErrorCode));
+		Logger::log("Cannot retrieve the system time zone: %d.", int(icuErrorCode));
 
 	cachedError = true;
 

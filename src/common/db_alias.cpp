@@ -21,6 +21,7 @@
  */
 
 #include "firebird.h"
+#include "Logger.h"
 #include "../common/classes/init.h"
 #include "../common/config/config.h"
 #include "../common/config/config_file.h"
@@ -280,14 +281,14 @@ namespace
 				PathName file(par->value.ToPathName());
 				if (file.empty())
 				{
-					gds__log("Alias %s has no value, ignored", par->name.c_str());
+					Logger::log("Alias %s has no value, ignored", par->name.c_str());
 					continue;
 				}
 
 				PathUtils::fixupSeparators(file);
 				if (PathUtils::isRelative(file) && !ISC_check_if_remote(file, false))
 				{
-					gds__log("Value %s configured for alias %s "
+					Logger::log("Value %s configured for alias %s "
 						"is not a fully qualified path name nor remote server reference, ignored",
 								file.c_str(), par->name.c_str());
 					continue;
@@ -501,7 +502,7 @@ bool expandDatabaseName(Firebird::PathName alias,
 	}
 	catch (const fatal_exception& ex)
 	{
-		gds__log("File databases.conf contains bad data: %s", ex.what());
+		Logger::log("File databases.conf contains bad data: %s", ex.what());
 		Arg::Gds(isc_server_misconfigured).raise();
 	}
 

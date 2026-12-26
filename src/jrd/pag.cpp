@@ -57,6 +57,7 @@
 
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -2007,7 +2008,7 @@ ULONG PageSpace::extend(thread_db* tdbb, const ULONG pageNum, bool forceSize)
 			}
 			else
 			{
-				gds__log("Error extending file \"%s\" by %lu page(s).\nCurrently allocated %lu pages, requested page number %lu",
+				Logger::log("Error extending file \"%s\" by %lu page(s).\nCurrently allocated %lu pages, requested page number %lu",
 					file->fil_string, extPages, maxPageNumber, pageNum);
 				return 0;
 			}

@@ -114,6 +114,9 @@ type
 	IReplicatedRecord = class;
 	IReplicatedTransaction = class;
 	IReplicatedSession = class;
+	ILogContext = class;
+	ILogContextBuilder = class;
+	ILoggerPlugin = class;
 	IProfilerPlugin = class;
 	IProfilerSession = class;
 	IProfilerStats = class;
@@ -238,6 +241,7 @@ type
 	IMaster_getUtilInterfacePtr = function(this: IMaster): IUtil; cdecl;
 	IMaster_getConfigManagerPtr = function(this: IMaster): IConfigManager; cdecl;
 	IMaster_getProcessExitingPtr = function(this: IMaster): Boolean; cdecl;
+	IMaster_logPtr = procedure(this: IMaster; status: IStatus; context: ILogContext); cdecl;
 	IPluginBase_setOwnerPtr = procedure(this: IPluginBase; r: IReferenceCounted); cdecl;
 	IPluginBase_getOwnerPtr = function(this: IPluginBase): IReferenceCounted; cdecl;
 	IPluginSet_getNamePtr = function(this: IPluginSet): PAnsiChar; cdecl;
@@ -584,6 +588,7 @@ type
 	IUtil_decodeTimeStampTzExPtr = procedure(this: IUtil; status: IStatus; timeStampTz: ISC_TIMESTAMP_TZ_EXPtr; year: CardinalPtr; month: CardinalPtr; day: CardinalPtr; hours: CardinalPtr; minutes: CardinalPtr; seconds: CardinalPtr; fractions: CardinalPtr; timeZoneBufferLength: Cardinal; timeZoneBuffer: PAnsiChar); cdecl;
 	IUtil_convertPtr = procedure(this: IUtil; status: IStatus; sourceType: Cardinal; sourceScale: Cardinal; sourceLength: Cardinal; source: Pointer; targetType: Cardinal; targetScale: Cardinal; targetLength: Cardinal; target: Pointer); cdecl;
 	IUtil_executeCreateDatabase2Ptr = function(this: IUtil; status: IStatus; stmtLength: Cardinal; creatDBstatement: PAnsiChar; dialect: Cardinal; dpbLength: Cardinal; dpb: BytePtr; stmtIsCreateDb: BooleanPtr): IAttachment; cdecl;
+	IUtil_getLogContextBuilderPtr = function(this: IUtil; status: IStatus): ILogContextBuilder; cdecl;
 	IOffsetsCallback_setOffsetPtr = procedure(this: IOffsetsCallback; status: IStatus; index: Cardinal; offset: Cardinal; nullOffset: Cardinal); cdecl;
 	IXpbBuilder_clearPtr = procedure(this: IXpbBuilder; status: IStatus); cdecl;
 	IXpbBuilder_removeCurrentPtr = procedure(this: IXpbBuilder; status: IStatus); cdecl;
@@ -773,6 +778,17 @@ type
 	IReplicatedSession_cleanupTransactionPtr = procedure(this: IReplicatedSession; status: IStatus; number: Int64); cdecl;
 	IReplicatedSession_deprecatedSetSequencePtr = procedure(this: IReplicatedSession; status: IStatus; name: PAnsiChar; value: Int64); cdecl;
 	IReplicatedSession_setSequence2Ptr = procedure(this: IReplicatedSession; status: IStatus; schemaName: PAnsiChar; genName: PAnsiChar; value: Int64); cdecl;
+	ILogContext_getFormattedMessagePtr = function(this: ILogContext): PAnsiChar; cdecl;
+	ILogContext_getFlagsPtr = function(this: ILogContext): Cardinal; cdecl;
+	ILogContext_getFieldCountPtr = function(this: ILogContext): Cardinal; cdecl;
+	ILogContext_getFieldKeyPtr = function(this: ILogContext; index: Cardinal): PAnsiChar; cdecl;
+	ILogContext_getFieldValuePtr = function(this: ILogContext; index: Cardinal): PAnsiChar; cdecl;
+	ILogContextBuilder_setFormattedMessagePtr = procedure(this: ILogContextBuilder; status: IStatus; formattedMessage: PAnsiChar); cdecl;
+	ILogContextBuilder_setFlagsPtr = procedure(this: ILogContextBuilder; status: IStatus; flags: Cardinal); cdecl;
+	ILogContextBuilder_addFieldPtr = procedure(this: ILogContextBuilder; status: IStatus; key: PAnsiChar; value: PAnsiChar); cdecl;
+	ILogContextBuilder_clearFieldsPtr = procedure(this: ILogContextBuilder; status: IStatus); cdecl;
+	ILogContextBuilder_getContextPtr = function(this: ILogContextBuilder; status: IStatus): ILogContext; cdecl;
+	ILoggerPlugin_logPtr = procedure(this: ILoggerPlugin; status: IStatus; context: ILogContext); cdecl;
 	IProfilerPlugin_initPtr = procedure(this: IProfilerPlugin; status: IStatus; attachment: IAttachment; ticksFrequency: QWord); cdecl;
 	IProfilerPlugin_startSessionPtr = function(this: IProfilerPlugin; status: IStatus; description: PAnsiChar; options: PAnsiChar; timestamp: ISC_TIMESTAMP_TZ): IProfilerSession; cdecl;
 	IProfilerPlugin_flushPtr = procedure(this: IProfilerPlugin; status: IStatus); cdecl;
@@ -917,10 +933,11 @@ type
 		getUtilInterface: IMaster_getUtilInterfacePtr;
 		getConfigManager: IMaster_getConfigManagerPtr;
 		getProcessExiting: IMaster_getProcessExitingPtr;
+		log: IMaster_logPtr;
 	end;
 
 	IMaster = class(IVersioned)
-		const VERSION = 2;
+		const VERSION = 3;
 
 		function getStatus(): IStatus;
 		function getDispatcher(): IProvider;
@@ -934,6 +951,7 @@ type
 		function getUtilInterface(): IUtil;
 		function getConfigManager(): IConfigManager;
 		function getProcessExiting(): Boolean;
+		procedure log(status: IStatus; context: ILogContext);
 	end;
 
 	IMasterImpl = class(IMaster)
@@ -951,6 +969,7 @@ type
 		function getUtilInterface(): IUtil; virtual; abstract;
 		function getConfigManager(): IConfigManager; virtual; abstract;
 		function getProcessExiting(): Boolean; virtual; abstract;
+		procedure log(status: IStatus; context: ILogContext); virtual; abstract;
 	end;
 
 	PluginBaseVTable = class(ReferenceCountedVTable)
@@ -1173,7 +1192,8 @@ type
 		const TYPE_KEY_HOLDER = Cardinal(10);
 		const TYPE_REPLICATOR = Cardinal(11);
 		const TYPE_PROFILER = Cardinal(12);
-		const TYPE_COUNT = Cardinal(13);
+		const TYPE_LOGGER = Cardinal(13);
+		const TYPE_COUNT = Cardinal(14);
 
 		procedure registerPluginFactory(pluginType: Cardinal; defaultName: PAnsiChar; factory: IPluginFactory);
 		procedure registerModule(cleanup: IPluginModule);
@@ -2897,6 +2917,7 @@ type
 		decodeTimeStampTzEx: IUtil_decodeTimeStampTzExPtr;
 		convert: IUtil_convertPtr;
 		executeCreateDatabase2: IUtil_executeCreateDatabase2Ptr;
+		getLogContextBuilder: IUtil_getLogContextBuilderPtr;
 	end;
 
 	IUtil = class(IVersioned)
@@ -2926,6 +2947,7 @@ type
 		procedure decodeTimeStampTzEx(status: IStatus; timeStampTz: ISC_TIMESTAMP_TZ_EXPtr; year: CardinalPtr; month: CardinalPtr; day: CardinalPtr; hours: CardinalPtr; minutes: CardinalPtr; seconds: CardinalPtr; fractions: CardinalPtr; timeZoneBufferLength: Cardinal; timeZoneBuffer: PAnsiChar);
 		procedure convert(status: IStatus; sourceType: Cardinal; sourceScale: Cardinal; sourceLength: Cardinal; source: Pointer; targetType: Cardinal; targetScale: Cardinal; targetLength: Cardinal; target: Pointer);
 		function executeCreateDatabase2(status: IStatus; stmtLength: Cardinal; creatDBstatement: PAnsiChar; dialect: Cardinal; dpbLength: Cardinal; dpb: BytePtr; stmtIsCreateDb: BooleanPtr): IAttachment;
+		function getLogContextBuilder(status: IStatus): ILogContextBuilder;
 	end;
 
 	IUtilImpl = class(IUtil)
@@ -2955,6 +2977,7 @@ type
 		procedure decodeTimeStampTzEx(status: IStatus; timeStampTz: ISC_TIMESTAMP_TZ_EXPtr; year: CardinalPtr; month: CardinalPtr; day: CardinalPtr; hours: CardinalPtr; minutes: CardinalPtr; seconds: CardinalPtr; fractions: CardinalPtr; timeZoneBufferLength: Cardinal; timeZoneBuffer: PAnsiChar); virtual; abstract;
 		procedure convert(status: IStatus; sourceType: Cardinal; sourceScale: Cardinal; sourceLength: Cardinal; source: Pointer; targetType: Cardinal; targetScale: Cardinal; targetLength: Cardinal; target: Pointer); virtual; abstract;
 		function executeCreateDatabase2(status: IStatus; stmtLength: Cardinal; creatDBstatement: PAnsiChar; dialect: Cardinal; dpbLength: Cardinal; dpb: BytePtr; stmtIsCreateDb: BooleanPtr): IAttachment; virtual; abstract;
+		function getLogContextBuilder(status: IStatus): ILogContextBuilder; virtual; abstract;
 	end;
 
 	OffsetsCallbackVTable = class(VersionedVTable)
@@ -4053,6 +4076,84 @@ type
 		procedure cleanupTransaction(status: IStatus; number: Int64); virtual; abstract;
 		procedure deprecatedSetSequence(status: IStatus; name: PAnsiChar; value: Int64); virtual; abstract;
 		procedure setSequence2(status: IStatus; schemaName: PAnsiChar; genName: PAnsiChar; value: Int64); virtual; abstract;
+	end;
+
+	LogContextVTable = class(VersionedVTable)
+		getFormattedMessage: ILogContext_getFormattedMessagePtr;
+		getFlags: ILogContext_getFlagsPtr;
+		getFieldCount: ILogContext_getFieldCountPtr;
+		getFieldKey: ILogContext_getFieldKeyPtr;
+		getFieldValue: ILogContext_getFieldValuePtr;
+	end;
+
+	ILogContext = class(IVersioned)
+		const VERSION = 2;
+		const FLAG_FATAL = Cardinal($1);
+
+		function getFormattedMessage(): PAnsiChar;
+		function getFlags(): Cardinal;
+		function getFieldCount(): Cardinal;
+		function getFieldKey(index: Cardinal): PAnsiChar;
+		function getFieldValue(index: Cardinal): PAnsiChar;
+	end;
+
+	ILogContextImpl = class(ILogContext)
+		constructor create;
+
+		function getFormattedMessage(): PAnsiChar; virtual; abstract;
+		function getFlags(): Cardinal; virtual; abstract;
+		function getFieldCount(): Cardinal; virtual; abstract;
+		function getFieldKey(index: Cardinal): PAnsiChar; virtual; abstract;
+		function getFieldValue(index: Cardinal): PAnsiChar; virtual; abstract;
+	end;
+
+	LogContextBuilderVTable = class(DisposableVTable)
+		setFormattedMessage: ILogContextBuilder_setFormattedMessagePtr;
+		setFlags: ILogContextBuilder_setFlagsPtr;
+		addField: ILogContextBuilder_addFieldPtr;
+		clearFields: ILogContextBuilder_clearFieldsPtr;
+		getContext: ILogContextBuilder_getContextPtr;
+	end;
+
+	ILogContextBuilder = class(IDisposable)
+		const VERSION = 3;
+
+		procedure setFormattedMessage(status: IStatus; formattedMessage: PAnsiChar);
+		procedure setFlags(status: IStatus; flags: Cardinal);
+		procedure addField(status: IStatus; key: PAnsiChar; value: PAnsiChar);
+		procedure clearFields(status: IStatus);
+		function getContext(status: IStatus): ILogContext;
+	end;
+
+	ILogContextBuilderImpl = class(ILogContextBuilder)
+		constructor create;
+
+		procedure dispose(); virtual; abstract;
+		procedure setFormattedMessage(status: IStatus; formattedMessage: PAnsiChar); virtual; abstract;
+		procedure setFlags(status: IStatus; flags: Cardinal); virtual; abstract;
+		procedure addField(status: IStatus; key: PAnsiChar; value: PAnsiChar); virtual; abstract;
+		procedure clearFields(status: IStatus); virtual; abstract;
+		function getContext(status: IStatus): ILogContext; virtual; abstract;
+	end;
+
+	LoggerPluginVTable = class(PluginBaseVTable)
+		log: ILoggerPlugin_logPtr;
+	end;
+
+	ILoggerPlugin = class(IPluginBase)
+		const VERSION = 4;
+
+		procedure log(status: IStatus; context: ILogContext);
+	end;
+
+	ILoggerPluginImpl = class(ILoggerPlugin)
+		constructor create;
+
+		procedure addRef(); virtual; abstract;
+		function release(): Integer; virtual; abstract;
+		procedure setOwner(r: IReferenceCounted); virtual; abstract;
+		function getOwner(): IReferenceCounted; virtual; abstract;
+		procedure log(status: IStatus; context: ILogContext); virtual; abstract;
 	end;
 
 	ProfilerPluginVTable = class(PluginBaseVTable)
@@ -6766,6 +6867,17 @@ begin
 	Result := MasterVTable(vTable).getProcessExiting(Self);
 end;
 
+procedure IMaster.log(status: IStatus; context: ILogContext);
+begin
+	if (vTable.version < 3) then begin
+		FbException.setVersionError(status, 'IMaster', vTable.version, 3);
+	end
+	else begin
+		MasterVTable(vTable).log(Self, status, context);
+	end;
+	FbException.checkException(status);
+end;
+
 procedure IPluginBase.setOwner(r: IReferenceCounted);
 begin
 	PluginBaseVTable(vTable).setOwner(Self, r);
@@ -9207,6 +9319,18 @@ begin
 	FbException.checkException(status);
 end;
 
+function IUtil.getLogContextBuilder(status: IStatus): ILogContextBuilder;
+begin
+	if (vTable.version < 6) then begin
+		FbException.setVersionError(status, 'IUtil', vTable.version, 6);
+		Result := nil;
+	end
+	else begin
+		Result := UtilVTable(vTable).getLogContextBuilder(Self, status);
+	end;
+	FbException.checkException(status);
+end;
+
 procedure IOffsetsCallback.setOffset(status: IStatus; index: Cardinal; offset: Cardinal; nullOffset: Cardinal);
 begin
 	OffsetsCallbackVTable(vTable).setOffset(Self, status, index, offset, nullOffset);
@@ -10366,6 +10490,67 @@ begin
 	FbException.checkException(status);
 end;
 
+function ILogContext.getFormattedMessage(): PAnsiChar;
+begin
+	Result := LogContextVTable(vTable).getFormattedMessage(Self);
+end;
+
+function ILogContext.getFlags(): Cardinal;
+begin
+	Result := LogContextVTable(vTable).getFlags(Self);
+end;
+
+function ILogContext.getFieldCount(): Cardinal;
+begin
+	Result := LogContextVTable(vTable).getFieldCount(Self);
+end;
+
+function ILogContext.getFieldKey(index: Cardinal): PAnsiChar;
+begin
+	Result := LogContextVTable(vTable).getFieldKey(Self, index);
+end;
+
+function ILogContext.getFieldValue(index: Cardinal): PAnsiChar;
+begin
+	Result := LogContextVTable(vTable).getFieldValue(Self, index);
+end;
+
+procedure ILogContextBuilder.setFormattedMessage(status: IStatus; formattedMessage: PAnsiChar);
+begin
+	LogContextBuilderVTable(vTable).setFormattedMessage(Self, status, formattedMessage);
+	FbException.checkException(status);
+end;
+
+procedure ILogContextBuilder.setFlags(status: IStatus; flags: Cardinal);
+begin
+	LogContextBuilderVTable(vTable).setFlags(Self, status, flags);
+	FbException.checkException(status);
+end;
+
+procedure ILogContextBuilder.addField(status: IStatus; key: PAnsiChar; value: PAnsiChar);
+begin
+	LogContextBuilderVTable(vTable).addField(Self, status, key, value);
+	FbException.checkException(status);
+end;
+
+procedure ILogContextBuilder.clearFields(status: IStatus);
+begin
+	LogContextBuilderVTable(vTable).clearFields(Self, status);
+	FbException.checkException(status);
+end;
+
+function ILogContextBuilder.getContext(status: IStatus): ILogContext;
+begin
+	Result := LogContextBuilderVTable(vTable).getContext(Self, status);
+	FbException.checkException(status);
+end;
+
+procedure ILoggerPlugin.log(status: IStatus; context: ILogContext);
+begin
+	LoggerPluginVTable(vTable).log(Self, status, context);
+	FbException.checkException(status);
+end;
+
 procedure IProfilerPlugin.init(status: IStatus; attachment: IAttachment; ticksFrequency: QWord);
 begin
 	ProfilerPluginVTable(vTable).init(Self, status, attachment, ticksFrequency);
@@ -10827,6 +11012,15 @@ begin
 		Result := IMasterImpl(this).getProcessExiting();
 	except
 		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+procedure IMasterImpl_logDispatcher(this: IMaster; status: IStatus; context: ILogContext); cdecl;
+begin
+	try
+		IMasterImpl(this).log(status, context);
+	except
+		on e: Exception do FbException.catchException(status, e);
 	end
 end;
 
@@ -15515,6 +15709,16 @@ begin
 	end
 end;
 
+function IUtilImpl_getLogContextBuilderDispatcher(this: IUtil; status: IStatus): ILogContextBuilder; cdecl;
+begin
+	Result := nil;
+	try
+		Result := IUtilImpl(this).getLogContextBuilder(status);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
 var
 	IUtilImpl_vTable: UtilVTable;
 
@@ -18019,6 +18223,182 @@ begin
 	vTable := IReplicatedSessionImpl_vTable;
 end;
 
+function ILogContextImpl_getFormattedMessageDispatcher(this: ILogContext): PAnsiChar; cdecl;
+begin
+	Result := nil;
+	try
+		Result := ILogContextImpl(this).getFormattedMessage();
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+function ILogContextImpl_getFlagsDispatcher(this: ILogContext): Cardinal; cdecl;
+begin
+	Result := 0;
+	try
+		Result := ILogContextImpl(this).getFlags();
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+function ILogContextImpl_getFieldCountDispatcher(this: ILogContext): Cardinal; cdecl;
+begin
+	Result := 0;
+	try
+		Result := ILogContextImpl(this).getFieldCount();
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+function ILogContextImpl_getFieldKeyDispatcher(this: ILogContext; index: Cardinal): PAnsiChar; cdecl;
+begin
+	Result := nil;
+	try
+		Result := ILogContextImpl(this).getFieldKey(index);
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+function ILogContextImpl_getFieldValueDispatcher(this: ILogContext; index: Cardinal): PAnsiChar; cdecl;
+begin
+	Result := nil;
+	try
+		Result := ILogContextImpl(this).getFieldValue(index);
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+var
+	ILogContextImpl_vTable: LogContextVTable;
+
+constructor ILogContextImpl.create;
+begin
+	vTable := ILogContextImpl_vTable;
+end;
+
+procedure ILogContextBuilderImpl_disposeDispatcher(this: ILogContextBuilder); cdecl;
+begin
+	try
+		ILogContextBuilderImpl(this).dispose();
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+procedure ILogContextBuilderImpl_setFormattedMessageDispatcher(this: ILogContextBuilder; status: IStatus; formattedMessage: PAnsiChar); cdecl;
+begin
+	try
+		ILogContextBuilderImpl(this).setFormattedMessage(status, formattedMessage);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
+procedure ILogContextBuilderImpl_setFlagsDispatcher(this: ILogContextBuilder; status: IStatus; flags: Cardinal); cdecl;
+begin
+	try
+		ILogContextBuilderImpl(this).setFlags(status, flags);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
+procedure ILogContextBuilderImpl_addFieldDispatcher(this: ILogContextBuilder; status: IStatus; key: PAnsiChar; value: PAnsiChar); cdecl;
+begin
+	try
+		ILogContextBuilderImpl(this).addField(status, key, value);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
+procedure ILogContextBuilderImpl_clearFieldsDispatcher(this: ILogContextBuilder; status: IStatus); cdecl;
+begin
+	try
+		ILogContextBuilderImpl(this).clearFields(status);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
+function ILogContextBuilderImpl_getContextDispatcher(this: ILogContextBuilder; status: IStatus): ILogContext; cdecl;
+begin
+	Result := nil;
+	try
+		Result := ILogContextBuilderImpl(this).getContext(status);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
+var
+	ILogContextBuilderImpl_vTable: LogContextBuilderVTable;
+
+constructor ILogContextBuilderImpl.create;
+begin
+	vTable := ILogContextBuilderImpl_vTable;
+end;
+
+procedure ILoggerPluginImpl_addRefDispatcher(this: ILoggerPlugin); cdecl;
+begin
+	try
+		ILoggerPluginImpl(this).addRef();
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+function ILoggerPluginImpl_releaseDispatcher(this: ILoggerPlugin): Integer; cdecl;
+begin
+	Result := 0;
+	try
+		Result := ILoggerPluginImpl(this).release();
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+procedure ILoggerPluginImpl_setOwnerDispatcher(this: ILoggerPlugin; r: IReferenceCounted); cdecl;
+begin
+	try
+		ILoggerPluginImpl(this).setOwner(r);
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+function ILoggerPluginImpl_getOwnerDispatcher(this: ILoggerPlugin): IReferenceCounted; cdecl;
+begin
+	Result := nil;
+	try
+		Result := ILoggerPluginImpl(this).getOwner();
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+procedure ILoggerPluginImpl_logDispatcher(this: ILoggerPlugin; status: IStatus; context: ILogContext); cdecl;
+begin
+	try
+		ILoggerPluginImpl(this).log(status, context);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
+var
+	ILoggerPluginImpl_vTable: LoggerPluginVTable;
+
+constructor ILoggerPluginImpl.create;
+begin
+	vTable := ILoggerPluginImpl_vTable;
+end;
+
 procedure IProfilerPluginImpl_addRefDispatcher(this: IProfilerPlugin); cdecl;
 begin
 	try
@@ -18497,7 +18877,7 @@ initialization
 	IStatusImpl_vTable.clone := @IStatusImpl_cloneDispatcher;
 
 	IMasterImpl_vTable := MasterVTable.create;
-	IMasterImpl_vTable.version := 2;
+	IMasterImpl_vTable.version := 3;
 	IMasterImpl_vTable.getStatus := @IMasterImpl_getStatusDispatcher;
 	IMasterImpl_vTable.getDispatcher := @IMasterImpl_getDispatcherDispatcher;
 	IMasterImpl_vTable.getPluginManager := @IMasterImpl_getPluginManagerDispatcher;
@@ -18510,6 +18890,7 @@ initialization
 	IMasterImpl_vTable.getUtilInterface := @IMasterImpl_getUtilInterfaceDispatcher;
 	IMasterImpl_vTable.getConfigManager := @IMasterImpl_getConfigManagerDispatcher;
 	IMasterImpl_vTable.getProcessExiting := @IMasterImpl_getProcessExitingDispatcher;
+	IMasterImpl_vTable.log := @IMasterImpl_logDispatcher;
 
 	IPluginBaseImpl_vTable := PluginBaseVTable.create;
 	IPluginBaseImpl_vTable.version := 3;
@@ -19130,6 +19511,7 @@ initialization
 	IUtilImpl_vTable.decodeTimeStampTzEx := @IUtilImpl_decodeTimeStampTzExDispatcher;
 	IUtilImpl_vTable.convert := @IUtilImpl_convertDispatcher;
 	IUtilImpl_vTable.executeCreateDatabase2 := @IUtilImpl_executeCreateDatabase2Dispatcher;
+	IUtilImpl_vTable.getLogContextBuilder := @IUtilImpl_getLogContextBuilderDispatcher;
 
 	IOffsetsCallbackImpl_vTable := OffsetsCallbackVTable.create;
 	IOffsetsCallbackImpl_vTable.version := 2;
@@ -19459,6 +19841,31 @@ initialization
 	IReplicatedSessionImpl_vTable.deprecatedSetSequence := @IReplicatedSessionImpl_deprecatedSetSequenceDispatcher;
 	IReplicatedSessionImpl_vTable.setSequence2 := @IReplicatedSessionImpl_setSequence2Dispatcher;
 
+	ILogContextImpl_vTable := LogContextVTable.create;
+	ILogContextImpl_vTable.version := 2;
+	ILogContextImpl_vTable.getFormattedMessage := @ILogContextImpl_getFormattedMessageDispatcher;
+	ILogContextImpl_vTable.getFlags := @ILogContextImpl_getFlagsDispatcher;
+	ILogContextImpl_vTable.getFieldCount := @ILogContextImpl_getFieldCountDispatcher;
+	ILogContextImpl_vTable.getFieldKey := @ILogContextImpl_getFieldKeyDispatcher;
+	ILogContextImpl_vTable.getFieldValue := @ILogContextImpl_getFieldValueDispatcher;
+
+	ILogContextBuilderImpl_vTable := LogContextBuilderVTable.create;
+	ILogContextBuilderImpl_vTable.version := 3;
+	ILogContextBuilderImpl_vTable.dispose := @ILogContextBuilderImpl_disposeDispatcher;
+	ILogContextBuilderImpl_vTable.setFormattedMessage := @ILogContextBuilderImpl_setFormattedMessageDispatcher;
+	ILogContextBuilderImpl_vTable.setFlags := @ILogContextBuilderImpl_setFlagsDispatcher;
+	ILogContextBuilderImpl_vTable.addField := @ILogContextBuilderImpl_addFieldDispatcher;
+	ILogContextBuilderImpl_vTable.clearFields := @ILogContextBuilderImpl_clearFieldsDispatcher;
+	ILogContextBuilderImpl_vTable.getContext := @ILogContextBuilderImpl_getContextDispatcher;
+
+	ILoggerPluginImpl_vTable := LoggerPluginVTable.create;
+	ILoggerPluginImpl_vTable.version := 4;
+	ILoggerPluginImpl_vTable.addRef := @ILoggerPluginImpl_addRefDispatcher;
+	ILoggerPluginImpl_vTable.release := @ILoggerPluginImpl_releaseDispatcher;
+	ILoggerPluginImpl_vTable.setOwner := @ILoggerPluginImpl_setOwnerDispatcher;
+	ILoggerPluginImpl_vTable.getOwner := @ILoggerPluginImpl_getOwnerDispatcher;
+	ILoggerPluginImpl_vTable.log := @ILoggerPluginImpl_logDispatcher;
+
 	IProfilerPluginImpl_vTable := ProfilerPluginVTable.create;
 	IProfilerPluginImpl_vTable.version := 4;
 	IProfilerPluginImpl_vTable.addRef := @IProfilerPluginImpl_addRefDispatcher;
@@ -19610,6 +20017,9 @@ finalization
 	IReplicatedRecordImpl_vTable.destroy;
 	IReplicatedTransactionImpl_vTable.destroy;
 	IReplicatedSessionImpl_vTable.destroy;
+	ILogContextImpl_vTable.destroy;
+	ILogContextBuilderImpl_vTable.destroy;
+	ILoggerPluginImpl_vTable.destroy;
 	IProfilerPluginImpl_vTable.destroy;
 	IProfilerSessionImpl_vTable.destroy;
 	IProfilerStatsImpl_vTable.destroy;

@@ -18,6 +18,7 @@
  */
 
 #include "firebird.h"
+#include "../../common/Logger.h"
 #include "../jrd/jrd.h"
 #include "../jrd/exe.h"
 #include "../jrd/btr.h"
@@ -115,7 +116,7 @@ void IndexTableScan::close(thread_db* tdbb) const
 		{
 #ifdef DEBUG_LCK_LIST
 			if (!impure->irsb_nav_page && impure->irsb_nav_btr_gc_lock->isActive())
-				gds__log("DEBUG_LCK_LIST: irsb_nav_btr_gc_lock->isActive() && !irsb_nav_page");
+				Logger::log("DEBUG_LCK_LIST: irsb_nav_btr_gc_lock->isActive() && !irsb_nav_page");
 #endif
 			if (impure->irsb_nav_btr_gc_lock->isActive())
 				impure->irsb_nav_btr_gc_lock->enablePageGC(tdbb);
@@ -148,7 +149,7 @@ void IndexTableScan::close(thread_db* tdbb) const
 	// paranoid check
 	else if (impure->irsb_nav_btr_gc_lock)
 	{
-		gds__log("DEBUG_LCK_LIST: irsb_nav_btr_gc_lock && !(irsb_flags & irsb_open)");
+		Logger::log("DEBUG_LCK_LIST: irsb_nav_btr_gc_lock && !(irsb_flags & irsb_open)");
 
 		if (impure->irsb_nav_btr_gc_lock->isActive())
 			impure->irsb_nav_btr_gc_lock->enablePageGC(tdbb);

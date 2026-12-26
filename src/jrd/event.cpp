@@ -24,6 +24,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -920,7 +921,7 @@ void EventManager::deliver_request(evt_req* request)
 	}
 	catch (const BadAlloc&)
 	{
-		gds__log("Out of memory. Failed to post all events.");
+		Logger::log("Out of memory. Failed to post all events.");
 	}
 
 	delete_request(request);

@@ -22,6 +22,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -143,7 +144,7 @@ void SDW_check(thread_db* tdbb)
 		if (shadow->sdw_flags & SDW_delete)
 		{
 			MET_delete_shadow(tdbb, shadow->sdw_number);
-			gds__log("shadow %s deleted from database %s due to unavailability on write",
+			Logger::log("shadow %s deleted from database %s due to unavailability on write",
 					 shadow->sdw_file->fil_string, dbb->dbb_filename.c_str());
 		}
 
@@ -225,7 +226,7 @@ bool SDW_check_conditional(thread_db* tdbb)
 			{
 				shadow->sdw_flags &= ~SDW_conditional;
 
-				gds__log("conditional shadow %d %s activated for database %s",
+				Logger::log("conditional shadow %d %s activated for database %s",
 						 shadow->sdw_number, shadow->sdw_file->fil_string, dbb->dbb_filename.c_str());
 				USHORT file_flags = FILE_shadow;
 				if (shadow->sdw_flags & SDW_manual)
@@ -282,7 +283,7 @@ void SDW_dump_pages(thread_db* tdbb)
 	Database* dbb = tdbb->getDatabase();
 	SyncLockGuard guard(&dbb->dbb_shadow_sync, SYNC_EXCLUSIVE, "SDW_dump_pages");
 
-	gds__log("conditional shadow dumped for database %s", dbb->dbb_filename.c_str());
+	Logger::log("conditional shadow dumped for database %s", dbb->dbb_filename.c_str());
 	const SLONG max = PAG_last_page(tdbb);
 
 	// mark the first shadow in the list because we don't
@@ -906,7 +907,7 @@ void SDW_start(thread_db* tdbb, const TEXT* file_name,
 		else
 		{
 			MET_delete_shadow(tdbb, shadow_number);
-			gds__log("shadow %s deleted from database %s due to unavailability on attach",
+			Logger::log("shadow %s deleted from database %s due to unavailability on attach",
 					 expanded_name.c_str(), dbb_file->fil_string);
 		}
 	}
@@ -929,7 +930,7 @@ static void activate_shadow(thread_db* tdbb)
 	const Database* dbb = tdbb->getDatabase();
 	CHECK_DBB(dbb);
 
-	gds__log("activating shadow file %s", dbb->dbb_filename.c_str());
+	Logger::log("activating shadow file %s", dbb->dbb_filename.c_str());
 
 	MET_activate_shadow(tdbb);
 

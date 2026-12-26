@@ -27,6 +27,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <string.h>
 #include "iberror.h"
@@ -183,7 +184,7 @@ void ERR_log(int facility, int number, const TEXT* message)
 	const size_t len = strlen(errmsg);
 	snprintf(errmsg + len, sizeof(errmsg) - len, " (%d)", number);
 
-	gds__log("Database: %s\n\t%s", (tdbb && tdbb->getAttachment()) ?
+	Logger::log("Database: %s\n\t%s", (tdbb && tdbb->getAttachment()) ?
 		tdbb->getAttachment()->att_filename.c_str() : "", errmsg);
 }
 
