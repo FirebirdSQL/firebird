@@ -101,6 +101,9 @@ static void dsqlSetParameterName(DsqlCompilerScratch*, ExprNode*, const ValueExp
 static void dsqlSetParametersName(DsqlCompilerScratch*, CompoundStmtNode*, const RecordSourceNode*);
 static void cleanupRpb(thread_db* tdbb, record_param* rpb);
 static void forceWriteLock(thread_db* tdbb, record_param* rpb, jrd_tra* transaction);
+static Triggers& getStoreTriggers(jrd_rel* relation);
+static bool hasUserStoreTriggers(jrd_rel* relation);
+static jrd_fld* getBaseField(thread_db* tdbb, jrd_rel* relation, USHORT fieldId);
 static void makeValidation(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
 	Array<ValidateInfo>& validations);
 static StmtNode* pass1ExpandView(thread_db* tdbb, CompilerScratch* csb, StreamType orgStream,
@@ -108,6 +111,8 @@ static StmtNode* pass1ExpandView(thread_db* tdbb, CompilerScratch* csb, StreamTy
 static RelationSourceNode* pass1Update(thread_db* tdbb, CompilerScratch* csb, jrd_rel* relation,
 	const Triggers& triggers, StreamType stream, StreamType updateStream, SecurityClass::flags_t priv,
 	jrd_rel* view, StreamType viewStream, StreamType viewUpdateStream);
+static void pass1Returning(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+	NestConst<StmtNode>& statement);
 static void pass1Validations(thread_db* tdbb, CompilerScratch* csb, Array<ValidateInfo>& validations);
 static ForNode* pass2FindForNode(StmtNode* node, StreamType stream);
 static void postTriggerAccess(CompilerScratch* csb, jrd_rel* ownerRelation,
@@ -9411,9 +9416,7 @@ ModifyNode* ModifyNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	doPass1(tdbb, csb, subMod.getAddress());
 	pass1Validations(tdbb, csb, validations);
 	doPass1(tdbb, csb, mapView.getAddress());
-
-	AutoSetRestore<bool> autoReturningExpr(&csb->csb_returning_expr, true);
-	doPass1(tdbb, csb, statement2.getAddress());
+	pass1Returning(tdbb, csb, newStream, statement2);
 
 	return this;
 }
@@ -9535,6 +9538,10 @@ void ModifyNode::pass1Modify(thread_db* tdbb, CompilerScratch* csb, ModifyNode* 
 			viewNode->statement = pass1ExpandView(tdbb, csb, viewStream, newStream, true);
 			viewNode->marks = node->marks & (StmtNode::MARK_POSITIONED | StmtNode::MARK_MERGE);
 
+			// RETURNING should be evaluated only after the underlying relation is modified.
+			viewNode->statement2 = node->statement2;
+			node->statement2 = nullptr;
+
 			node->subMod = viewNode;
 
 			node = viewNode;
@@ -9628,7 +9635,7 @@ const StmtNode* ModifyNode::execute(thread_db* tdbb, Request* request, ExeState*
 			exeState->topNode = NULL;
 			exeState->whichModTrig = ALL_TRIGS;
 		}
-		else
+		else if (retNode == subMod)
 			request->req_operation = Request::req_evaluate;
 	}
 	else
@@ -10672,18 +10679,15 @@ void StoreNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 
 StoreNode* StoreNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 {
-	preprocessAssignments(tdbb, csb, target->getStream(), nodeAs<CompoundStmtNode>(statement), &overrideClause);
+	// OVERRIDING was already validated for the internal store created for a view by its parent store.
+	preprocessAssignments(tdbb, csb, target->getStream(), nodeAs<CompoundStmtNode>(statement),
+		(internalViewStore ? nullptr : &overrideClause));
 
 	if (pass1Store(tdbb, csb, this))
 		makeDefaults(tdbb, csb);
 
 	doPass1(tdbb, csb, statement.getAddress());
-
-	{ // scope
-		AutoSetRestore<bool> autoReturningExpr(&csb->csb_returning_expr, true);
-		doPass1(tdbb, csb, statement2.getAddress());
-	}
-
+	pass1Returning(tdbb, csb, target->getStream(), statement2);
 	doPass1(tdbb, csb, subStore.getAddress());
 	pass1Validations(tdbb, csb, validations);
 
@@ -10716,6 +10720,30 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 	jrd_rel* view = NULL;
 	StreamType parentStream;
 
+	// Fields assigned in the current target relation.
+	// When unknown, all fields of a view with check option are passed to its underlying relation.
+	std::optional<SortedArray<USHORT>> assignedFields;
+
+	if (const auto compoundNode = nodeAs<CompoundStmtNode>(node->statement))
+	{
+		const StreamType stream = node->target->getStream();
+		assignedFields.emplace();
+
+		for (const auto& statement : compoundNode->statements)
+		{
+			const auto assign = nodeAs<AssignmentNode>(statement);
+			const auto assignToField = assign ? nodeAs<FieldNode>(assign->asgnTo) : nullptr;
+
+			if (!assignToField || assignToField->fieldStream != stream)
+			{
+				assignedFields.reset();
+				break;
+			}
+
+			assignedFields->add(assignToField->fieldId);
+		}
+	}
+
 	// To support nested views, loop until we hit a table or a view with user-defined triggers
 	// (which means no update).
 
@@ -10744,8 +10772,7 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 
 		postTriggerAccess(csb, relation, ExternalAccess::exa_insert, view);
 
-		Triggers& triggers = relation->rel_triggers[TRIGGER_PRE_STORE] ?
-			relation->rel_triggers[TRIGGER_PRE_STORE] : relation->rel_triggers[TRIGGER_POST_STORE];
+		Triggers& triggers = getStoreTriggers(relation);
 
 		// Check out insert. If this is an insert thru a view, verify the view by checking for read
 		// access on the base table. If field-level select privileges are implemented, this needs
@@ -10791,6 +10818,103 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 
 			viewNode->target = relSource;
 			viewNode->statement = pass1ExpandView(tdbb, csb, stream, newStream, true);
+			viewNode->internalViewStore = true;
+
+			// RETURNING should be evaluated only after the underlying relation is stored.
+			viewNode->statement2 = node->statement2;
+			node->statement2 = nullptr;
+
+			// Generate in the view the values of the identity fields and fields with default not
+			// assigned in it, so the check option is verified with the same values passed to the
+			// underlying relation.
+			// When the view exposes the same base field more than once, a single value is
+			// generated for it, and its non-assigned view fields receive the value of the one
+			// that is assigned (the last one, as it's what the underlying relation receives)
+			// or generated.
+			if (assignedFields)
+			{
+				const auto compoundNode = nodeAs<CompoundStmtNode>(node->statement);
+				const auto viewCompoundNode = nodeAs<CompoundStmtNode>(viewNode->statement);
+				fb_assert(compoundNode && viewCompoundNode);
+
+				jrd_rel* const newRelation = csb->csb_rpt[newStream].csb_relation(tdbb);
+				SortedArray<USHORT> newAssignedFields;
+
+				// Base fields and the view fields from which they receive their values.
+				struct ValueSource
+				{
+					const jrd_fld* baseField;
+					USHORT viewFieldId;
+				};
+
+				HalfStaticArray<ValueSource, 16> valueSources;
+
+				const auto findValueSource = [&](const jrd_fld* baseField) -> ValueSource* {
+					for (auto& valueSource : valueSources)
+					{
+						if (valueSource.baseField == baseField)
+							return &valueSource;
+					}
+
+					return nullptr;
+				};
+
+				for (const auto& statement : viewCompoundNode->statements)
+				{
+					const auto assign = nodeAs<AssignmentNode>(statement);
+					const auto assignFromField = nodeAs<FieldNode>(assign->asgnFrom);
+					const auto assignToField = nodeAs<FieldNode>(assign->asgnTo);
+					fb_assert(assignFromField && assignFromField->fieldStream == stream && assignToField);
+
+					if (assignedFields->exist(assignFromField->fieldId))
+					{
+						if (const auto baseField = getBaseField(tdbb, newRelation, assignToField->fieldId))
+						{
+							if (const auto valueSource = findValueSource(baseField))
+								valueSource->viewFieldId = assignFromField->fieldId;
+							else
+								valueSources.add({baseField, assignFromField->fieldId});
+						}
+					}
+				}
+
+				for (const auto& statement : viewCompoundNode->statements)
+				{
+					const auto assign = nodeAs<AssignmentNode>(statement);
+					const auto assignFromField = nodeAs<FieldNode>(assign->asgnFrom);
+					const auto assignToField = nodeAs<FieldNode>(assign->asgnTo);
+
+					if (!assignedFields->exist(assignFromField->fieldId))
+					{
+						if (const auto baseField = getBaseField(tdbb, newRelation, assignToField->fieldId))
+						{
+							ValueExprNode* value = nullptr;
+
+							if (const auto valueSource = findValueSource(baseField))
+								value = PAR_gen_field(tdbb, stream, valueSource->viewFieldId);
+							else if (baseField->fld_generator_name.object.hasData() || baseField->fld_default_value)
+							{
+								value = DefaultNode::createFromField(tdbb, csb, nullptr, baseField);
+								valueSources.add({baseField, assignFromField->fieldId});
+							}
+
+							if (value)
+							{
+								const auto valueAssign = FB_NEW_POOL(*tdbb->getDefaultPool()) AssignmentNode(
+									*tdbb->getDefaultPool());
+								valueAssign->asgnFrom = value;
+								valueAssign->asgnTo = PAR_gen_field(tdbb, stream, assignFromField->fieldId);
+
+								compoundNode->statements.add(valueAssign);
+							}
+						}
+					}
+
+					newAssignedFields.add(assignToField->fieldId);
+				}
+
+				assignedFields = std::move(newAssignedFields);
+			}
 
 			node->subStore = viewNode;
 
@@ -10803,6 +10927,22 @@ bool StoreNode::pass1Store(thread_db* tdbb, CompilerScratch* csb, StoreNode* nod
 			// goes deeper (we have a naturally updatable view).
 			csb->csb_rpt[stream].csb_flags &= ~csb_view_update;
 			node->target = relSource->copy(tdbb, copier);
+
+			// Map the assigned fields of the view to the fields of its underlying relation.
+			if (assignedFields)
+			{
+				SortedArray<USHORT> newAssignedFields;
+
+				for (const auto fieldId : *assignedFields)
+				{
+					const jrd_fld* const field = MET_get_field(relation, fieldId);
+
+					if (const auto sourceField = field ? nodeAs<FieldNode>(field->fld_source) : nullptr)
+						newAssignedFields.add(sourceField->fieldId);
+				}
+
+				assignedFields = std::move(newAssignedFields);
+			}
 		}
 	}
 }
@@ -10858,7 +10998,11 @@ void StoreNode::makeDefaults(thread_db* tdbb, CompilerScratch* csb)
 					const FieldNode* fieldNode = nodeAs<FieldNode>(assign->asgnTo);
 					fb_assert(fieldNode);
 
-					if (fieldNode && fieldNode->fieldStream == stream && fieldNode->fieldId == fieldId)
+					if (fieldNode &&
+						(fieldNode->fieldStream == stream ?
+							fieldNode->fieldId == fieldId :
+							getBaseField(tdbb, csb->csb_rpt[fieldNode->fieldStream].csb_relation(tdbb),
+								fieldNode->fieldId) == *ptr1))
 					{
 						inList = true;
 						break;
@@ -10940,7 +11084,7 @@ const StmtNode* StoreNode::execute(thread_db* tdbb, Request* request, ExeState* 
 			exeState->topNode = NULL;
 			exeState->whichStoTrig = ALL_TRIGS;
 		}
-		else
+		else if (retNode == subStore)
 			request->req_operation = Request::req_evaluate;
 	}
 	else
@@ -14039,6 +14183,39 @@ static RelationSourceNode* pass1Update(thread_db* tdbb, CompilerScratch* csb, jr
 	return static_cast<RelationSourceNode*>(rse->rse_relations[0].getObject());
 }
 
+// Process the RETURNING of a store or modify whose target is the given stream.
+//
+// When the target is the underlying relation of views with check option, RETURNING still references
+// the fields of the outermost view. Let them be expanded to the fields of the target, as it happens
+// with naturally updatable views, so the values that were really written are returned.
+static void pass1Returning(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+	NestConst<StmtNode>& statement)
+{
+	if (!statement)
+		return;
+
+	HalfStaticArray<StreamType, 8> viewStreams;
+
+	while (csb->csb_rpt[stream].csb_view)
+	{
+		stream = csb->csb_rpt[stream].csb_view_stream;
+
+		if (csb->csb_rpt[stream].csb_flags & csb_view_update)
+		{
+			csb->csb_rpt[stream].csb_flags &= ~csb_view_update;
+			viewStreams.add(stream);
+		}
+	}
+
+	{ // scope
+		AutoSetRestore<bool> autoReturningExpr(&csb->csb_returning_expr, true);
+		DmlNode::doPass1(tdbb, csb, statement.getAddress());
+	}
+
+	for (const auto viewStream : viewStreams)
+		csb->csb_rpt[viewStream].csb_flags |= csb_view_update;
+}
+
 // The csb->csb_validate_expr becomes true if an ancestor of the current node (the one being
 // passed in) in the parse tree is a validation. "Ancestor" does not include the current node
 // being passed in as an argument.
@@ -14140,6 +14317,60 @@ static void preModifyEraseTriggers(thread_db* tdbb, Triggers& triggers,
 	tdbb->getTransaction()->tra_rpblist->PopRpb(rpb, rpblevel);
 }
 
+// Get the insert triggers that decide how a store in a relation is processed.
+static Triggers& getStoreTriggers(jrd_rel* relation)
+{
+	return relation->rel_triggers[TRIGGER_PRE_STORE] ?
+		relation->rel_triggers[TRIGGER_PRE_STORE] : relation->rel_triggers[TRIGGER_POST_STORE];
+}
+
+// Check if a relation has user-defined (not system) insert triggers, which means that a store in it
+// is not redirected to its underlying relation. Must be consistent with pass1Store / pass1Update.
+static bool hasUserStoreTriggers(jrd_rel* relation)
+{
+	if (const auto& triggers = getStoreTriggers(relation))
+	{
+		for (const auto* trigger : triggers)
+		{
+			if (trigger->sysTrigger == fb_sysflag_user)
+				return true;
+		}
+	}
+
+	return false;
+}
+
+// Get the field that receives the value stored in a field of a relation. For views, that's the field
+// of its underlying table, or of the first view with user-defined insert triggers found.
+static jrd_fld* getBaseField(thread_db* tdbb, jrd_rel* relation, USHORT fieldId)
+{
+	while (relation)
+	{
+		jrd_fld* const fld = MET_get_field(relation, fieldId);
+
+		if (!fld || !relation->isView() || hasUserStoreTriggers(relation))
+			return fld;
+
+		if (!fld->fld_source_rel_field.first.hasData())
+			return nullptr;
+
+		relation = MetadataCache::getVersioned<Cached::Relation>(tdbb,
+			fld->fld_source_rel_field.first, CacheFlag::AUTOCREATE);
+
+		if (!relation)
+			return nullptr;
+
+		const int sourceFieldId = MET_lookup_field(tdbb, relation, fld->fld_source_rel_field.second);
+
+		if (sourceFieldId < 0)
+			return nullptr;
+
+		fieldId = (USHORT) sourceFieldId;
+	}
+
+	return nullptr;
+}
+
 // 1. Remove assignments of DEFAULT to computed fields.
 // 2. Remove assignments to identity column when OVERRIDING USER VALUE is specified in INSERT.
 static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
@@ -14204,6 +14435,11 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 					}
 					else if (fieldRelation->isView() && fld->fld_source_rel_field.first.hasData())
 					{
+						// A view with user-defined insert triggers is not updated through its base table,
+						// so its columns are not subject to the base table identity rules.
+						if (insertOverride && hasUserStoreTriggers(fieldRelation))
+							break;
+
 						fieldRelation = MetadataCache::getVersioned<Cached::Relation>(tdbb,
 							fld->fld_source_rel_field.first, CacheFlag::AUTOCREATE);
 
