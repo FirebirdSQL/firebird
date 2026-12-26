@@ -1251,12 +1251,219 @@ CompoundStmtNode* CompoundStmtNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	return this;
 }
 
+namespace
+{
+	// Row copy plan for a list of assignments to an output message.
+	// This is how a SELECT list is executed: instead of running one AssignmentNode per column
+	// (with descriptor lookups for value and null flag each time), copy the columns directly
+	// using offsets resolved once. Only exact copies of stored fields qualify (identical
+	// descriptors, values already validated on write). The other columns of the same row keep
+	// the generic assignment, in the original order.
+
+	struct CopyColumn
+	{
+		const AssignmentNode* generic;	// non-null: execute this assignment instead of a copy
+		const Format* srcFormat;	// record format the source offset is valid for
+		StreamType stream;
+		USHORT fieldId;
+		ULONG srcOffset;
+		ULONG length;
+		UCHAR* dst;
+		SSHORT* dstNull;
+		USHORT* paramFlags;			// parameter impure flags, reset on each message execution
+	};
+
+	struct CopyPlan
+	{
+		explicit CopyPlan(MemoryPool& pool)
+			: columns(pool)
+		{}
+
+		const MessageNode* message = nullptr;
+		ULONG generation = 0;		// MessageNode generation the plan was (attempted to be) built for
+		bool built = false;			// a build was attempted for this generation
+		bool usable = false;		// ... and at least one column is copied
+		Firebird::Array<CopyColumn> columns;	// one entry per assignment, in statement order
+	};
+
+	// Impure area of CompoundStmtNode: the generic state must stay first.
+	struct CompoundImpure
+	{
+		impure_state state;
+		CopyPlan* plan;				// non-null when the assignments are eligible for a copy plan
+		bool eligibilityChecked;
+	};
+
+	// Static part: can this assignment ever be a plain copy? Returns the target message.
+	const MessageNode* copyCandidate(const AssignmentNode* assign, Request* request)
+	{
+		if ((assign->flags & StmtNode::FLAG_LINE_COLUMN) || assign->missing || assign->missing2)
+			return nullptr;
+
+		const auto from = nodeAs<FieldNode>(assign->asgnFrom);
+		const auto to = nodeAs<ParameterNode>(assign->asgnTo);
+
+		// A field of a main routine stream (sub-routine) has its record in the main request
+		if (!from || !to || from->cursorNumber.has_value() || from->outerStream.has_value() || to->argInfo)
+			return nullptr;
+
+		const auto flag = nodeAs<ParameterNode>(to->argFlag);
+
+		if (!flag || flag->message != to->message || to->getParamRequest(request) != request)
+			return nullptr;
+
+		const auto relation = request->req_rpb[from->fieldStream].rpb_relation;
+		if (relation && relation->getExtFile())
+			return nullptr;	// external table data was never validated
+
+		return to->message;
+	}
+
+	// The message of the first copy candidate, if there is one
+	const MessageNode* isCopyPlanEligible(const CompoundStmtNode* node, Request* request)
+	{
+		for (const auto& stmt : node->statements)
+		{
+			if (const auto message = copyCandidate(static_cast<const AssignmentNode*>(stmt.getObject()), request))
+				return message;
+		}
+
+		return nullptr;
+	}
+
+	// Dynamic part for one assignment: resolve offsets for the current record format and
+	// message buffer. Returns false if this column must use the generic assignment.
+	bool resolveCopyColumn(thread_db* tdbb, Request* request, const CopyPlan* plan,
+		const AssignmentNode* assign, CopyColumn& col)
+	{
+		if (copyCandidate(assign, request) != plan->message)
+			return false;
+
+		const auto from = nodeAs<FieldNode>(assign->asgnFrom);
+		const auto to = nodeAs<ParameterNode>(assign->asgnTo);
+
+		const Record* record = request->req_rpb[from->fieldStream].rpb_record;
+		if (!record)
+			return false;
+
+		const Format* format = record->getFormat();
+		if (from->fieldId >= format->fmt_count)
+			return false;
+
+		const dsc& src = format->fmt_desc[from->fieldId];
+
+		// Arrays and quads keep the generic path. A blob with identical descriptors is a
+		// copy of its id (see blb::move), a CHAR value is stored padded to its full length.
+		if (src.isUnknown() || !src.dsc_address || src.dsc_dtype == dtype_cstring ||
+			src.dsc_dtype == dtype_quad || src.dsc_dtype == dtype_array || src.dsc_dtype == dtype_dbkey)
+		{
+			return false;
+		}
+
+		// Identical descriptors: no conversion, transliteration or blob filter is necessary.
+		// DSC_EQUIV does not compare the blob sub_type, which selects a blob filter.
+		const dsc* dst = EVL_assign_to(tdbb, to);
+		if (!dst || !DSC_EQUIV(&src, dst, false) ||
+			(src.isBlob() && src.dsc_sub_type != dst->dsc_sub_type))
+		{
+			return false;
+		}
+
+		const dsc* dstNull = EVL_assign_to(tdbb, to->argFlag);
+		if (!dstNull || dstNull->dsc_dtype != dtype_short)
+			return false;
+
+		col.generic = nullptr;
+		col.srcFormat = format;
+		col.stream = from->fieldStream;
+		col.fieldId = from->fieldId;
+		col.srcOffset = (ULONG)(IPTR) src.dsc_address;
+		col.length = src.dsc_length;
+		col.dst = dst->dsc_address;
+		col.dstNull = reinterpret_cast<SSHORT*>(dstNull->dsc_address);
+		col.paramFlags = request->getImpure<USHORT>(
+			to->message->impureFlags + sizeof(USHORT) * to->argNumber);
+		return true;
+	}
+
+	void buildCopyPlan(thread_db* tdbb, const CompoundStmtNode* node, Request* request, CopyPlan* plan)
+	{
+		plan->built = true;
+		plan->usable = false;
+		plan->generation = plan->message->getGeneration(request);
+		plan->columns.clear();
+
+		unsigned copied = 0;
+
+		for (const auto& stmt : node->statements)
+		{
+			const auto assign = static_cast<const AssignmentNode*>(stmt.getObject());
+			CopyColumn& col = plan->columns.add();
+
+			if (resolveCopyColumn(tdbb, request, plan, assign, col))
+				++copied;
+			else
+				col.generic = assign;
+		}
+
+		// EVL_assign_to() may have allocated the message buffer: generation is unaffected by that
+		fb_assert(plan->generation == plan->message->getGeneration(request));
+		plan->usable = copied != 0;
+	}
+
+	// Returns false if the plan does not match the current rows: caller uses the generic path.
+	bool executeCopyPlan(thread_db* tdbb, const CopyPlan* plan, Request* request)
+	{
+		for (const auto& col : plan->columns)
+		{
+			if (col.generic)
+				continue;
+
+			const Record* record = request->req_rpb[col.stream].rpb_record;
+			if (!record || record->getFormat() != col.srcFormat)
+				return false;
+		}
+
+		for (const auto& col : plan->columns)
+		{
+			if (col.generic)
+			{
+				if (col.generic->flags & StmtNode::FLAG_LINE_COLUMN)
+				{
+					request->req_src_line = col.generic->line;
+					request->req_src_column = col.generic->column;
+				}
+
+				EXE_assignment(tdbb, col.generic);
+				continue;
+			}
+
+			const Record* record = request->req_rpb[col.stream].rpb_record;
+
+			*col.paramFlags |= VLU_initialized | VLU_checked;
+
+			if (record->isNull(col.fieldId))
+			{
+				memset(col.dst, 0, col.length);
+				*col.dstNull = -1;
+			}
+			else
+			{
+				memcpy(col.dst, record->getData() + col.srcOffset, col.length);
+				*col.dstNull = 0;
+			}
+		}
+
+		return true;
+	}
+}	// anonymous namespace
+
 CompoundStmtNode* CompoundStmtNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 {
 	for (NestConst<StmtNode>* i = statements.begin(); i != statements.end(); ++i)
 		doPass2(tdbb, csb, i->getAddress(), this);
 
-	impureOffset = csb->allocImpure<impure_state>();
+	impureOffset = csb->allocImpure<CompoundImpure>();
 
 	for (NestConst<StmtNode>* i = statements.begin(); i != statements.end(); ++i)
 	{
@@ -1277,6 +1484,33 @@ const StmtNode* CompoundStmtNode::execute(thread_db* tdbb, Request* request, Exe
 	{
 		if (request->req_operation == Request::req_evaluate)
 		{
+			CompoundImpure* const impure = request->getImpure<CompoundImpure>(impureOffset);
+
+			if (!impure->eligibilityChecked)
+			{
+				impure->eligibilityChecked = true;
+
+				if (const auto message = isCopyPlanEligible(this, request))
+				{
+					impure->plan = FB_NEW_POOL(*request->req_pool) CopyPlan(*request->req_pool);
+					impure->plan->message = message;
+				}
+			}
+
+			if (CopyPlan* const plan = impure->plan)
+			{
+				if (!plan->built || plan->message->getGeneration(request) != plan->generation)
+				{
+					buildCopyPlan(tdbb, this, request, plan);
+				}
+
+				if (plan->usable && executeCopyPlan(tdbb, plan, request))
+				{
+					request->req_operation = Request::req_return;
+					return parentStmt;
+				}
+			}
+
 			for (const NestConst<StmtNode>* i = statements.begin(); i != end; ++i)
 			{
 				const StmtNode* stmt = i->getObject();
@@ -9019,6 +9253,11 @@ const Format* MessageNode::getFormat(const Request* request) const
 	return format.getObject();
 }
 
+ULONG MessageNode::getGeneration(const Request* request) const
+{
+	return request->getImpure<const MessageBuffer>(impureOffset)->generation;
+}
+
 void MessageNode::setFormat(Request* request, Format* newFormat)
 {
 	fb_assert(request != nullptr);
@@ -9030,6 +9269,7 @@ void MessageNode::setFormat(Request* request, Format* newFormat)
 		delete data->format;
 	}
 	data->format = newFormat;
+	++data->generation;
 
 	// Take care about existing buffer because it is the last point where its size is (roughly) known
 	if (data->buffer != nullptr && oldLength < newFormat->fmt_length)
