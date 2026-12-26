@@ -64,7 +64,7 @@
 
 #include <string.h>
 
-#if (defined LINUX || defined DARWIN || defined FREEBSD || defined NETBSD)
+#if (defined LINUX || defined DARWIN || defined FREEBSD || defined NETBSD || defined OPENBSD)
 #define DYNAMIC_SHARED_LIBRARIES
 #endif
 

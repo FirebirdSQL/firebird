@@ -63,7 +63,9 @@
 
 #include "fb_pthread.h"
 
+#ifndef OPENBSD
 #define HAVE_SHARED_MUTEX_SECTION
+#endif
 
 namespace Firebird {
 
@@ -74,10 +76,15 @@ struct mtx
 
 struct event_t
 {
+#ifdef OPENBSD
+	uint32_t event_count;
+	int event_pid;
+#else
 	SLONG event_count;
 	int event_pid;
 	pthread_mutex_t event_mutex[1];
 	pthread_cond_t event_cond[1];
+#endif
 };
 
 #endif // UNIX
@@ -266,6 +273,7 @@ public:
 #endif
 	bool remapFile(Firebird::CheckStatusWrapper* status, ULONG newSize, bool truncateFlag);
 	void removeMapFile();
+	static void unlinkFile(const TEXT* expanded_filename) noexcept;
 	Firebird::PathName getMapFileName();
 
 	bool mutexLock(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
@@ -314,11 +322,13 @@ public:
 
 private:
 	IpcObject* sh_mem_callback;
+#ifdef OPENBSD
+	Firebird::RefPtr<SharedFileInfo> sh_mem_fileMutex;
+#endif
 #ifdef WIN_NT
 	bool sh_mem_unlink;
 #endif
 	void unlinkFile();
-	static void unlinkFile(const TEXT* expanded_filename) noexcept;
 	void internalUnmap();
 
 public:

@@ -60,6 +60,8 @@ constexpr P_ARCH ARCHITECTURE	= arch_linux;
 constexpr P_ARCH ARCHITECTURE	= arch_freebsd;
 #elif defined(NETBSD)
 constexpr P_ARCH ARCHITECTURE	= arch_netbsd;
+#elif defined(OPENBSD)
+constexpr P_ARCH ARCHITECTURE	= arch_generic;
 #elif defined(DARWIN) && defined(__ppc__)
 constexpr P_ARCH ARCHITECTURE	= arch_darwin_ppc;
 #elif defined(WIN_NT) && defined(AMD64)

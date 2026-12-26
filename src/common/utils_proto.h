@@ -225,7 +225,12 @@ namespace fb_utils
 	inline SINT64 query_performance_counter() noexcept
 	{
 		struct timespec tp;
-		if (clock_gettime(CLOCK_MONOTONIC_RAW, &tp) != 0)
+#ifdef CLOCK_MONOTONIC_RAW
+		constexpr auto clockId = CLOCK_MONOTONIC_RAW;
+#else
+		constexpr auto clockId = CLOCK_MONOTONIC;
+#endif
+		if (clock_gettime(clockId, &tp) != 0)
 			return 0;
 
 		return static_cast<SINT64>(tp.tv_sec) * BILLION + tp.tv_nsec;

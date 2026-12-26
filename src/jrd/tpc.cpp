@@ -921,7 +921,11 @@ void TipCache::releaseSharedMemory(thread_db* tdbb, TraNumber oldest_old, TraNum
 
 		// Always delete file when EX lock is taken
 		PathName fileName = StatusBlockData::makeSharedMemoryFileName(dbb, blockNumber, true);
+#ifdef OPENBSD
+		SharedMemoryBase::unlinkFile(fileName.c_str());
+#else
 		unlink(fileName.c_str());
+#endif
 
 		LCK_release(tdbb, &temp);
 	}
