@@ -1030,3 +1030,5 @@ FB_IMPL_MSG(JRD, 1027, ts_file_dup, -902, "08", "001", "Tablespace file \"@1\" i
 FB_IMPL_MSG(JRD, 1028, stack_size_limit, -901, "54", "001", "The statement is too deeply nested")
 FB_IMPL_MSG(JRD, 1029, too_long_format_string, -901, "54", "000", "FORMAT string is too long")
 FB_IMPL_MSG(JRD, 1030, cursor_busy, -901, "24", "000", "Cursor @1 cannot be used while it is being opened or fetched")
+FB_IMPL_MSG(JRD, 1031, seek_for_filter, -204, "42", "000", "Cannot seek in filtered blob")
+FB_IMPL_MSG(JRD, 1032, blob_writing_error, -204, "42", "000", "Error while writing to a blob")
