@@ -160,10 +160,11 @@ namespace Jrd
 			return m_id;
 		}
 
-		const MetaName& getName() const
+		MetaName getName() const
 		{
-			static const MetaName primaryName = PRIMARY_TABLESPACE_NAME;
-			return m_name.hasData() ? m_name : primaryName;
+			// A MetaName belongs to the dictionary of the database it was made in, so
+			// the primary name is made for the current one each time, never kept static
+			return m_name.hasData() ? m_name : MetaName(PRIMARY_TABLESPACE_NAME);
 		}
 
 		static Tablespace* create(thread_db* tdbb, ULONG id);
@@ -199,6 +200,13 @@ namespace Jrd
 
 		void addRef(thread_db* tdbb);
 		void release(thread_db* tdbb, bool force = false);
+
+		// Has a transaction, not committed yet, dropped the tablespace?
+		bool isBeingDropped()
+		{
+			Firebird::MutexLockGuard guard(m_mutex, FB_FUNCTION);
+			return (m_flags & DELETED) != 0;
+		}
 
 		bool isUsed() const
 		{
