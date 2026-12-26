@@ -226,6 +226,11 @@ ifeq ($(TOMMATH_BUILD_FLG),Y)
 ifeq ($(PLATFORM),DARWIN)
 	install_name_tool -id "@rpath/lib/libtommath.dylib" $(TOMMATH)/.libs/libtommath.0.dylib
 	cp $(TOMMATH)/.libs/libtommath.0.dylib $(LIB)/libtommath.dylib
+else ifeq ($(PLATFORM),OPENBSD)
+	name=`sed -n "s/^dlname='\(.*\)'/\1/p" $(TOMMATH)/libtommath.la`; \
+		test -n "$$name" && test -f "$(TOMMATH)/.libs/$$name" && \
+		ln -sf "$(TOMMATH)/.libs/$$name" "$(LIB)/$$name" && \
+		ln -sf "$$name" "$(LIB)/libtommath.so"
 else
 	ln -sf $(TOMMATH_SO).$(TOMMATH_VER) $(LIB)
 	ln -sf $(TOMMATH_SO) $(LIB)
@@ -238,6 +243,11 @@ ifeq ($(TOMCRYPT_BUILD_FLG),Y)
 ifeq ($(PLATFORM),DARWIN)
 	install_name_tool -id "@rpath/lib/libtomcrypt.dylib" $(TOMCRYPT)/.libs/libtomcrypt.1.dylib
 	cp $(TOMCRYPT)/.libs/libtomcrypt.1.dylib $(LIB)/libtomcrypt.dylib
+else ifeq ($(PLATFORM),OPENBSD)
+	name=`sed -n "s/^dlname='\(.*\)'/\1/p" $(TOMCRYPT)/libtomcrypt.la`; \
+		test -n "$$name" && test -f "$(TOMCRYPT)/.libs/$$name" && \
+		ln -sf "$(TOMCRYPT)/.libs/$$name" "$(LIB)/$$name" && \
+		ln -sf "$$name" "$(LIB)/libtomcrypt.so"
 else
 	ln -sf $(TOMCRYPT_SO).$(TOMCRYPT_VER) $(LIB)
 	ln -sf $(TOMCRYPT_SO) $(LIB)
@@ -438,7 +448,7 @@ $(COMMON_LIB):	$(Common_Objects)
 	$(STATICLIB_LINK) $@ $^
 
 $(COMMON_TEST): $(Common_Test_Objects) $(COMMON_LIB)
-	$(EXE_LINK) $(EXE_LINK_OPTIONS) $^ -o $@ -L$(LIB) -L$(STATIC_LIB) $(LINK_LIBS)
+	$(EXE_LINK) $(EXE_LINK_OPTIONS) $^ -o $@ -L$(LIB) -L$(STATIC_LIB) $(LINK_LIBS) $(TEST_CXX_LIBS)
 
 #___________________________________________________________________________
 # gpre_boot
@@ -541,7 +551,7 @@ $(ENGINE_SONAME):	$(Engine_Objects) $(SVC_Objects) $(COMMON_LIB)
 	$(LINK_ENGINE) -o $@ $^ $(LINK_ENGINE_LIBS) $(call LIB_LINK_DARWIN_INSTALL_NAME,plugins/$(EngineSoName))
 
 $(ENGINE_TEST): $(Engine_Objects) $(Engine_Test_Objects) $(SVC_Objects) $(COMMON_LIB)
-	$(EXE_LINK) -o $@ $^ $(EXE_LINK_OPTIONS) $(LINK_ENGINE_LIBS)
+	$(EXE_LINK) -o $@ $^ $(EXE_LINK_OPTIONS) $(LINK_ENGINE_LIBS) $(TEST_CXX_LIBS)
 
 
 #___________________________________________________________________________

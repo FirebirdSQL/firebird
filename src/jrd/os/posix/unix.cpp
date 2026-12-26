@@ -427,6 +427,14 @@ void PIO_force_write(jrd_file* file, const bool forcedWrites, const bool notUseF
 	// Since all SUPERSERVER_V2 database and shadow I/O is synchronous, this is a no-op.
 
 #ifndef SUPERSERVER_V2
+#ifdef NO_DIRECT_IO
+	if (notUseFSCache)
+	{
+		errno = ENOTSUP;
+		unix_error("direct I/O", file, isc_io_access_err);
+	}
+#endif
+
 	const bool oldForce = (file->fil_flags & FIL_force_write) != 0;
 	const bool oldNotUseCache = (file->fil_flags & FIL_no_fs_cache) != 0;
 
@@ -909,6 +917,13 @@ static int openFile(const PathName& name, const bool forcedWrites,
 #else
 	if (forcedWrites)
 		flag |= SYNC;
+#ifdef NO_DIRECT_IO
+	if (notUseFSCache)
+	{
+		errno = ENOTSUP;
+		return -1;
+	}
+#endif
 	if (notUseFSCache)
 		flag |= O_DIRECT;
 #endif

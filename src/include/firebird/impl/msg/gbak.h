@@ -408,3 +408,4 @@ FB_IMPL_MSG_NO_SYMBOL(GBAK, 409, "    @1D(IRECT_IO)          direct IO for backu
 FB_IMPL_MSG_NO_SYMBOL(GBAK, 410, "use up to @1 parallel workers")
 // codes 411 to 442 used in v6
 FB_IMPL_MSG_NO_SYMBOL(GBAK, 443, "Relation @1 was unexpectedly dropped and will be skipped")
+FB_IMPL_MSG_NO_SYMBOL(GBAK, 444, "direct I/O is not supported on this platform")

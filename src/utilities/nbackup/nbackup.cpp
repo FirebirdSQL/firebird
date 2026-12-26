@@ -1192,6 +1192,11 @@ void NBackup::unlock_database()
 
 void NBackup::backup_database(int level, Guid& guid, const PathName& fname)
 {
+#ifdef NO_DIRECT_IO
+	if (direct_io)
+		status_exception::raise(Arg::Gds(isc_nbackup_direct_io_not_supported));
+#endif
+
 	bool database_locked = false;
 	// We set this flag when backup file is in inconsistent state
 	bool delete_backup = false;
