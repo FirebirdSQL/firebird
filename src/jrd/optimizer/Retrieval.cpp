@@ -1227,7 +1227,9 @@ void Retrieval::getInversionCandidates(InversionCandidateList& inversions,
 
 
 //
-// Search a dbkey (possibly a concatenated one) for a dbkey for specified stream
+// Return the dbkey if it's the dbkey of the specified stream. A concatenation isn't looked into:
+// this stream's dbkey sits at an unknown offset in it, and a multi-table view's dbkey arrives
+// wrapped in IIF, not as a plain concatenation.
 //
 
 ValueExprNode* Retrieval::findDbKey(ValueExprNode* dbkey, SLONG* position) const
@@ -1241,21 +1243,6 @@ ValueExprNode* Retrieval::findDbKey(ValueExprNode* dbkey, SLONG* position) const
 
 		++*position;
 		return nullptr;
-	}
-
-	const auto concatNode = nodeAs<ConcatenateNode>(dbkey);
-
-	if (concatNode)
-	{
-		ValueExprNode* dbkey_temp = findDbKey(concatNode->arg1, position);
-
-		if (dbkey_temp)
-			return dbkey_temp;
-
-		dbkey_temp = findDbKey(concatNode->arg2, position);
-
-		if (dbkey_temp)
-			return dbkey_temp;
 	}
 
 	return nullptr;
