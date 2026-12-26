@@ -1249,6 +1249,7 @@ class MessageNode : public TypedNode<StmtNode, StmtNode::TYPE_MESSAGE>
 	{
 		const Format* format; // Message format derived from user MessageMetadata. Overrides default format.
 		UCHAR* buffer = nullptr;
+		ULONG generation = 0;	// incremented whenever format/buffer change; lets callers cache addresses
 	};
 
 public:
@@ -1284,6 +1285,7 @@ public:
 	UCHAR* getBuffer(Request* request) const;
 	const Format* getFormat(const Request* request) const;
 	void setFormat(Request* request, Format* newFormat);
+	ULONG getGeneration(const Request* request) const;
 
 public:
 	ULONG impureFlags = 0;
