@@ -111,6 +111,14 @@ namespace Jrd
 		return s;
 	};
 
+	string quoteIdentifier(const string& name)
+	{
+		if (name.length() >= 2 && name[0] == '"' && name[name.length() - 1] == '"')
+			return name;
+
+		return QualifiedName(name).toQuotedString();
+	}
+
 }
 
 void ForeignServer::addOption(const MetaName& name, const string& value, ExternalValueType type)
@@ -1013,15 +1021,13 @@ const string ForeignTableInfo::getOriginalTableName() const
 
 	if (m_tableOptions.exist(MetaName(FOREIGN_TABLE_SCHEMA_NAME)))
 	{
-		schemaQualifiedName += QualifiedName(m_tableOptions.get(MetaName(FOREIGN_TABLE_SCHEMA_NAME))->m_value).
-			toQuotedString();
+		schemaQualifiedName += quoteIdentifier(m_tableOptions.get(MetaName(FOREIGN_TABLE_SCHEMA_NAME))->m_value);
 		schemaQualifiedName += ".";
 	}
 
 	if (m_tableOptions.exist(MetaName(FOREIGN_TABLE_NAME)))
 	{
-		schemaQualifiedName += QualifiedName(m_tableOptions.get(MetaName(FOREIGN_TABLE_NAME))->m_value)
-			.toQuotedString();
+		schemaQualifiedName += quoteIdentifier(m_tableOptions.get(MetaName(FOREIGN_TABLE_NAME))->m_value);
 	}
 	else
 		schemaQualifiedName += m_relation->getName().object.toQuotedString();
@@ -1045,7 +1051,7 @@ const string ForeignTableInfo::getOriginalFieldName(const MetaName& name) const
 		}
 	}
 
-	return QualifiedName(origName).toQuotedString();
+	return quoteIdentifier(origName);
 }
 
 // In the case of a new record, read-only field indexes are saved
