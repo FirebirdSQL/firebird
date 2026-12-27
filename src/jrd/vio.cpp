@@ -5392,7 +5392,7 @@ void Database::garbage_collector(Database* dbb)
 				relation = NULL;
 
 				USHORT relID;
-				PageBitmap* gc_bitmap = NULL;
+				AutoPtr<PageBitmap> gc_bitmap;
 
 				if ((dbb->dbb_flags & DBB_gc_pending) &&
 					(gc_bitmap = gc->getPages(dbb->dbb_oldest_snapshot, relID)))
@@ -5400,7 +5400,6 @@ void Database::garbage_collector(Database* dbb)
 					relation = MET_lookup_relation_id(tdbb, relID, false);
 					if (!relation || (relation->rel_flags & (REL_deleted | REL_deleting)))
 					{
-						delete gc_bitmap;
 						gc_bitmap = NULL;
 						gc->removeRelation(relID);
 					}
@@ -5408,8 +5407,11 @@ void Database::garbage_collector(Database* dbb)
 					if (gc_bitmap)
 					{
 						jrd_rel::GCShared gcGuard(tdbb, relation);
-						if (!gcGuard.gcEnabled())
+						if (!gcGuard.gcEnabled() ||
+							(relation->rel_flags & (REL_deleted | REL_deleting | REL_check_existence)))
+						{
 							continue;
+						}
 
 						rpb.rpb_relation = relation;
 
@@ -5420,6 +5422,12 @@ void Database::garbage_collector(Database* dbb)
 							if (!(dbb->dbb_flags & DBB_garbage_collector))
 							{
 								gc_exit = true;
+								break;
+							}
+
+							if (relation->rel_flags & (REL_deleting | REL_deleted | REL_check_existence |
+								REL_gc_disabled | REL_gc_blocking))
+							{
 								break;
 							}
 
@@ -5457,13 +5465,8 @@ void Database::garbage_collector(Database* dbb)
 									break;
 								}
 
-								if (relation->rel_flags & REL_deleting)
-								{
-									rel_exit = true;
-									break;
-								}
-
-								if (relation->rel_flags & REL_gc_disabled)
+								if (relation->rel_flags & (REL_deleting | REL_deleted | REL_check_existence |
+									REL_gc_disabled | REL_gc_blocking))
 								{
 									rel_exit = true;
 									break;
@@ -5491,7 +5494,6 @@ void Database::garbage_collector(Database* dbb)
 						if (gc_exit)
 							break;
 
-						delete gc_bitmap;
 						gc_bitmap = NULL;
 					}
 				}
@@ -5532,6 +5534,7 @@ void Database::garbage_collector(Database* dbb)
 		{
 			ex.stuffException(&status_vector);
 			iscDbLogStatus(dbb->dbb_filename.c_str(), &status_vector);
+			CCH_unwind(tdbb, false);
 			// continue execution to clean up
 		}
 

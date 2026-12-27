@@ -5107,29 +5107,41 @@ static bool delete_relation(thread_db* tdbb, SSHORT phase, DeferredWork* work, j
 		if (relation->rel_sweep_count)
 			raiseRelationInUseError(relation);
 
-		// Free any memory associated with the relation's garbage collection bitmap
-		if (dbb->dbb_garbage_collector) {
-			dbb->dbb_garbage_collector->removeRelation(relation->rel_id);
-		}
+		{ // scope for gcLock
+			// Prevent background/cooperative garbage collection from other attachments
+			// from walking this relation while its pages are being freed.
+			jrd_rel::GCExclusive gcLock(tdbb, relation);
+			if (!relation->isView() && !relation->isTemporary() &&
+				!relation->isVirtual() && !relation->rel_file)
+			{
+				if (!gcLock.acquire(-60))
+					raiseRelationInUseError(relation);
+			}
 
-		if (relation->rel_file) {
-		    EXT_fini(relation, false);
-		}
+			// Free any memory associated with the relation's garbage collection bitmap
+			if (dbb->dbb_garbage_collector) {
+				dbb->dbb_garbage_collector->removeRelation(relation->rel_id);
+			}
 
-		if (relation->isTemporary())
-		{
-			// release pages, allocated for current GTT instance
-			AutoSetRestoreFlag<ULONG> tmpSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, false);
-			relation->delPages(tdbb);
-		}
+			if (relation->rel_file) {
+			    EXT_fini(relation, false);
+			}
 
-		RelationPages* const relPages = relation->getBasePages();
-		if (relPages->rel_index_root) {
-			IDX_delete_indices(tdbb, relation, relPages);
-		}
+			if (relation->isTemporary())
+			{
+				// release pages, allocated for current GTT instance
+				AutoSetRestoreFlag<ULONG> tmpSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, false);
+				relation->delPages(tdbb);
+			}
 
-		if (relPages->rel_pages) {
-			DPM_delete_relation(tdbb, relation);
+			RelationPages* const relPages = relation->getBasePages();
+			if (relPages->rel_index_root) {
+				IDX_delete_indices(tdbb, relation, relPages);
+			}
+
+			if (relPages->rel_pages) {
+				DPM_delete_relation(tdbb, relation);
+			}
 		}
 
 		// if this is a view (or even if we don't know), delete dependency lists
