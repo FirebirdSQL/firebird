@@ -871,44 +871,49 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 	// will need it eventually to clean up blobs and indices. If the record
 	// has changed in between, stop now before things get worse.
 
-	record_param temp = *rpb;
-	if (!DPM_get(tdbb, &temp, LCK_read))
-		return;
+	record_param temp;
+	AutoLock gcLockGuard(tdbb);
+
+	while (true)
+	{
+		temp = *rpb;
+		if (!DPM_get(tdbb, &temp, LCK_read))
+			return;
 
 #ifdef VIO_DEBUG
-	VIO_trace(DEBUG_WRITES_INFO,
-		"   record  %" SLONGFORMAT":%d, rpb_trans %" SQUADFORMAT
-		", flags %d, back %" SLONGFORMAT":%d, fragment %" SLONGFORMAT":%d\n",
-		temp.rpb_page, temp.rpb_line, temp.rpb_transaction_nr,
-		temp.rpb_flags, temp.rpb_b_page, temp.rpb_b_line,
-		temp.rpb_f_page, temp.rpb_f_line);
-
-	if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
-		temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
-	{
 		VIO_trace(DEBUG_WRITES_INFO,
-			"    wrong record!)\n");
-	}
+			"   record  %" SLONGFORMAT":%d, rpb_trans %" SQUADFORMAT
+			", flags %d, back %" SLONGFORMAT":%d, fragment %" SLONGFORMAT":%d\n",
+			temp.rpb_page, temp.rpb_line, temp.rpb_transaction_nr,
+			temp.rpb_flags, temp.rpb_b_page, temp.rpb_b_line,
+			temp.rpb_f_page, temp.rpb_f_line);
+
+		if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
+			temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
+		{
+			VIO_trace(DEBUG_WRITES_INFO,
+				"    wrong record!)\n");
+		}
 #endif
 
-	if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
-		temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
-	{
-		CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
-		return;
-	}
+		if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
+			temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
+		{
+			CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
+			return;
+		}
 
-	AutoLock gcLockGuard(tdbb, lockGCActive(tdbb, transaction, &temp));
+		gcLockGuard = lockGCActive(tdbb, transaction, &temp);
 
-	if (!gcLockGuard)
-	{
+		if (gcLockGuard)
+			break;
+
 		CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
 
 		// Wait until the other attachment finishes backing out this record.
 		// The page latch is released first so blocking ASTs can deliver the
 		// page lock while LCK_lock() checks out of the attachment.
 		waitGCActive(tdbb, &temp);
-		return;
 	}
 
 	RecordStack going, staying;
