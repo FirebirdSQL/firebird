@@ -747,6 +747,11 @@ inline bool checkGCActive(thread_db* tdbb, record_param* rpb, int& state)
 	return false;
 }
 
+// Wait until another attachment finishes the backout of the given record.
+// The record page must not be latched by the caller. The lock manager checks out
+// of the attachment while waiting, so blocking ASTs could be delivered. It is
+// important in Classic, as the backout may need the page lock owned by us.
+
 inline void waitGCActive(thread_db* tdbb, const record_param* rpb)
 {
 	Lock temp_lock(tdbb, sizeof(SINT64), LCK_record_gc);
@@ -829,7 +834,7 @@ inline bool needDfw(thread_db* tdbb, const jrd_tra* transaction)
 	return !((transaction->tra_flags & TRA_system) || (tdbb->tdbb_flags & TDBB_dont_post_dfw));
 }
 
-void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
+bool VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 {
 /**************************************
  *
@@ -850,6 +855,11 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
  *	been backed out, depending on whether we encountered conflict.
  *	But this record is doomed, and if we don't get it somebody
  *	will.
+ *
+ *	Returns false if the record is being backed out by another attachment
+ *	right now, i.e. its record GC lock is busy. A caller that is going to
+ *	retry must wait for that attachment (see waitGCActive) rather than
+ *	retry at once. Returns true in all other cases.
  *
  **************************************/
 	SET_TDBB(tdbb);
@@ -873,7 +883,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 
 	record_param temp = *rpb;
 	if (!DPM_get(tdbb, &temp, LCK_read))
-		return;
+		return true;
 
 #ifdef VIO_DEBUG
 	VIO_trace(DEBUG_WRITES_INFO,
@@ -895,7 +905,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 		temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
 	{
 		CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
-		return;
+		return true;
 	}
 
 	AutoLock gcLockGuard(tdbb, lockGCActive(tdbb, transaction, &temp));
@@ -903,7 +913,13 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 	if (!gcLockGuard)
 	{
 		CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
-		return;
+
+		// Caller's rpb could point to the last fragment read by VIO_data(), while
+		// the record GC lock is identified by the position of the record header
+
+		rpb->rpb_page = temp.rpb_page;
+		rpb->rpb_line = temp.rpb_line;
+		return false;
 	}
 
 	RecordStack going, staying;
@@ -944,13 +960,13 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 		while (true)
 		{
 			if (!DPM_get(tdbb, &temp, LCK_read))
-				return;
+				return true;
 
 			if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
 				temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
 			{
 				CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
-				return;
+				return true;
 			}
 
 			if (temp.rpb_flags & rpb_delta)
@@ -979,7 +995,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 	// Re-fetch the record.
 
 	if (!DPM_get(tdbb, rpb, LCK_write))
-		return;
+		return true;
 
 #ifdef VIO_DEBUG
 	if (temp2.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
@@ -996,7 +1012,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 		rpb->rpb_transaction_nr != temp2.rpb_transaction_nr)
 	{
 		CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
-		return;
+		return true;
 	}
 
 	// even if the record isn't suspicious, it may have changed a little
@@ -1023,7 +1039,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 			if (!DPM_get(tdbb, rpb, LCK_write))
 			{
 				fb_assert(false);
-				return;
+				return true;
 			}
 
 			if (rpb->rpb_b_page != temp2.rpb_b_page || rpb->rpb_b_line != temp2.rpb_b_line ||
@@ -1031,7 +1047,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 			{
 				fb_assert(false);
 				CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
-				return;
+				return true;
 			}
 
 			fb_assert(rpb->rpb_flags & rpb_gc_active);
@@ -1048,7 +1064,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 		delete_record(tdbb, rpb, 0, NULL);
 
 		tdbb->bumpStats(RecordStatType::BACKOUTS, relation->getId());
-		return;
+		return true;
 	}
 
 	// If both record versions are on the same page, things are a little simpler
@@ -1073,7 +1089,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 		if (!DPM_get(tdbb, rpb, LCK_write))
 		{
 			fb_assert(false);
-			return;
+			return true;
 		}
 
 		if (rpb->rpb_b_page != temp2.rpb_b_page || rpb->rpb_b_line != temp2.rpb_b_line ||
@@ -1081,7 +1097,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 		{
 			fb_assert(false);
 			CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
-			return;
+			return true;
 		}
 
 		fb_assert(rpb->rpb_flags & rpb_gc_active);
@@ -1136,6 +1152,7 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 	}
 
 	tdbb->bumpStats(RecordStatType::BACKOUTS, relation->getId());
+	return true;
 }
 
 
@@ -1456,7 +1473,8 @@ bool VIO_chase_record_version(thread_db* tdbb, record_param* rpb,
 			}
 
 			CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
-			VIO_backout(tdbb, rpb, transaction);
+			if (!VIO_backout(tdbb, rpb, transaction))
+				waitGCActive(tdbb, rpb);
 
 			if (!DPM_get(tdbb, rpb, LCK_read))
 				return false;
@@ -2917,7 +2935,8 @@ bool VIO_garbage_collect(thread_db* tdbb, record_param* rpb, jrd_tra* transactio
 		if (state == tra_dead)
 		{
 			CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
-			VIO_backout(tdbb, rpb, transaction);
+			if (!VIO_backout(tdbb, rpb, transaction))
+				waitGCActive(tdbb, rpb);
 		}
 		else
 		{
@@ -3128,7 +3147,8 @@ bool VIO_get_current(thread_db* tdbb,
 				if (!gcGuard.gcEnabled())
 					return !foreign_key;
 
-				VIO_backout(tdbb, rpb, transaction);
+				if (!VIO_backout(tdbb, rpb, transaction))
+					waitGCActive(tdbb, rpb);
 			}
 			continue;
 		}
@@ -3226,7 +3246,8 @@ bool VIO_get_current(thread_db* tdbb,
 				if (!gcGuard.gcEnabled())
 					return !foreign_key;
 
-				VIO_backout(tdbb, rpb, transaction);
+				if (!VIO_backout(tdbb, rpb, transaction))
+					waitGCActive(tdbb, rpb);
 			}
 			break;
 
@@ -6984,7 +7005,8 @@ static PrepareResult prepare_update(thread_db* tdbb, jrd_tra* transaction, TraNu
 			break;
 		}
 
-		VIO_backout(tdbb, rpb, transaction);
+		if (!VIO_backout(tdbb, rpb, transaction))
+			waitGCActive(tdbb, rpb);
 	}
 
 	return PrepareResult::SUCCESS;
