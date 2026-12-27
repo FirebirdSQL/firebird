@@ -1819,8 +1819,6 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 
 			~CteCleanup()
 			{
-				dsqlScratch->checkUnusedCTEs();
-
 				if (dsqlScratch)
 					dsqlScratch->clearCTEs();
 			}
