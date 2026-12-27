@@ -203,6 +203,8 @@ Statement::Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb)
 		csb->outerMessagesMap.clear();
 		csb->outerVarsMap.clear();
 		csb->outerLocalTablesMap.clear();
+		csb->outerCursorsMap.clear();
+		csb->csb_cursors.clear();
 		csb->csb_rpt.free();
 		csb->csb_resources = nullptr;
 	}
@@ -1063,17 +1065,20 @@ bool Request::isRoot() const
 	return this == statement->rootRequest();
 }
 
-Request* Request::getLocalTableRequest(bool outerDecl)
+// Get the request of the main routine when running a subroutine.
+Request* Request::getMainRequest()
 {
 	Request* request = this;
 
-	if (outerDecl)
-	{
-		while (request->getStatement()->parentStatement)
-			request = request->req_caller;
-	}
+	while (request->getStatement()->parentStatement)
+		request = request->req_caller;
 
 	return request;
+}
+
+Request* Request::getLocalTableRequest(bool outerDecl)
+{
+	return outerDecl ? getMainRequest() : this;
 }
 
 jrd_tra* Request::getLocalTableTransaction() const

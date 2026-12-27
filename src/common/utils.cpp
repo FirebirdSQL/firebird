@@ -1674,7 +1674,7 @@ constexpr bool GROWS_UP = false;
 #endif
 
 // Safe space to cover work between checks and construction of exceptions
-constexpr StackSize STACK_RESERVE = 32 * 1024;
+constexpr StackSize STACK_RESERVE = 128 * 1024;
 
 struct StackBounds
 {

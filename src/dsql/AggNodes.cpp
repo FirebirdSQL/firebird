@@ -2110,16 +2110,13 @@ void PercentileAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	else
 	{
 		DsqlDescMaker::fromNode(dsqlScratch, desc, valueArg, true);
+
 		if (desc->isDecOrInt128())
-		{
 			desc->makeDecimal128();
-			desc->setNullable(true);
-		}
 		else
-		{
 			desc->makeDouble();
-			desc->setNullable(true);
-		}
+
+		desc->setNullable(true);
 	}
 }
 
@@ -2146,15 +2143,11 @@ void PercentileAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc
 	{
 		valueArg->getDesc(tdbb, csb, desc);
 		if (desc->isDecOrInt128())
-		{
 			desc->makeDecimal128();
-			desc->setNullable(true);
-		}
 		else
-		{
 			desc->makeDouble();
-			desc->setNullable(true);
-		}
+
+		desc->setNullable(true);
 	}
 }
 
@@ -3844,10 +3837,16 @@ void StdDevAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	if (desc->isNull())
 		return;
 
+	// makeDecimal128() and makeDouble() re-create the descriptor and clear its
+	// flags, therefore mark the result as nullable again - the aggregates we
+	// implement here return NULL for a degenerate set of values.
+
 	if (desc->isDecOrInt128())
 		desc->makeDecimal128();
 	else
 		desc->makeDouble();
+
+	desc->setNullable(true);
 }
 
 void StdDevAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
@@ -3986,7 +3985,7 @@ dsc* StdDevAggNode::aggExecute(thread_db* tdbb, Request* request) const
 				dec = impure2->dec.x2.sub(decSt, dec);
 				dec = dec.div(decSt, cnt);
 
-				if (type == TYPE_STDDEV_SAMP)
+				if (type == TYPE_STDDEV_POP)
 					dec = dec.sqrt(decSt);
 			}
 			else
@@ -4052,10 +4051,16 @@ void CorrAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	if (desc->isNull())
 		return;
 
+	// makeDecimal128() and makeDouble() re-create the descriptor and clear its
+	// flags, therefore mark the result as nullable again - the aggregates we
+	// implement here return NULL for a degenerate set of values.
+
 	if (desc->isDecOrInt128())
 		desc->makeDecimal128();
 	else
 		desc->makeDouble();
+
+	desc->setNullable(true);
 }
 
 void CorrAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
@@ -4328,10 +4333,16 @@ void RegrAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	if (desc->isNull())
 		return;
 
+	// makeDecimal128() and makeDouble() re-create the descriptor and clear its
+	// flags, therefore mark the result as nullable again - the aggregates we
+	// implement here return NULL for a degenerate set of values.
+
 	if (desc->isDecOrInt128())
 		desc->makeDecimal128();
 	else
 		desc->makeDouble();
+
+	desc->setNullable(true);
 }
 
 void RegrAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)

@@ -3371,6 +3371,52 @@ bool BTR_cleanup_index(thread_db* tdbb, const QualifiedName& relName, jrd_tra* t
 }
 
 
+bool BTR_is_slot_used(thread_db* tdbb, RelationPermanent* relation, const PageNumber& rootPage, MetaId id)
+{
+/**************************************
+ *
+ *	B T R _ i s _ s l o t _ u s e d
+ *
+ **************************************
+ *
+ * Functional description
+ *	Check if an index root page slot is in use,
+ *	finishing a pending index deletion if possible.
+ *
+ **************************************/
+	SET_TDBB(tdbb);
+
+	WIN window(rootPage);
+	auto root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+	bool used = false;
+
+	if (id < root->irt_count)
+	{
+		switch (modifyIrtRepeat(tdbb, &root->irt_rpt[id], relation, &window, id))
+		{
+			case ModifyIrtRepeatValue::Skip:
+			case ModifyIrtRepeatValue::Modified:
+				// buffer could be released and refetched by modifyIrtRepeat
+				root = (index_root_page*) window.win_buffer;
+				break;
+
+			case ModifyIrtRepeatValue::Relock:
+				root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+				break;
+
+			case ModifyIrtRepeatValue::Deleted:
+				return false;
+		}
+
+		used = root->irt_rpt[id].isUsed();
+	}
+
+	CCH_RELEASE(tdbb, &window);
+
+	return used;
+}
+
+
 void BTR_remove(thread_db* tdbb, WIN* root_window, index_insertion* insertion)
 {
 /**************************************
@@ -7924,7 +7970,7 @@ static INT64_KEY make_int64_key(SINT64 q, SSHORT scale)
 	// being mapped to the same key.
 
 	int n = 0;
-	const FB_UINT64 uq = (FB_UINT64) ((q >= 0) ? q : -q);	// absolute value
+	const FB_UINT64 uq = fb_utils::abs64(q);
 
 	while (uq < int64_scale_control[n].limit)
 		n++;

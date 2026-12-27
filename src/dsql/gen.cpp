@@ -291,9 +291,13 @@ void GEN_statement(DsqlCompilerScratch* scratch, DmlNode* node)
 	// To parse sub-routines messages, they must not have that begin...end pair.
 	// And since it appears to be unnecessary for execute block too, do not generate them.
 	if (!block)
+	{
 		scratch->appendUChar(blr_begin);
 
-	scratch->putOuterMaps();
+		// Blocks put the outer maps after their messages, see ExecBlockNode::genBlr.
+		scratch->putOuterMaps();
+	}
+
 	GEN_hidden_variables(scratch);
 
 	switch (statement->getType())
@@ -751,17 +755,21 @@ void GEN_sort(DsqlCompilerScratch* dsqlScratch, UCHAR blrVerb, ValueListNode* li
 // Write a context number into the BLR buffer. Check for possible overflow.
 void GEN_stuff_context(DsqlCompilerScratch* dsqlScratch, const dsql_ctx* context)
 {
-	if (context->ctx_context > MAX_UCHAR)
+	const USHORT contextNumber = dsqlScratch->remapContext(context->ctx_context);
+
+	if (contextNumber > MAX_UCHAR)
 		ERRD_post(Arg::Gds(isc_too_many_contexts));
 
-	dsqlScratch->appendUChar(context->ctx_context);
+	dsqlScratch->appendUChar(contextNumber);
 
 	if (context->ctx_flags & CTX_recursive)
 	{
-		if (context->ctx_recursive > MAX_UCHAR)
+		const USHORT recursiveNumber = dsqlScratch->remapContext(context->ctx_recursive);
+
+		if (recursiveNumber > MAX_UCHAR)
 			ERRD_post(Arg::Gds(isc_too_many_contexts));
 
-		dsqlScratch->appendUChar(context->ctx_recursive);
+		dsqlScratch->appendUChar(recursiveNumber);
 	}
 }
 
@@ -769,6 +777,8 @@ void GEN_stuff_context(DsqlCompilerScratch* dsqlScratch, const dsql_ctx* context
 // Write a context number into the BLR buffer. Check for possible overflow.
 void GEN_stuff_context_number(DsqlCompilerScratch* dsqlScratch, USHORT contextNumber)
 {
+	contextNumber = dsqlScratch->remapContext(contextNumber);
+
 	if (contextNumber > MAX_UCHAR)
 		ERRD_post(Arg::Gds(isc_too_many_contexts));
 

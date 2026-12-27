@@ -70,4 +70,36 @@ BOOST_AUTO_TEST_CASE(StackValidSizeTest)
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+BOOST_AUTO_TEST_SUITE(Abs64Tests)
+
+// A signed overflow is not allowed in a constant expression, thus the compiler checks here
+// that abs64() has no undefined behaviour for MIN_SINT64.
+static_assert(fb_utils::abs64(MIN_SINT64) == static_cast<FB_UINT64>(MAX_SINT64) + 1);
+
+BOOST_AUTO_TEST_CASE(Abs64Test)
+{
+	struct
+	{
+		SINT64 value;
+		FB_UINT64 expected;
+	} const tests[] =
+	{
+		{0, 0},
+		{1, 1},
+		{-1, 1},
+		{MAX_SLONG, 2147483647u},
+		{MIN_SLONG, 2147483648u},
+		{MAX_SINT64, static_cast<FB_UINT64>(MAX_SINT64)},
+		{MIN_SINT64 + 1, static_cast<FB_UINT64>(MAX_SINT64)},
+		{MIN_SINT64, static_cast<FB_UINT64>(MAX_SINT64) + 1}
+	};
+
+	for (const auto& test : tests)
+	{
+		const volatile SINT64 value = test.value;	// calculate at run time
+		BOOST_TEST(fb_utils::abs64(value) == test.expected);
+	}
+}
+
+BOOST_AUTO_TEST_SUITE_END()
 BOOST_AUTO_TEST_SUITE_END()
