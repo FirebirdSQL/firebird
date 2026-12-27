@@ -533,6 +533,12 @@ public:
 		}
 	}
 
+	// The version upgrade of a not yet scanned entry was undone: its first scan will do it again
+	void tagVersionUpgrade()
+	{
+		cacheFlags.fetch_or(CacheFlag::DB_VERSION, atomics::memory_order_release);
+	}
+
 	bool isReady()
 	{
 		return (state == READY) || ((thd == Thread::getCurrentThreadId()) && (state == SCANNING));
@@ -955,6 +961,38 @@ public:
 	static int getObjectType()
 	{
 		return Versioned::objectType();
+	}
+
+	// The new format of the version created by the current transaction was undone with a savepoint
+	// (relations only: they are the objects whose scan makes a new format, see jrd_rel::scan).
+	// Called during undo: must not throw.
+	void redoVersion(thread_db* tdbb) noexcept
+	{
+		try
+		{
+			HazardPtr<ListEntry<Versioned>> entry(list);
+
+			if (!entry || (entry->getFlags() & CacheFlag::COMMITTED) ||
+				entry->isBusy(TransactionNumber::current(tdbb)))
+			{
+				return;
+			}
+
+			if (!entry->isReady())
+			{
+				// Not scanned yet - the first scan makes the format
+				entry->tagVersionUpgrade();
+				return;
+			}
+
+			// The object may be in use and a scan only adds to it: don't rescan it,
+			// put a fresh version on top, as newVersion() does over a ready one
+			storeObject(tdbb, nullptr, CacheFlag::TAG_FOR_UPDATE);
+		}
+		catch (...)
+		{
+			// Leave the version as it is: the format stays as the undo left it
+		}
 	}
 
 	void newVersion(thread_db* tdbb)

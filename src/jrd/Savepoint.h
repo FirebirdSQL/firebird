@@ -125,6 +125,20 @@ namespace Jrd
 		LttUndoItem* next;
 	};
 
+	// A relation whose new record format was made under a savepoint
+
+	class NewFormatItem
+	{
+	public:
+		explicit NewFormatItem(MetaId aRelationId)
+			: relationId(aRelationId),
+			  next(nullptr)
+		{}
+
+		MetaId relationId;
+		NewFormatItem* next;
+	};
+
 	// Savepoint class
 
 	class Savepoint
@@ -158,6 +172,13 @@ namespace Jrd
 				LttUndoItem* next = m_lttActions->next;
 				delete m_lttActions;
 				m_lttActions = next;
+			}
+
+			while (m_newFormats)
+			{
+				NewFormatItem* next = m_newFormats->next;
+				delete m_newFormats;
+				m_newFormats = next;
 			}
 		}
 
@@ -252,6 +273,8 @@ namespace Jrd
 		VerbAction* createAction(thread_db* tdbb, jrd_rel* relation, FB_UINT64 tempInstanceId = 0);
 		void createLttAction(LttUndoItem::UndoType type, const QualifiedName& name,
 			LocalTemporaryTable* original = nullptr);
+		void addNewFormat(MetaId relationId);
+		bool hasNewFormat(MetaId relationId) const;
 
 		void cleanupTempData();
 		void discardTempFrameActions(const jrd_rel* relation, FB_UINT64 tempInstanceId);
@@ -353,6 +376,7 @@ namespace Jrd
 		Savepoint* m_next = nullptr;			// next savepoint in the list
 		VerbAction* m_actions = nullptr;		// verb action list
 		LttUndoItem* m_lttActions = nullptr;	// LTT undo action list
+		NewFormatItem* m_newFormats = nullptr;	// relations whose new format was made under this savepoint
 	};
 
 	// Start a savepoint and rollback it in destructor,
