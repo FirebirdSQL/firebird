@@ -22,6 +22,7 @@
 // contains the main() and not shared routines for fbguard
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 
 #ifdef HAVE_STRING_H
@@ -204,7 +205,7 @@ int CLIB_ROUTINE main( int argc, char **argv)
 		if (child_pid == -1)
 		{
 			// could not fork the server
-			gds__log("%s: guardian could not start server\n", prog_name/*, process_name*/);
+			Firebird::Logger::log(Firebird::LogLevel::Fatal, "%s: guardian could not start server\n", prog_name/*, process_name*/);
 			fprintf(stderr, "%s: Could not start server\n", prog_name/*, process_name*/);
 			UTIL_ex_unlock(fd_guard);
 			exit(-4);
@@ -220,7 +221,7 @@ int CLIB_ROUTINE main( int argc, char **argv)
 			}
 			else
 			{
-				gds__log("%s: guardian could not open %s for writing, error %d\n",
+				Firebird::Logger::log(Firebird::LogLevel::Warning, "%s: guardian could not open %s for writing, error %d\n",
 						 prog_name, pidfilename, errno);
 			}
 		}
@@ -239,18 +240,18 @@ int CLIB_ROUTINE main( int argc, char **argv)
 				ret_code = UTIL_shutdown_child(child_pid, timeout_term, 1);
 				if (ret_code < 0)
 				{
-					gds__log("%s: error while shutting down %s (%d)\n",
+					Firebird::Logger::log(Firebird::LogLevel::Error, "%s: error while shutting down %s (%d)\n",
 							 prog_name, process_name, errno);
 					guard_exit_code = -6;
 				}
 				else if (ret_code == 1) {
-					gds__log("%s: %s killed (did not terminate)\n", prog_name, process_name);
+					Firebird::Logger::log(Firebird::LogLevel::Warning, "%s: %s killed (did not terminate)\n", prog_name, process_name);
 				}
 				else if (ret_code == 2) {
-					gds__log("%s: unable to shutdown %s\n", prog_name, process_name);
+					Firebird::Logger::log(Firebird::LogLevel::Error, "%s: unable to shutdown %s\n", prog_name, process_name);
 				}
 				else {
-					gds__log("%s: %s terminated\n", prog_name, process_name);
+					Firebird::Logger::log(Firebird::LogLevel::Info, "%s: %s terminated\n", prog_name, process_name);
 				}
 			}
 			break;
@@ -260,18 +261,18 @@ int CLIB_ROUTINE main( int argc, char **argv)
 			// check for startup error
 			if (ret_code == STARTUP_ERROR)
 			{
-				gds__log("%s: %s terminated due to startup error (%d)\n",
+				Firebird::Logger::log(Firebird::LogLevel::Error, "%s: %s terminated due to startup error (%d)\n",
 						 prog_name, process_name, ret_code);
 				if (option == IGNORE)
 				{
-					gds__log("%s: %s terminated due to startup error (%d)\n Trying again\n",
+					Firebird::Logger::log(Firebird::LogLevel::Error, "%s: %s terminated due to startup error (%d)\n Trying again\n",
 						 prog_name, process_name, ret_code);
 
 					done = false;	// Try it again, Sam (even if it is a startup error) FSG 8.11.2000
 				}
 				else
 				{
-					gds__log("%s: %s terminated due to startup error (%d)\n",
+					Firebird::Logger::log(Firebird::LogLevel::Error, "%s: %s terminated due to startup error (%d)\n",
 							 prog_name, process_name, ret_code);
 
 					done = true;	// do not restart we have a startup problem
@@ -279,7 +280,7 @@ int CLIB_ROUTINE main( int argc, char **argv)
 			}
 			else
 			{
-				gds__log("%s: %s terminated abnormally (%d)\n", prog_name, process_name, ret_code);
+				Firebird::Logger::log(Firebird::LogLevel::Error, "%s: %s terminated abnormally (%d)\n", prog_name, process_name, ret_code);
 				if (option == FOREVER || option == IGNORE)
 					done = false;
 			}
@@ -287,7 +288,7 @@ int CLIB_ROUTINE main( int argc, char **argv)
 		else
 		{
 			// Normal shutdown - don't restart the server
-			gds__log("%s: %s normal shutdown.\n", prog_name, process_name);
+			Firebird::Logger::log(Firebird::LogLevel::Info, "%s: %s normal shutdown.\n", prog_name, process_name);
 			done = true;
 		}
 	} while (!done);

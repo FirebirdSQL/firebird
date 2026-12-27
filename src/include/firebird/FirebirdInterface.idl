@@ -1886,13 +1886,19 @@ version:	// 5.0 => 6.0 Alpha1
 
 interface LogContext : Versioned
 {
-	const uint FLAG_FATAL = 0x1;	// the process is about to terminate
+	// Higher values are more severe. There are gaps, so levels may be added in the future:
+	// compare with >= instead of expecting only the values below.
+	const uint LEVEL_DEBUG = 10;
+	const uint LEVEL_INFO = 20;
+	const uint LEVEL_WARNING = 30;
+	const uint LEVEL_ERROR = 40;
+	const uint LEVEL_FATAL = 50;	// the process is about to terminate
 
 	// Formatted message
 	const string getFormattedMessage();
 
-	// Combination of FLAG_* constants
-	uint getFlags();
+	// Severity of the message, see LEVEL_* constants
+	uint getLevel();
 
 	// Key/value fields describing the context in which the message was logged
 	uint getFieldCount();
@@ -1907,7 +1913,10 @@ interface LogContext : Versioned
 interface LogContextBuilder : Disposable
 {
 	void setFormattedMessage(Status status, const string formattedMessage);
-	void setFlags(Status status, uint flags);	// combination of LogContext::FLAG_*
+
+	// Severity of the message, see LogContext::LEVEL_* constants.
+	// The default is LEVEL_INFO, used when this method is not called.
+	void setLevel(Status status, uint level);
 
 	// Key and value are copied. Fields with null key or value are ignored.
 	void addField(Status status, const string key, const string value);

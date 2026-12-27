@@ -81,6 +81,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -423,7 +424,7 @@ static THREAD_ENTRY_DECLARE inet_connect_wait_thread(THREAD_ENTRY_PARAM)
 		}
 		catch (const Exception& )
 		{
-			gds__log("INET: can't start worker thread, connection terminated");
+			Logger::log(LogLevel::Error, "INET: can't start worker thread, connection terminated");
 			port->disconnect(NULL, NULL);
 		}
 	}
@@ -508,7 +509,7 @@ static THREAD_ENTRY_DECLARE xnet_connect_wait_thread(THREAD_ENTRY_PARAM)
 			}
 			catch (const Exception&)
 			{
-				gds__log("XNET: can't start worker thread, connection terminated");
+				Logger::log(LogLevel::Error, "XNET: can't start worker thread, connection terminated");
 				port->disconnect(NULL, NULL);
 			}
 		}
@@ -678,14 +679,14 @@ static HANDLE parse_args(LPCSTR lpszArgs, USHORT* pserver_flag, bool* connection
 							const HANDLE parent_handle = OpenProcess(PROCESS_DUP_HANDLE, FALSE, parent_id);
 							if (!parent_handle)
 							{
-								gds__log("SERVER: OpenProcess failed. Errno = %d, parent PID = %d", GetLastError(), parent_id);
+								Logger::log(LogLevel::Fatal, "SERVER: OpenProcess failed. Errno = %d, parent PID = %d", GetLastError(), parent_id);
 								exit(FINI_ERROR);
 							}
 
 							if (!DuplicateHandle(parent_handle, connection_handle, GetCurrentProcess(), &connection_handle,
 									0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE))
 							{
-								gds__log("SERVER: DuplicateHandle failed. Errno = %d, parent PID = %d", GetLastError(), parent_id);
+								Logger::log(LogLevel::Fatal, "SERVER: DuplicateHandle failed. Errno = %d, parent PID = %d", GetLastError(), parent_id);
 								exit(FINI_ERROR);
 							}
 
@@ -802,7 +803,7 @@ static int wait_threads(const int, const int, void*)
 	server_shutdown = true;
 
 	if (!ThreadCounter::wait()) {
-		gds__log("Timeout expired during remote server shutdown");
+		Logger::log(LogLevel::Warning, "Timeout expired during remote server shutdown");
 	}
 
 	return FB_SUCCESS;

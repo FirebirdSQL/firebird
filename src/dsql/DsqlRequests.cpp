@@ -775,7 +775,7 @@ void DsqlDmlRequest::executeReceiveWithRestarts(thread_db* tdbb, jrd_tra** traHa
 		numTries++;
 		if (numTries >= MAX_RESTARTS)
 		{
-			Logger::log("Update conflict: unable to get a stable set of rows in the source tables\n"
+			Logger::log(LogLevel::Warning, "Update conflict: unable to get a stable set of rows in the source tables\n"
 				"\tafter %d attempts of restart.\n"
 				"\tQuery:\n%s\n", numTries, request->getStatement()->sqlText->c_str() );
 		}

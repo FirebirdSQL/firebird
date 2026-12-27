@@ -31,6 +31,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -138,7 +139,11 @@ static void logSecurityDatabaseError(const char* path, ISC_STATUS* status)
 		return;
 
 	Syslog::Record(Syslog::Error, "Security database error");
-	gds__log_status(path, status);
+
+	string text;
+	text.printf("Database: %s", path);
+	iscLogStatus(text.c_str(), status, LogLevel::Fatal);
+
 	if (isatty(2))
 	{
 		gds__put_error(path);
@@ -337,7 +342,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 							}
 							else
 							{
-								gds__log("Switch -P ignored in CS mode\n");
+								Logger::log(LogLevel::Warning, "Switch -P ignored in CS mode\n");
 							}
 						}
 						else
@@ -384,7 +389,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 		{
 			if (classic)
 			{
-				gds__log("Server misconfigured - to start it from (x)inetd add ServerMode=Classic to firebird.conf");
+				Logger::log(LogLevel::Fatal, "Server misconfigured - to start it from (x)inetd add ServerMode=Classic to firebird.conf");
 				Syslog::Record(Syslog::Error, "Server misconfigured - add ServerMode=Classic to firebird.conf");
 				exit(STARTUP_ERROR);
 			}
@@ -421,7 +426,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 		if (chdir(TEMP_DIR))
 		{
 			// error on changing the directory
-			gds__log("Could not change directory to %s due to errno %d", TEMP_DIR, errno);
+			Logger::log(LogLevel::Warning, "Could not change directory to %s due to errno %d", TEMP_DIR, errno);
 		}
 
 #ifdef FB_RAISE_LIMITS
@@ -517,7 +522,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 						close(f);
 				}
 				else
-					gds__log("Unable to open file %s for output redirection", redirection_file);
+					Logger::log(LogLevel::Warning, "Unable to open file %s for output redirection", redirection_file);
 			}
 		}
 
@@ -588,7 +593,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 				}
 				else if (unixPid < 0)
 				{
-					gds__log("Unable to start Unix listener process");
+					Logger::log(LogLevel::Error, "Unable to start Unix listener process");
 					unixPid = 0;
 				}
 			}
@@ -601,7 +606,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 			}
 			catch (const Exception& ex)
 			{
-				iscLogException("INET server startup error", ex);
+				iscLogException("INET server startup error", ex, LogLevel::Fatal);
 				if (getpid() == serverPid)
 				{
 					terminateUnixListener(unixPid);
@@ -643,7 +648,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 			port = INET_server(channel);
 			if (!port)
 			{
-				gds__log("Unable to start INET_server");
+				Logger::log(LogLevel::Fatal, "Unable to start INET_server");
 				Syslog::Record(Syslog::Error, "Unable to start INET_server");
 				exit(STARTUP_ERROR);
 			}
@@ -715,7 +720,7 @@ int CLIB_ROUTINE main( int argc, char** argv)
 		const ISC_STATUS* status = st.begin();
 		fb_interpret(s, sizeof(s), &status);
 
-		iscLogException("Firebird startup error:", ex);
+		iscLogException("Firebird startup error:", ex, LogLevel::Fatal);
 		Syslog::Record(Syslog::Error, "Firebird startup error");
 		Syslog::Record(Syslog::Error, s);
 
@@ -797,13 +802,13 @@ static void raiseLimit(int resource)
 			lim.rlim_cur = lim.rlim_max;
 			if (os_utils::setrlimit(resource, &lim) != 0)
 			{
-				gds__log("setrlimit() failed, errno=%d", errno);
+				Logger::log(LogLevel::Warning, "setrlimit() failed, errno=%d", errno);
 			}
 		}
 	}
 	else
 	{
-		gds__log("getrlimit() failed, errno=%d", errno);
+		Logger::log(LogLevel::Warning, "getrlimit() failed, errno=%d", errno);
 	}
 }
 #endif // FB_RAISE_LIMITS

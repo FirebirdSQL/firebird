@@ -519,7 +519,7 @@ LPSECURITY_ATTRIBUTES ISC_get_security_desc()
 #endif
 
 
-void iscLogStatus(const TEXT* text, const ISC_STATUS* status_vector)
+void iscLogStatus(const TEXT* text, const ISC_STATUS* status_vector, std::optional<Firebird::LogLevel> level)
 {
 /**************************************
  *
@@ -528,10 +528,15 @@ void iscLogStatus(const TEXT* text, const ISC_STATUS* status_vector)
  **************************************
  *
  * Functional description
- *	Log error to error log.
+ *	Log error or warning to error log.
  *
  **************************************/
-	fb_assert(status_vector[1] != FB_SUCCESS);
+	const bool onlyWarnings = status_vector[1] == FB_SUCCESS && status_vector[2] == isc_arg_warning;
+
+	fb_assert(status_vector[1] != FB_SUCCESS || onlyWarnings);
+
+	// status_vector is changed below
+	const auto logLevel = level.value_or(onlyWarnings ? Firebird::LogLevel::Warning : Firebird::LogLevel::Error);
 
 	try
 	{
@@ -547,22 +552,22 @@ void iscLogStatus(const TEXT* text, const ISC_STATUS* status_vector)
 			buffer += temp;
 		}
 
-		Firebird::Logger::log("%s", buffer.c_str());
+		Firebird::Logger::log(logLevel, "%s", buffer.c_str());
 	}
 	catch (const Firebird::Exception&)
 	{} // no-op
 }
 
 
-void iscLogStatus(const TEXT* text, const Firebird::IStatus* status)
+void iscLogStatus(const TEXT* text, const Firebird::IStatus* status, std::optional<Firebird::LogLevel> level)
 {
 	Firebird::StaticStatusVector tmp;
 	tmp.mergeStatus(status);
-	iscLogStatus(text, tmp.begin());
+	iscLogStatus(text, tmp.begin(), level);
 }
 
 
-void iscDbLogStatus(const TEXT* text, Firebird::IStatus* status)
+void iscDbLogStatus(const TEXT* text, Firebird::IStatus* status, std::optional<Firebird::LogLevel> level)
 {
 	const TEXT* hdr = NULL;
 	Firebird::string buf;
@@ -572,11 +577,11 @@ void iscDbLogStatus(const TEXT* text, Firebird::IStatus* status)
 		buf += text;
 		hdr = buf.c_str();
 	}
-	iscLogStatus(hdr, status);
+	iscLogStatus(hdr, status, level);
 }
 
 
-void iscLogException(const char* text, const Firebird::Exception& e)
+void iscLogException(const char* text, const Firebird::Exception& e, std::optional<Firebird::LogLevel> level)
 {
 /**************************************
  *
@@ -590,7 +595,7 @@ void iscLogException(const char* text, const Firebird::Exception& e)
  **************************************/
 	Firebird::StaticStatusVector s;
 	e.stuffException(s);
-	iscLogStatus(text, s.begin());
+	iscLogStatus(text, s.begin(), level);
 }
 
 

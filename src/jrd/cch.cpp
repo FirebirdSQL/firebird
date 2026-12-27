@@ -988,7 +988,7 @@ void CCH_fetch_page(thread_db* tdbb, WIN* window, const bool read_shadow)
 				{
 					if (retryCount++ == 3)
 					{
-						Logger::log("IO error loop Unwind to avoid a hang\n");
+						Logger::log(LogLevel::Error, "IO error loop Unwind to avoid a hang\n");
 						return false;
 					}
 				}
@@ -1678,7 +1678,7 @@ void CCH_init(thread_db* tdbb, ULONG number)
 
 	if (count != bcb->bcb_count)
 	{
-		Logger::log("Database: %s\n\tAllocated %ld page buffers of %ld requested",
+		Logger::log(LogLevel::Warning, "Database: %s\n\tAllocated %ld page buffers of %ld requested",
 			 tdbb->getAttachment()->att_filename.c_str(), bcb->bcb_count, count);
 	}
 

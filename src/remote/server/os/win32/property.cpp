@@ -25,6 +25,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <prsht.h>
@@ -116,7 +117,7 @@ HWND DisplayProperties(HWND hParentWnd, HINSTANCE hInst, USHORT usServerFlagMask
 
 	if (hPSDlg == 0 || hPSDlg == (HWND) -1)
 	{
-		gds__log("Create property sheet window failed. Error code %d", GetLastError());
+		Logger::log(LogLevel::Warning, "Create property sheet window failed. Error code %d", GetLastError());
 		hPSDlg = NULL;
 	}
 

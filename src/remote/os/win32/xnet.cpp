@@ -24,6 +24,7 @@
  */
 
 #include "firebird.h"
+#include "../../../common/Logger.h"
 #include <stdio.h>
 #include "../../../remote/remote.h"
 #include "ibase.h"
@@ -222,7 +223,7 @@ static void xnet_log_error(const char* err_msg, const Exception& ex)
 
 static void xnet_log_error(const char* err_msg)
 {
-	gds__log("XNET error: %s", err_msg);
+	Logger::log(LogLevel::Error, "XNET error: %s", err_msg);
 }
 
 #ifdef DEV_BUILD
@@ -1756,7 +1757,7 @@ static void xnet_error(rem_port* port, ISC_STATUS operation, int status)
 	{
 		if (port->port_state == rem_port::PENDING)
 		{
-			gds__log("XNET/xnet_error: errno = %d", status);
+			Logger::log(LogLevel::Error, "XNET/xnet_error: errno = %d", status);
 		}
 
 		xnet_gen_error(port, Arg::Gds(operation) << SYS_ERR(status));

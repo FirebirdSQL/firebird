@@ -4721,7 +4721,7 @@ void JProvider::shutdown(CheckStatusWrapper* status, unsigned int timeout, const
 
 			if (attach_count > 0 || svc_count > 0)
 			{
-				Logger::log("Shutting down the server with %d active connection(s) to %d database(s), "
+				Logger::log(LogLevel::Info, "Shutting down the server with %d active connection(s) to %d database(s), "
 						 "%d active service(s)",
 					attach_count, database_count, svc_count);
 			}
@@ -6760,7 +6760,7 @@ void JRD_print_procedure_info(thread_db* tdbb, const char* mesg)
 	FILE* fptr = os_utils::fopen(fname.c_str(), "a+");
 	if (!fptr)
 	{
-		Logger::log("Failed to open %s\n", fname.c_str());
+		Logger::log(LogLevel::Error, "Failed to open %s\n", fname.c_str());
 		return;
 	}
 
@@ -9082,7 +9082,7 @@ static void waitForShutdown(Semaphore& shutdown_semaphore)
 
 	for (int i = 0; i < 5; i++)
 	{
-		Logger::log("PID %d: engine shutdown is in progress with %s database(s) attached",
+		Logger::log(LogLevel::Info, "PID %d: engine shutdown is in progress with %s database(s) attached",
 			pid, databases == NULL ? "no" : "some");
 
 		timeout *= 2;
@@ -9097,7 +9097,7 @@ static void waitForShutdown(Semaphore& shutdown_semaphore)
 	{
 		if (databases == NULL)
 		{
-			Logger::logFatal("PID %d: wait for engine shutdown failed, terminating", pid);
+			Logger::log(LogLevel::Fatal, "PID %d: wait for engine shutdown failed, terminating", pid);
 			if (Config::getBugcheckAbort())
 				abort();
 

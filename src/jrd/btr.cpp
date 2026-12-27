@@ -5371,7 +5371,7 @@ static ULONG fast_load(thread_db* tdbb,
 
 #ifdef DEBUG_BTR_PAGES
 		snprintf(debugtext, sizeof(debugtext), "\t new page (%d)", windows[0].win_page);
-		Logger::log("%s", debugtext);
+		Logger::log(LogLevel::Debug, "%s", debugtext);
 #endif
 
 		UCHAR* pointer = bucket->btr_nodes;
@@ -5507,7 +5507,7 @@ static ULONG fast_load(thread_db* tdbb,
 #ifdef DEBUG_BTR_PAGES
 				snprintf(debugtext, sizeof(debugtext), "\t new page (%d), left page (%d)",
 					split_window.win_page, split->btr_left_sibling);
-				Logger::log("%s", debugtext);
+				Logger::log(LogLevel::Debug, "%s", debugtext);
 #endif
 
 				// Reset position and size for generating jumpnode
@@ -5534,7 +5534,7 @@ static ULONG fast_load(thread_db* tdbb,
 					leafLevel->window.win_page,
 					((btr*) leafLevel->window.win_buffer)->btr_left_sibling,
 					((btr*) leafLevel->window.win_buffer)->btr_sibling);
-				Logger::log("%s", debugtext);
+				Logger::log(LogLevel::Debug, "%s", debugtext);
 #endif
 
 				// set up the new page as the "current" page
@@ -5728,7 +5728,7 @@ static ULONG fast_load(thread_db* tdbb,
 
 #ifdef DEBUG_BTR_PAGES
 					snprintf(debugtext, sizeof(debugtext), "\t new page (%d)", window->win_page);
-					Logger::log("%s", debugtext);
+					Logger::log(LogLevel::Debug, "%s", debugtext);
 #endif
 
 					// since this is the beginning of the level, we propagate the lower-level
@@ -5824,7 +5824,7 @@ static ULONG fast_load(thread_db* tdbb,
 #ifdef DEBUG_BTR_PAGES
 					snprintf(debugtext, sizeof(debugtext), "\t new page (%d), left page (%d)",
 						split_window.win_page, split->btr_left_sibling);
-					Logger::log("%s", debugtext);
+					Logger::log(LogLevel::Debug, "%s", debugtext);
 #endif
 
 					levelPointer = split->btr_nodes;
@@ -5851,7 +5851,7 @@ static ULONG fast_load(thread_db* tdbb,
 						window->win_page,
 						((btr*)window->win_buffer)->btr_left_sibling,
 						((btr*)window->win_buffer)->btr_sibling);
-					Logger::log("%s", debugtext);
+					Logger::log(LogLevel::Debug, "%s", debugtext);
 #endif
 
 					// and make the new page the current page
@@ -5988,7 +5988,7 @@ static ULONG fast_load(thread_db* tdbb,
 				currLevel->window.win_page,
 				((btr*) currLevel->window.win_buffer)->btr_left_sibling,
 				((btr*) currLevel->window.win_buffer)->btr_sibling);
-			Logger::log("%s", debugtext);
+			Logger::log(LogLevel::Debug, "%s", debugtext);
 #endif
 		}
 
@@ -6746,7 +6746,7 @@ static contents garbage_collect(thread_db* tdbb, WIN* window, ULONG parent_numbe
 	{
 		CCH_RELEASE(tdbb, &parent_window);
 #ifdef DEBUG_BTR
-		Logger::log("BTR/garbage_collect : parent page is released.");
+		Logger::log(LogLevel::Debug, "BTR/garbage_collect : parent page is released.");
 #endif
 		return contents_above_threshold;
 	}
@@ -6820,7 +6820,7 @@ static contents garbage_collect(thread_db* tdbb, WIN* window, ULONG parent_numbe
 		CCH_RELEASE(tdbb, &parent_window);
 		CCH_RELEASE(tdbb, &left_window);
 #ifdef DEBUG_BTR
-		Logger::log("BTR/garbage_collect : left page is released.");
+		Logger::log(LogLevel::Debug, "BTR/garbage_collect : left page is released.");
 #endif
 		return contents_above_threshold;
 	}
@@ -6864,7 +6864,7 @@ static contents garbage_collect(thread_db* tdbb, WIN* window, ULONG parent_numbe
 		CCH_RELEASE(tdbb, &left_window);
 		CCH_RELEASE(tdbb, window);
 #ifdef DEBUG_BTR
-		Logger::log("BTR/garbage_collect : gc_page is released.");
+		Logger::log(LogLevel::Debug, "BTR/garbage_collect : gc_page is released.");
 		CORRUPT(204);	// msg 204 index inconsistent
 #endif
 		return contents_above_threshold;

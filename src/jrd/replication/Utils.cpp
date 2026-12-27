@@ -130,7 +130,7 @@ namespace
 			}
 			else if (!m_error && !m_error.exchange(true))
 			{
-				Logger::log("Failed to open log file \'%s\', errno %d",
+				Logger::log(LogLevel::Error, "Failed to open log file \'%s\', errno %d",
 					m_filename.c_str(), errno);
 			}
 		}
@@ -151,7 +151,7 @@ namespace
 
 			if (!ret && !m_error && !m_error.exchange(true))
 			{
-				Logger::log("Failed to lock log file \'%s\', error %d",
+				Logger::log(LogLevel::Error, "Failed to lock log file \'%s\', error %d",
 					m_filename.c_str(), ERRNO);
 			}
 

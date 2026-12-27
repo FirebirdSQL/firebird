@@ -49,8 +49,10 @@ when available, `attachment_id`, `transaction_id`, `user` and `remote_address`.
 Output format (one line per message, flushed immediately):
 
 ```text
-fbSampleLogger [YYYY-MM-DD HH:MM:SS]: <key>=<value> ...: <text>
+fbSampleLogger [YYYY-MM-DD HH:MM:SS] <LEVEL> <key>=<value> ...: <text>
 ```
+
+`<LEVEL>` is `DEBUG`, `INFO`, `WARNING`, `ERROR` or `FATAL`.
 
 ## Notes
 

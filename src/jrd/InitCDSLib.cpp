@@ -27,6 +27,7 @@
 
 
 #include "firebird.h"
+#include "../common/Logger.h"
 
 #ifndef CDS_UNAVAILABLE
 
@@ -93,7 +94,7 @@ InitCDS::~InitCDS()
 			st.hp_extend_count, st.retired_extend_count,
 			st.scan_count, st.help_scan_count
 		);
-		gds__log(str);
+		Logger::log(LogLevel::Debug, "%s", str);
 	}
 #endif
 	cds::Terminate();
@@ -124,7 +125,7 @@ InitCDS::~InitCDS()
 			m_stats.getMaximumMapping()
 		);
 
-		gds__log(str);
+		Logger::log(LogLevel::Debug, "%s", str);
 	}
 #endif
 }

@@ -65,6 +65,25 @@ namespace
 	};
 
 
+	// New levels may be added between the known ones, so compare ranges instead of exact values.
+	const char* levelName(unsigned level) noexcept
+	{
+		if (level >= ILogContext::LEVEL_FATAL)
+			return "FATAL";
+
+		if (level >= ILogContext::LEVEL_ERROR)
+			return "ERROR";
+
+		if (level >= ILogContext::LEVEL_WARNING)
+			return "WARNING";
+
+		if (level >= ILogContext::LEVEL_INFO)
+			return "INFO";
+
+		return "DEBUG";
+	}
+
+
 	class StdoutLogger : public ILoggerPluginImpl<StdoutLogger, CheckStatusWrapper>
 	{
 	public:
@@ -90,7 +109,8 @@ namespace
 			// Format the whole line first, to keep the critical section short.
 			std::string line = "fbSampleLogger [";
 			line += timeBuffer;
-			line += "]:";
+			line += "] ";
+			line += levelName(context->getLevel());
 
 			const unsigned fieldCount = context->getFieldCount();
 

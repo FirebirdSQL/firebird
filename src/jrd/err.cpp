@@ -184,7 +184,7 @@ void ERR_log(int facility, int number, const TEXT* message)
 	const size_t len = strlen(errmsg);
 	snprintf(errmsg + len, sizeof(errmsg) - len, " (%d)", number);
 
-	Logger::log("Database: %s\n\t%s", (tdbb && tdbb->getAttachment()) ?
+	Logger::log(LogLevel::Error, "Database: %s\n\t%s", (tdbb && tdbb->getAttachment()) ?
 		tdbb->getAttachment()->att_filename.c_str() : "", errmsg);
 }
 

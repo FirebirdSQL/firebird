@@ -779,12 +779,12 @@ type
 	IReplicatedSession_deprecatedSetSequencePtr = procedure(this: IReplicatedSession; status: IStatus; name: PAnsiChar; value: Int64); cdecl;
 	IReplicatedSession_setSequence2Ptr = procedure(this: IReplicatedSession; status: IStatus; schemaName: PAnsiChar; genName: PAnsiChar; value: Int64); cdecl;
 	ILogContext_getFormattedMessagePtr = function(this: ILogContext): PAnsiChar; cdecl;
-	ILogContext_getFlagsPtr = function(this: ILogContext): Cardinal; cdecl;
+	ILogContext_getLevelPtr = function(this: ILogContext): Cardinal; cdecl;
 	ILogContext_getFieldCountPtr = function(this: ILogContext): Cardinal; cdecl;
 	ILogContext_getFieldKeyPtr = function(this: ILogContext; index: Cardinal): PAnsiChar; cdecl;
 	ILogContext_getFieldValuePtr = function(this: ILogContext; index: Cardinal): PAnsiChar; cdecl;
 	ILogContextBuilder_setFormattedMessagePtr = procedure(this: ILogContextBuilder; status: IStatus; formattedMessage: PAnsiChar); cdecl;
-	ILogContextBuilder_setFlagsPtr = procedure(this: ILogContextBuilder; status: IStatus; flags: Cardinal); cdecl;
+	ILogContextBuilder_setLevelPtr = procedure(this: ILogContextBuilder; status: IStatus; level: Cardinal); cdecl;
 	ILogContextBuilder_addFieldPtr = procedure(this: ILogContextBuilder; status: IStatus; key: PAnsiChar; value: PAnsiChar); cdecl;
 	ILogContextBuilder_clearFieldsPtr = procedure(this: ILogContextBuilder; status: IStatus); cdecl;
 	ILogContextBuilder_getContextPtr = function(this: ILogContextBuilder; status: IStatus): ILogContext; cdecl;
@@ -4080,7 +4080,7 @@ type
 
 	LogContextVTable = class(VersionedVTable)
 		getFormattedMessage: ILogContext_getFormattedMessagePtr;
-		getFlags: ILogContext_getFlagsPtr;
+		getLevel: ILogContext_getLevelPtr;
 		getFieldCount: ILogContext_getFieldCountPtr;
 		getFieldKey: ILogContext_getFieldKeyPtr;
 		getFieldValue: ILogContext_getFieldValuePtr;
@@ -4088,10 +4088,14 @@ type
 
 	ILogContext = class(IVersioned)
 		const VERSION = 2;
-		const FLAG_FATAL = Cardinal($1);
+		const LEVEL_DEBUG = Cardinal(10);
+		const LEVEL_INFO = Cardinal(20);
+		const LEVEL_WARNING = Cardinal(30);
+		const LEVEL_ERROR = Cardinal(40);
+		const LEVEL_FATAL = Cardinal(50);
 
 		function getFormattedMessage(): PAnsiChar;
-		function getFlags(): Cardinal;
+		function getLevel(): Cardinal;
 		function getFieldCount(): Cardinal;
 		function getFieldKey(index: Cardinal): PAnsiChar;
 		function getFieldValue(index: Cardinal): PAnsiChar;
@@ -4101,7 +4105,7 @@ type
 		constructor create;
 
 		function getFormattedMessage(): PAnsiChar; virtual; abstract;
-		function getFlags(): Cardinal; virtual; abstract;
+		function getLevel(): Cardinal; virtual; abstract;
 		function getFieldCount(): Cardinal; virtual; abstract;
 		function getFieldKey(index: Cardinal): PAnsiChar; virtual; abstract;
 		function getFieldValue(index: Cardinal): PAnsiChar; virtual; abstract;
@@ -4109,7 +4113,7 @@ type
 
 	LogContextBuilderVTable = class(DisposableVTable)
 		setFormattedMessage: ILogContextBuilder_setFormattedMessagePtr;
-		setFlags: ILogContextBuilder_setFlagsPtr;
+		setLevel: ILogContextBuilder_setLevelPtr;
 		addField: ILogContextBuilder_addFieldPtr;
 		clearFields: ILogContextBuilder_clearFieldsPtr;
 		getContext: ILogContextBuilder_getContextPtr;
@@ -4119,7 +4123,7 @@ type
 		const VERSION = 3;
 
 		procedure setFormattedMessage(status: IStatus; formattedMessage: PAnsiChar);
-		procedure setFlags(status: IStatus; flags: Cardinal);
+		procedure setLevel(status: IStatus; level: Cardinal);
 		procedure addField(status: IStatus; key: PAnsiChar; value: PAnsiChar);
 		procedure clearFields(status: IStatus);
 		function getContext(status: IStatus): ILogContext;
@@ -4130,7 +4134,7 @@ type
 
 		procedure dispose(); virtual; abstract;
 		procedure setFormattedMessage(status: IStatus; formattedMessage: PAnsiChar); virtual; abstract;
-		procedure setFlags(status: IStatus; flags: Cardinal); virtual; abstract;
+		procedure setLevel(status: IStatus; level: Cardinal); virtual; abstract;
 		procedure addField(status: IStatus; key: PAnsiChar; value: PAnsiChar); virtual; abstract;
 		procedure clearFields(status: IStatus); virtual; abstract;
 		function getContext(status: IStatus): ILogContext; virtual; abstract;
@@ -10495,9 +10499,9 @@ begin
 	Result := LogContextVTable(vTable).getFormattedMessage(Self);
 end;
 
-function ILogContext.getFlags(): Cardinal;
+function ILogContext.getLevel(): Cardinal;
 begin
-	Result := LogContextVTable(vTable).getFlags(Self);
+	Result := LogContextVTable(vTable).getLevel(Self);
 end;
 
 function ILogContext.getFieldCount(): Cardinal;
@@ -10521,9 +10525,9 @@ begin
 	FbException.checkException(status);
 end;
 
-procedure ILogContextBuilder.setFlags(status: IStatus; flags: Cardinal);
+procedure ILogContextBuilder.setLevel(status: IStatus; level: Cardinal);
 begin
-	LogContextBuilderVTable(vTable).setFlags(Self, status, flags);
+	LogContextBuilderVTable(vTable).setLevel(Self, status, level);
 	FbException.checkException(status);
 end;
 
@@ -18233,11 +18237,11 @@ begin
 	end
 end;
 
-function ILogContextImpl_getFlagsDispatcher(this: ILogContext): Cardinal; cdecl;
+function ILogContextImpl_getLevelDispatcher(this: ILogContext): Cardinal; cdecl;
 begin
 	Result := 0;
 	try
-		Result := ILogContextImpl(this).getFlags();
+		Result := ILogContextImpl(this).getLevel();
 	except
 		on e: Exception do FbException.catchException(nil, e);
 	end
@@ -18299,10 +18303,10 @@ begin
 	end
 end;
 
-procedure ILogContextBuilderImpl_setFlagsDispatcher(this: ILogContextBuilder; status: IStatus; flags: Cardinal); cdecl;
+procedure ILogContextBuilderImpl_setLevelDispatcher(this: ILogContextBuilder; status: IStatus; level: Cardinal); cdecl;
 begin
 	try
-		ILogContextBuilderImpl(this).setFlags(status, flags);
+		ILogContextBuilderImpl(this).setLevel(status, level);
 	except
 		on e: Exception do FbException.catchException(status, e);
 	end
@@ -19844,7 +19848,7 @@ initialization
 	ILogContextImpl_vTable := LogContextVTable.create;
 	ILogContextImpl_vTable.version := 2;
 	ILogContextImpl_vTable.getFormattedMessage := @ILogContextImpl_getFormattedMessageDispatcher;
-	ILogContextImpl_vTable.getFlags := @ILogContextImpl_getFlagsDispatcher;
+	ILogContextImpl_vTable.getLevel := @ILogContextImpl_getLevelDispatcher;
 	ILogContextImpl_vTable.getFieldCount := @ILogContextImpl_getFieldCountDispatcher;
 	ILogContextImpl_vTable.getFieldKey := @ILogContextImpl_getFieldKeyDispatcher;
 	ILogContextImpl_vTable.getFieldValue := @ILogContextImpl_getFieldValueDispatcher;
@@ -19853,7 +19857,7 @@ initialization
 	ILogContextBuilderImpl_vTable.version := 3;
 	ILogContextBuilderImpl_vTable.dispose := @ILogContextBuilderImpl_disposeDispatcher;
 	ILogContextBuilderImpl_vTable.setFormattedMessage := @ILogContextBuilderImpl_setFormattedMessageDispatcher;
-	ILogContextBuilderImpl_vTable.setFlags := @ILogContextBuilderImpl_setFlagsDispatcher;
+	ILogContextBuilderImpl_vTable.setLevel := @ILogContextBuilderImpl_setLevelDispatcher;
 	ILogContextBuilderImpl_vTable.addField := @ILogContextBuilderImpl_addFieldDispatcher;
 	ILogContextBuilderImpl_vTable.clearFields := @ILogContextBuilderImpl_clearFieldsDispatcher;
 	ILogContextBuilderImpl_vTable.getContext := @ILogContextBuilderImpl_getContextDispatcher;

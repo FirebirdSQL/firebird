@@ -7619,7 +7619,7 @@ namespace Firebird
 		struct VTable : public IVersioned::VTable
 		{
 			const char* (CLOOP_CARG *getFormattedMessage)(ILogContext* self) CLOOP_NOEXCEPT;
-			unsigned (CLOOP_CARG *getFlags)(ILogContext* self) CLOOP_NOEXCEPT;
+			unsigned (CLOOP_CARG *getLevel)(ILogContext* self) CLOOP_NOEXCEPT;
 			unsigned (CLOOP_CARG *getFieldCount)(ILogContext* self) CLOOP_NOEXCEPT;
 			const char* (CLOOP_CARG *getFieldKey)(ILogContext* self, unsigned index) CLOOP_NOEXCEPT;
 			const char* (CLOOP_CARG *getFieldValue)(ILogContext* self, unsigned index) CLOOP_NOEXCEPT;
@@ -7638,7 +7638,11 @@ namespace Firebird
 	public:
 		static CLOOP_CONSTEXPR unsigned VERSION = FIREBIRD_ILOG_CONTEXT_VERSION;
 
-		static CLOOP_CONSTEXPR unsigned FLAG_FATAL = 0x1;
+		static CLOOP_CONSTEXPR unsigned LEVEL_DEBUG = 10;
+		static CLOOP_CONSTEXPR unsigned LEVEL_INFO = 20;
+		static CLOOP_CONSTEXPR unsigned LEVEL_WARNING = 30;
+		static CLOOP_CONSTEXPR unsigned LEVEL_ERROR = 40;
+		static CLOOP_CONSTEXPR unsigned LEVEL_FATAL = 50;
 
 		const char* getFormattedMessage()
 		{
@@ -7646,9 +7650,9 @@ namespace Firebird
 			return ret;
 		}
 
-		unsigned getFlags()
+		unsigned getLevel()
 		{
-			unsigned ret = static_cast<VTable*>(this->cloopVTable)->getFlags(this);
+			unsigned ret = static_cast<VTable*>(this->cloopVTable)->getLevel(this);
 			return ret;
 		}
 
@@ -7679,7 +7683,7 @@ namespace Firebird
 		struct VTable : public IDisposable::VTable
 		{
 			void (CLOOP_CARG *setFormattedMessage)(ILogContextBuilder* self, IStatus* status, const char* formattedMessage) CLOOP_NOEXCEPT;
-			void (CLOOP_CARG *setFlags)(ILogContextBuilder* self, IStatus* status, unsigned flags) CLOOP_NOEXCEPT;
+			void (CLOOP_CARG *setLevel)(ILogContextBuilder* self, IStatus* status, unsigned level) CLOOP_NOEXCEPT;
 			void (CLOOP_CARG *addField)(ILogContextBuilder* self, IStatus* status, const char* key, const char* value) CLOOP_NOEXCEPT;
 			void (CLOOP_CARG *clearFields)(ILogContextBuilder* self, IStatus* status) CLOOP_NOEXCEPT;
 			ILogContext* (CLOOP_CARG *getContext)(ILogContextBuilder* self, IStatus* status) CLOOP_NOEXCEPT;
@@ -7705,10 +7709,10 @@ namespace Firebird
 			StatusType::checkException(status);
 		}
 
-		template <typename StatusType> void setFlags(StatusType* status, unsigned flags)
+		template <typename StatusType> void setLevel(StatusType* status, unsigned level)
 		{
 			StatusType::clearException(status);
-			static_cast<VTable*>(this->cloopVTable)->setFlags(this, status, flags);
+			static_cast<VTable*>(this->cloopVTable)->setLevel(this, status, level);
 			StatusType::checkException(status);
 		}
 
@@ -22311,7 +22315,7 @@ namespace Firebird
 				{
 					this->version = Base::VERSION;
 					this->getFormattedMessage = &Name::cloopgetFormattedMessageDispatcher;
-					this->getFlags = &Name::cloopgetFlagsDispatcher;
+					this->getLevel = &Name::cloopgetLevelDispatcher;
 					this->getFieldCount = &Name::cloopgetFieldCountDispatcher;
 					this->getFieldKey = &Name::cloopgetFieldKeyDispatcher;
 					this->getFieldValue = &Name::cloopgetFieldValueDispatcher;
@@ -22334,11 +22338,11 @@ namespace Firebird
 			}
 		}
 
-		static unsigned CLOOP_CARG cloopgetFlagsDispatcher(ILogContext* self) CLOOP_NOEXCEPT
+		static unsigned CLOOP_CARG cloopgetLevelDispatcher(ILogContext* self) CLOOP_NOEXCEPT
 		{
 			try
 			{
-				return static_cast<Name*>(self)->Name::getFlags();
+				return static_cast<Name*>(self)->Name::getLevel();
 			}
 			catch (...)
 			{
@@ -22401,7 +22405,7 @@ namespace Firebird
 		}
 
 		virtual const char* getFormattedMessage() = 0;
-		virtual unsigned getFlags() = 0;
+		virtual unsigned getLevel() = 0;
 		virtual unsigned getFieldCount() = 0;
 		virtual const char* getFieldKey(unsigned index) = 0;
 		virtual const char* getFieldValue(unsigned index) = 0;
@@ -22422,7 +22426,7 @@ namespace Firebird
 					this->version = Base::VERSION;
 					this->dispose = &Name::cloopdisposeDispatcher;
 					this->setFormattedMessage = &Name::cloopsetFormattedMessageDispatcher;
-					this->setFlags = &Name::cloopsetFlagsDispatcher;
+					this->setLevel = &Name::cloopsetLevelDispatcher;
 					this->addField = &Name::cloopaddFieldDispatcher;
 					this->clearFields = &Name::cloopclearFieldsDispatcher;
 					this->getContext = &Name::cloopgetContextDispatcher;
@@ -22446,13 +22450,13 @@ namespace Firebird
 			}
 		}
 
-		static void CLOOP_CARG cloopsetFlagsDispatcher(ILogContextBuilder* self, IStatus* status, unsigned flags) CLOOP_NOEXCEPT
+		static void CLOOP_CARG cloopsetLevelDispatcher(ILogContextBuilder* self, IStatus* status, unsigned level) CLOOP_NOEXCEPT
 		{
 			StatusType status2(status);
 
 			try
 			{
-				static_cast<Name*>(self)->Name::setFlags(&status2, flags);
+				static_cast<Name*>(self)->Name::setLevel(&status2, level);
 			}
 			catch (...)
 			{
@@ -22530,7 +22534,7 @@ namespace Firebird
 		}
 
 		virtual void setFormattedMessage(StatusType* status, const char* formattedMessage) = 0;
-		virtual void setFlags(StatusType* status, unsigned flags) = 0;
+		virtual void setLevel(StatusType* status, unsigned level) = 0;
 		virtual void addField(StatusType* status, const char* key, const char* value) = 0;
 		virtual void clearFields(StatusType* status) = 0;
 		virtual ILogContext* getContext(StatusType* status) = 0;

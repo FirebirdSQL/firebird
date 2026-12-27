@@ -1,4 +1,5 @@
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "firebird/Interface.h"
 #include <string.h>
 #include <errno.h>
@@ -239,7 +240,12 @@ system_call_failed::system_call_failed(const char* syscall, const char* arg, int
 {
 	// NS: something unexpected has happened. Log the error to log file
 	// In the future we may consider terminating the process even in PROD_BUILD
-	gds__log("Operating system call %s failed. Error code %d", syscall, error_code);
+#ifdef DEV_BUILD
+	constexpr auto logLevel = LogLevel::Fatal;
+#else
+	constexpr auto logLevel = LogLevel::Error;
+#endif
+	Logger::log(logLevel, "Operating system call %s failed. Error code %d", syscall, error_code);
 #ifdef DEV_BUILD
 	// raised failed system call exception in DEV_BUILD in 99.99% means
 	// problems with the code - let's create memory dump now

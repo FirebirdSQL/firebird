@@ -157,9 +157,9 @@ namespace
 		public AutoIface<ILogContextImpl<LogContextImpl, CheckStatusWrapper>>
 	{
 	public:
-		LogContextImpl(unsigned aFlags, unsigned aFieldsCount, const char* const* aKeys,
+		LogContextImpl(LogLevel aLevel, unsigned aFieldsCount, const char* const* aKeys,
 				const char* const* aValues, const char* aFormattedMessage)
-			: flags(aFlags),
+			: level(aLevel),
 			  fieldsCount(aFieldsCount),
 			  keys(aKeys),
 			  values(aValues),
@@ -173,9 +173,9 @@ namespace
 			return formattedMessage;
 		}
 
-		unsigned getFlags() override
+		unsigned getLevel() override
 		{
-			return flags;
+			return static_cast<unsigned>(level);
 		}
 
 		unsigned getFieldCount() override
@@ -194,14 +194,14 @@ namespace
 		}
 
 	private:
-		const unsigned flags;
+		const LogLevel level;
 		const unsigned fieldsCount;
 		const char* const* const keys;
 		const char* const* const values;
 		const char* const formattedMessage;
 	};
 
-	void logMessage(unsigned flags, unsigned fieldsCount, const char* const* keys, const char* const* values,
+	void logMessage(LogLevel level, unsigned fieldsCount, const char* const* keys, const char* const* values,
 		const char* formattedMessage)
 	{
 		const char* allKeys[LogContext::MAX_ENTRIES * 2 + 16];
@@ -223,7 +223,7 @@ namespace
 
 		// Delivery to the plugins (and the fallback to the default log) is done by yvalve, the
 		// only module that can guard against recursion for the whole process.
-		LogContextImpl context(flags, count, allKeys, allValues, formattedMessage);
+		LogContextImpl context(level, count, allKeys, allValues, formattedMessage);
 
 		FbLocalStatus status;
 		MasterInterfacePtr()->log(&status, &context);
@@ -233,7 +233,7 @@ namespace
 			Logger::logDefault(formattedMessage);
 	}
 
-	void formatAndLog(unsigned flags, unsigned fieldsCount, const char* const* keys, const char* const* values,
+	void formatAndLog(LogLevel level, unsigned fieldsCount, const char* const* keys, const char* const* values,
 		const char* format, va_list args) noexcept
 	{
 		// Used when there is no memory to format the message. It's truncated if it doesn't fit.
@@ -258,7 +258,7 @@ namespace
 				text = fallback;
 			}
 
-			logMessage(flags, fieldsCount, keys, values, text);
+			logMessage(level, fieldsCount, keys, values, text);
 		}
 		catch (...)
 		{
@@ -341,33 +341,25 @@ unsigned LogContext::collect(const char** keys, const char** values,
 
 // Logger
 
-void Logger::log(const char* format, ...) noexcept
+void Logger::log(LogLevel level, const char* format, ...) noexcept
 {
 	va_list ptr;
 	va_start(ptr, format);
-	formatAndLog(0, 0, nullptr, nullptr, format, ptr);
+	formatAndLog(level, 0, nullptr, nullptr, format, ptr);
 	va_end(ptr);
 }
 
-void Logger::vlog(const char* format, va_list args) noexcept
+void Logger::vlog(LogLevel level, const char* format, va_list args) noexcept
 {
-	formatAndLog(0, 0, nullptr, nullptr, format, args);
+	formatAndLog(level, 0, nullptr, nullptr, format, args);
 }
 
-void Logger::logFields(unsigned fieldsCount, const char* const* keys, const char* const* values,
+void Logger::logFields(LogLevel level, unsigned fieldsCount, const char* const* keys, const char* const* values,
 	const char* format, ...) noexcept
 {
 	va_list ptr;
 	va_start(ptr, format);
-	formatAndLog(0, fieldsCount, keys, values, format, ptr);
-	va_end(ptr);
-}
-
-void Logger::logFatal(const char* format, ...) noexcept
-{
-	va_list ptr;
-	va_start(ptr, format);
-	formatAndLog(ILogContext::FLAG_FATAL, 0, nullptr, nullptr, format, ptr);
+	formatAndLog(level, fieldsCount, keys, values, format, ptr);
 	va_end(ptr);
 }
 
@@ -379,7 +371,7 @@ void Logger::logAssert(const char* expression, std::source_location location) no
 	const char* keys[] = {"file", "line", "function"};
 	const char* values[] = {location.file_name(), lineBuffer, location.function_name()};
 
-	logFields(FB_NELEM(keys), keys, values, "Assertion (%s) failure: %s %u",
+	logFields(LogLevel::Error, FB_NELEM(keys), keys, values, "Assertion (%s) failure: %s %u",
 		expression, location.file_name(), location.line());
 }
 

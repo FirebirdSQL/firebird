@@ -2008,7 +2008,8 @@ ULONG PageSpace::extend(thread_db* tdbb, const ULONG pageNum, bool forceSize)
 			}
 			else
 			{
-				Logger::log("Error extending file \"%s\" by %lu page(s).\nCurrently allocated %lu pages, requested page number %lu",
+				Logger::log(LogLevel::Error,
+					"Error extending file \"%s\" by %lu page(s).\nCurrently allocated %lu pages, requested page number %lu",
 					file->fil_string, extPages, maxPageNumber, pageNum);
 				return 0;
 			}

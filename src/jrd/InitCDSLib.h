@@ -28,6 +28,7 @@
 #ifndef FB_INIT_CDSLIB_H
 #define FB_INIT_CDSLIB_H
 
+#include "../common/Logger.h"
 #include "../common/classes/alloc.h"
 
 // Uncomment to write final memory usage stats into firebird.log.
@@ -91,7 +92,7 @@ public:
 			m_stats.getMaximumUsage(),
 			m_stats.getMaximumMapping()
 		);
-		gds__log(str);
+		Firebird::Logger::log(Firebird::LogLevel::Debug, "%s", str);
 #endif
 	}
 

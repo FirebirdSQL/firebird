@@ -1429,7 +1429,7 @@ void LockManager::blocking_action(const Callbacks& callbacks,
 					}
 					catch (...)
 					{
-						Logger::log("Unknown C++ exception from AST routine - this should never happen");
+						Logger::log(LogLevel::Error, "Unknown C++ exception from AST routine - this should never happen");
 					}
 				});
 			}
@@ -1674,7 +1674,7 @@ void LockManager::bug(CheckStatusWrapper* statusVector, const TEXT* string)
 	if (isatty(2))
 		fprintf(stderr, "Attach to pid=%d\n", getpid());
 	else
-		Logger::log("Attach to pid=%d\n", getpid());
+		Logger::log(LogLevel::Debug, "Attach to pid=%d\n", getpid());
 	sleep(120);
 	*/
 #endif
@@ -1931,7 +1931,7 @@ lrq* LockManager::deadlock_walk(lrq* request, bool* maybe_deadlock)
 #ifdef DEBUG_TRACE_DEADLOCKS
 		const own* owner = (own*) SRQ_ABS_PTR(request->lrq_owner);
 		const prc* proc = (prc*) SRQ_ABS_PTR(owner->own_process);
-		Logger::log("deadlock chain: OWNER BLOCK %6" SLONGFORMAT"\tProcess id: %6d\tFlags: 0x%02X ",
+		Logger::log(LogLevel::Debug, "deadlock chain: OWNER BLOCK %6" SLONGFORMAT"\tProcess id: %6d\tFlags: 0x%02X ",
 			request->lrq_owner, proc->prc_process_id, owner->own_flags);
 #endif
 		return request;
@@ -2032,7 +2032,7 @@ lrq* LockManager::deadlock_walk(lrq* request, bool* maybe_deadlock)
 #ifdef DEBUG_TRACE_DEADLOCKS
 				const own* const owner2 = (own*) SRQ_ABS_PTR(request->lrq_owner);
 				const prc* const proc = (prc*) SRQ_ABS_PTR(owner2->own_process);
-				Logger::log("deadlock chain: OWNER BLOCK %6" SLONGFORMAT"\tProcess id: %6d\tFlags: 0x%02X ",
+				Logger::log(LogLevel::Debug, "deadlock chain: OWNER BLOCK %6" SLONGFORMAT"\tProcess id: %6d\tFlags: 0x%02X ",
 					request->lrq_owner, proc->prc_process_id, owner2->own_flags);
 #endif
 				return target;
@@ -4008,7 +4008,7 @@ void LockManager::wait_for_request(const Callbacks& callbacks, lrq* request, SSH
 			repost_counter++;
 			if (repost_counter % 50 == 0)
 			{
-				Logger::log("wait_for_request: owner %d reposted %ld times for lock %d",
+				Logger::log(LogLevel::Debug, "wait_for_request: owner %d reposted %ld times for lock %d",
 						owner_offset,
 						repost_counter,
 						lock_offset);

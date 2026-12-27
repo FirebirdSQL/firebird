@@ -116,7 +116,7 @@ void IndexTableScan::close(thread_db* tdbb) const
 		{
 #ifdef DEBUG_LCK_LIST
 			if (!impure->irsb_nav_page && impure->irsb_nav_btr_gc_lock->isActive())
-				Logger::log("DEBUG_LCK_LIST: irsb_nav_btr_gc_lock->isActive() && !irsb_nav_page");
+				Logger::log(LogLevel::Debug, "DEBUG_LCK_LIST: irsb_nav_btr_gc_lock->isActive() && !irsb_nav_page");
 #endif
 			if (impure->irsb_nav_btr_gc_lock->isActive())
 				impure->irsb_nav_btr_gc_lock->enablePageGC(tdbb);
@@ -149,7 +149,7 @@ void IndexTableScan::close(thread_db* tdbb) const
 	// paranoid check
 	else if (impure->irsb_nav_btr_gc_lock)
 	{
-		Logger::log("DEBUG_LCK_LIST: irsb_nav_btr_gc_lock && !(irsb_flags & irsb_open)");
+		Logger::log(LogLevel::Debug, "DEBUG_LCK_LIST: irsb_nav_btr_gc_lock && !(irsb_flags & irsb_open)");
 
 		if (impure->irsb_nav_btr_gc_lock->isActive())
 			impure->irsb_nav_btr_gc_lock->enablePageGC(tdbb);

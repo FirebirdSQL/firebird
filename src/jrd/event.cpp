@@ -921,7 +921,7 @@ void EventManager::deliver_request(evt_req* request)
 	}
 	catch (const BadAlloc&)
 	{
-		Logger::log("Out of memory. Failed to post all events.");
+		Logger::log(LogLevel::Error, "Out of memory. Failed to post all events.");
 	}
 
 	delete_request(request);

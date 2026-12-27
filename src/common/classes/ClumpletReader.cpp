@@ -76,11 +76,11 @@ protected:
 void ClumpletReader::dump() const
 {
 	static int dmp = 0;
-	Logger::log("*** DUMP ***");
+	Logger::log(LogLevel::Debug, "*** DUMP ***");
 	if (dmp)
 	{
 		// Avoid infinite recursion during dump
-		Logger::log("recursion");
+		Logger::log(LogLevel::Debug, "recursion");
 		return;
 	}
 	dmp++;
@@ -88,19 +88,19 @@ void ClumpletReader::dump() const
 	try {
 		ClumpletDump d(kind, getBuffer(), getBufferLength());
 		const int t = isTagged() ? d.getBufferTag() : -1;
-		Logger::log("Tag=%d Offset=%d Length=%d Eof=%d\n", t, getCurOffset(), getBufferLength(), isEof());
+		Logger::log(LogLevel::Debug, "Tag=%d Offset=%d Length=%d Eof=%d\n", t, getCurOffset(), getBufferLength(), isEof());
 		for (d.rewind(); !(d.isEof()); d.moveNext())
 		{
-			Logger::log("Clump %d at offset %d: %s", d.getClumpTag(), d.getCurOffset(),
+			Logger::log(LogLevel::Debug, "Clump %d at offset %d: %s", d.getClumpTag(), d.getCurOffset(),
 				ClumpletDump::hexString(d.getBytes(), d.getClumpLength()).c_str());
 		}
 	}
 	catch (const fatal_exception& x)
 	{
-		Logger::log("Fatal exception during clumplet dump: %s", x.what());
+		Logger::log(LogLevel::Debug, "Fatal exception during clumplet dump: %s", x.what());
 		const FB_SIZE_T l = getBufferLength() - getCurOffset();
 		const UCHAR *p = getBuffer() + getCurOffset();
-		Logger::log("Plain dump starting with offset %d: %s", getCurOffset(),
+		Logger::log(LogLevel::Debug, "Plain dump starting with offset %d: %s", getCurOffset(),
 			ClumpletDump::hexString(p, l).c_str());
 	}
 	dmp--;

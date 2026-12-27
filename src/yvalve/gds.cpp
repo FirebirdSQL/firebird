@@ -1353,7 +1353,7 @@ namespace
 					if (logger->hasData())
 						loggers.push_back(std::move(logger));
 					else
-						Firebird::Logger::log("Logger plugin %s not found", name.c_str());
+						Firebird::Logger::log(Firebird::LogLevel::Error, "Logger plugin %s not found", name.c_str());
 				}
 				catch (const Firebird::Exception& ex)
 				{
@@ -1550,13 +1550,14 @@ void API_ROUTINE gds__log(const TEXT* text, ...)
  **************************************
  *
  * Functional description
- *	Post an event to logger plugins.
+ *	Post an event to logger plugins. As its severity is unknown,
+ *	it's logged as an informational message.
  *
  **************************************/
 	va_list ptr;
 
 	va_start(ptr, text);
-	Firebird::Logger::vlog(text, ptr);
+	Firebird::Logger::vlog(Firebird::LogLevel::Info, text, ptr);
 	va_end(ptr);
 }
 
@@ -1621,11 +1622,9 @@ void API_ROUTINE gds__log_status(const TEXT* database, const ISC_STATUS* status_
  **************************************
  *
  * Functional description
- *	Log error to error log.
+ *	Log error or warning to error log.
  *
  **************************************/
-	fb_assert(status_vector[1] != FB_SUCCESS);
-
 	try
 	{
 		if (database)

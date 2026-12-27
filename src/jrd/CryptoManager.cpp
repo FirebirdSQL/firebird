@@ -265,7 +265,7 @@ namespace Jrd
 					{
 						if (retryCount++ == 3)
 						{
-							Logger::log("IO error loop Unwind to avoid a hang\n");
+							Logger::log(LogLevel::Error, "IO error loop Unwind to avoid a hang\n");
 							ERR_punt();
 						}
 					}

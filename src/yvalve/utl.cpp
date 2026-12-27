@@ -1270,9 +1270,9 @@ public:
 		}
 	}
 
-	void setFlags(CheckStatusWrapper* /*status*/, unsigned value) override
+	void setLevel(CheckStatusWrapper* /*status*/, unsigned value) override
 	{
-		flags = value;
+		level = value;
 	}
 
 	void addField(CheckStatusWrapper* status, const char* key, const char* value) override
@@ -1333,9 +1333,9 @@ private:
 			return owner.formattedMessage.c_str();
 		}
 
-		unsigned getFlags() override
+		unsigned getLevel() override
 		{
-			return owner.flags;
+			return owner.level;
 		}
 
 		unsigned getFieldCount() override
@@ -1377,7 +1377,7 @@ private:
 
 private:
 	string formattedMessage;
-	unsigned flags = 0;
+	unsigned level = ILogContext::LEVEL_INFO;
 	ObjectsArray<Field> fields;
 	HalfStaticArray<const char*, 16> keyPointers;
 	HalfStaticArray<const char*, 16> valuePointers;

@@ -29,6 +29,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <string.h>
 #include "ibase.h"			// fb_shutdown_callback() is used from it
@@ -1766,7 +1767,7 @@ void SRVR_multi_thread( rem_port* main_port, USHORT flags)
 				{
 					if ((main_port->port_server_flags & SRVR_multi_client) && !server_shutdown)
 					{
-						gds__log("SRVR_multi_thread/RECEIVE: error on main_port, shutting down");
+						Logger::log(LogLevel::Error, "SRVR_multi_thread/RECEIVE: error on main_port, shutting down");
 					}
 					break;
 				}
@@ -1882,7 +1883,7 @@ void SRVR_multi_thread( rem_port* main_port, USHORT flags)
 
 				if (port)
 				{
-					gds__log("SRVR_multi_thread: forcefully disconnecting a port");
+					Logger::log(LogLevel::Warning, "SRVR_multi_thread: forcefully disconnecting a port");
 
 					// Avoid errors inside handler
 					try
@@ -1944,7 +1945,7 @@ void SRVR_multi_thread( rem_port* main_port, USHORT flags)
 		// of anything we CAN do, log something (and we might be so hosed
 		// we can't log anything) and give up.
 		// The likely error here is out-of-memory.
-		gds__log("SRVR_multi_thread: error during startup, shutting down");
+		Logger::log(LogLevel::Error, "SRVR_multi_thread: error during startup, shutting down");
 	}
 	--cntServers;
 }
@@ -5182,7 +5183,7 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 
 				if ((server->srvr_flags & SRVR_multi_client) && port == server->srvr_parent_port)
 				{
-					gds__log("SERVER/process_packet: Multi-client server shutdown");
+					Logger::log(LogLevel::Info, "SERVER/process_packet: Multi-client server shutdown");
 				}
 				port->disconnect(sendL, receive);
 				return false;
@@ -5393,7 +5394,7 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 
 		///case op_insert:
 		default:
-			gds__log("SERVER/process_packet: don't understand packet type %d", receive->p_operation);
+			Logger::log(LogLevel::Error, "SERVER/process_packet: don't understand packet type %d", receive->p_operation);
 			port->port_state = rem_port::BROKEN;
 			break;
 		}
@@ -5405,7 +5406,7 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 				if (!Worker::isShuttingDown() && !(port->port_flags & (PORT_rdb_shutdown | PORT_detached)) &&
 					((port->port_server_flags & (SRVR_server | SRVR_multi_client)) != SRVR_server))
 				{
-					gds__log("SERVER/process_packet: broken port, server exiting");
+					Logger::log(LogLevel::Warning, "SERVER/process_packet: broken port, server exiting");
 				}
 				port->disconnect(sendL, receive);
 				return false;
@@ -7738,7 +7739,7 @@ void SrvAuthBlock::createPluginsItr()
 #ifdef DEV_BUILD
 		loginError << Arg::Gds(isc_random) << "No matching plugins on server";
 #endif
-		gds__log("Authentication error\n\tNo matching plugins on server");
+		Logger::log(LogLevel::Error, "Authentication error\n\tNo matching plugins on server");
 		loginError.raise();
 	}
 

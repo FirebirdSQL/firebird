@@ -727,7 +727,7 @@ public:
 		{
 			// did not find current process
 			// better ignore delivery than fail in it
-			Logger::log("MappingIpc::clearCache() failed to find current process %d in shared memory", processId);
+			Logger::log(LogLevel::Warning, "MappingIpc::clearCache() failed to find current process %d in shared memory", processId);
 			return;
 		}
 		MappingHeader::Process* current = &sMem->process[sMem->currentProcess];
@@ -1594,7 +1594,7 @@ ULONG Mapping::mapUser(string& name, string& trustedRole)
 			if (fstCtx)
 				msg += "<none>";
 
-			Logger::log("%s", msg.c_str());
+			Logger::log(LogLevel::Error, "%s", msg.c_str());
 
 			Arg::Gds v(isc_sec_context);
 			v << (errorMessagesContext ? errorMessagesContext : mainAlias ? mainAlias : "<unknown object>");

@@ -258,7 +258,7 @@ void ConfigStorage::checkAudit()
 		}
 		else
 		{
-			Logger::log("Audit configuration file \"%s\" is empty", configFileName.c_str());
+			Logger::log(LogLevel::Warning, "Audit configuration file \"%s\" is empty", configFileName.c_str());
 			return;
 		}
 

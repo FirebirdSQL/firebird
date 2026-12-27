@@ -431,7 +431,7 @@ namespace
 
 							if (count < FB_NELEM(BUILTIN_TIME_ZONE_LIST))
 							{
-								Logger::log("tzdata ids.dat file is older than builtin time zone list.");
+								Logger::log(LogLevel::Warning, "tzdata ids.dat file is older than builtin time zone list.");
 								return false;
 							}
 							else if (count == FB_NELEM(BUILTIN_TIME_ZONE_LIST) &&
@@ -464,7 +464,7 @@ namespace
 				}
 			}
 
-			Logger::log("tzdata ids.dat file is corrupted.");
+			Logger::log(LogLevel::Error, "tzdata ids.dat file is corrupted.");
 
 			timeZoneList.clear();
 
@@ -550,7 +550,7 @@ USHORT TimeZoneUtil::getSystemTimeZone()
 		}
 		else
 		{
-			Logger::log("ICU error (%d) retrieving the system time zone. Falling back to displacement.",
+			Logger::log(LogLevel::Warning, "ICU error (%d) retrieving the system time zone. Falling back to displacement.",
 				int(icuErrorCode));
 		}
 	}
@@ -579,7 +579,7 @@ USHORT TimeZoneUtil::getSystemTimeZone()
 		}
 		catch (status_exception&)
 		{
-			Logger::log("Invalid time zone (%s). Falling back to displacement.", str);
+			Logger::log(LogLevel::Warning, "Invalid time zone (%s). Falling back to displacement.", str);
 		}
 	}
 
@@ -589,7 +589,7 @@ USHORT TimeZoneUtil::getSystemTimeZone()
 
 	if (!icuCalendar)
 	{
-		Logger::log("ICU's ucal_open error opening the default calendar.");
+		Logger::log(LogLevel::Error, "ICU's ucal_open error opening the default calendar.");
 		cachedError = true;
 		return cachedTimeZoneId;	// GMT
 	}
@@ -607,7 +607,7 @@ USHORT TimeZoneUtil::getSystemTimeZone()
 		cachedTimeZoneId = makeFromOffset(sign, tzh, tzm);
 	}
 	else
-		Logger::log("Cannot retrieve the system time zone: %d.", int(icuErrorCode));
+		Logger::log(LogLevel::Error, "Cannot retrieve the system time zone: %d.", int(icuErrorCode));
 
 	cachedError = true;
 

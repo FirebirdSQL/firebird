@@ -281,14 +281,14 @@ namespace
 				PathName file(par->value.ToPathName());
 				if (file.empty())
 				{
-					Logger::log("Alias %s has no value, ignored", par->name.c_str());
+					Logger::log(LogLevel::Warning, "Alias %s has no value, ignored", par->name.c_str());
 					continue;
 				}
 
 				PathUtils::fixupSeparators(file);
 				if (PathUtils::isRelative(file) && !ISC_check_if_remote(file, false))
 				{
-					Logger::log("Value %s configured for alias %s "
+					Logger::log(LogLevel::Warning, "Value %s configured for alias %s "
 						"is not a fully qualified path name nor remote server reference, ignored",
 								file.c_str(), par->name.c_str());
 					continue;
@@ -502,7 +502,7 @@ bool expandDatabaseName(Firebird::PathName alias,
 	}
 	catch (const fatal_exception& ex)
 	{
-		Logger::log("File databases.conf contains bad data: %s", ex.what());
+		Logger::log(LogLevel::Error, "File databases.conf contains bad data: %s", ex.what());
 		Arg::Gds(isc_server_misconfigured).raise();
 	}
 

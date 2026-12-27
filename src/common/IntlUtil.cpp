@@ -536,7 +536,7 @@ bool IntlUtil::initUnicodeCollation(texttype* tt, charset* cs, const ASCII* name
 	catch (...)
 	{
 		delete charSet;
-		Logger::log("initUnicodeCollation failed - unexpected exception caught");
+		Logger::log(LogLevel::Error, "initUnicodeCollation failed - unexpected exception caught");
 		return false;
 	}
 
@@ -574,7 +574,7 @@ bool IntlUtil::initUnicodeCollation(texttype* tt, charset* cs, const ASCII* name
 
 	if (!collation)
 	{
-		Logger::log("initUnicodeCollation failed - UnicodeUtil::Utf16Collation::create failed");
+		Logger::log(LogLevel::Error, "initUnicodeCollation failed - UnicodeUtil::Utf16Collation::create failed");
 		return false;
 	}
 

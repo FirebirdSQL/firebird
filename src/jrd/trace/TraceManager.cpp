@@ -56,7 +56,7 @@ bool TraceManager::check_result(ITracePlugin* plugin, const char* module, const 
 
 	if (!plugin)
 	{
-		Logger::log("Trace plugin %s returned error on call %s, "
+		Logger::log(LogLevel::Warning, "Trace plugin %s returned error on call %s, "
 			"did not create plugin and provided no additional details on reasons of failure",
 			module, function);
 		return false;
@@ -66,12 +66,12 @@ bool TraceManager::check_result(ITracePlugin* plugin, const char* module, const 
 
 	if (!errorStr)
 	{
-		Logger::log("Trace plugin %s returned error on call %s, "
+		Logger::log(LogLevel::Warning, "Trace plugin %s returned error on call %s, "
 			"but provided no additional details on reasons of failure", module, function);
 		return false;
 	}
 
-	Logger::log("Trace plugin %s returned error on call %s.\n\tError details: %s",
+	Logger::log(LogLevel::Warning, "Trace plugin %s returned error on call %s.\n\tError details: %s",
 		module, function, errorStr);
 	return false;
 }

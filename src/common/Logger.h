@@ -24,10 +24,21 @@
 #define COMMON_LOGGER_H
 
 #include "firebird.h"
+#include "firebird/Interface.h"
 #include <stdarg.h>
 #include <source_location>
 
 namespace Firebird {
+
+// Severity of a message.
+enum class LogLevel : unsigned
+{
+	Debug = ILogContext::LEVEL_DEBUG,		// development diagnostics
+	Info = ILogContext::LEVEL_INFO,			// normal events
+	Warning = ILogContext::LEVEL_WARNING,	// something is abnormal, but it was worked around or ignored
+	Error = ILogContext::LEVEL_ERROR,		// an operation failed or a corruption was found
+	Fatal = ILogContext::LEVEL_FATAL		// the process is about to terminate
+};
 
 // Thread-local logging context (MDC). Entries are key/value pairs sent to logger plugins with
 // every message logged by the thread. Values are obtained lazily, when the message is logged.
@@ -88,15 +99,12 @@ public:
 class Logger
 {
 public:
-	static void log(const char* format, ...) noexcept ATTRIBUTE_FORMAT(1, 2);
-	static void vlog(const char* format, va_list args) noexcept;
+	static void log(LogLevel level, const char* format, ...) noexcept ATTRIBUTE_FORMAT(2, 3);
+	static void vlog(LogLevel level, const char* format, va_list args) noexcept;
 
 	// Same as log, with explicit fields added to the ones of LogContext.
-	static void logFields(unsigned fieldsCount, const char* const* keys, const char* const* values,
-		const char* format, ...) noexcept ATTRIBUTE_FORMAT(4, 5);
-
-	// Logs a message with the fatal flag: the process is about to terminate.
-	static void logFatal(const char* format, ...) noexcept ATTRIBUTE_FORMAT(1, 2);
+	static void logFields(LogLevel level, unsigned fieldsCount, const char* const* keys, const char* const* values,
+		const char* format, ...) noexcept ATTRIBUTE_FORMAT(5, 6);
 
 	// Logs an assertion failure, with "file", "line" and "function" fields of the caller.
 	static void logAssert(const char* expression,

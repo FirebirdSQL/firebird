@@ -1048,7 +1048,7 @@ bool Validation::run(thread_db* tdbb, USHORT flags)
 
 		ThreadSweepGuard sweepGuard(tdbb);
 
-		Logger::log("Database: %s\n\tValidation started", fileName.c_str());
+		Logger::log(LogLevel::Info, "Database: %s\n\tValidation started", fileName.c_str());
 
 		walk_database();
 		if (vdr_errors || vdr_warns)
@@ -1067,7 +1067,9 @@ bool Validation::run(thread_db* tdbb, USHORT flags)
 
 		cleanup();
 
-		Logger::log("Database: %s\n\tValidation finished: %d errors, %d warnings, %d fixed",
+		const auto logLevel = vdr_errors ? LogLevel::Error : vdr_warns ? LogLevel::Warning : LogLevel::Info;
+
+		Logger::log(logLevel, "Database: %s\n\tValidation finished: %d errors, %d warnings, %d fixed",
 			fileName.c_str(), vdr_errors, vdr_warns, vdr_fixed);
 	}	// try
 	catch (const Firebird::Exception& ex)
@@ -1171,24 +1173,28 @@ Validation::RTN Validation::corrupt(int err_code, const jrd_rel* relation, ...)
 			fprintf(stdout, "LOG:\tDatabase: %s\n\t%s\n", fn, s.c_str());
 	}
 #endif
+	LogLevel logLevel;
+
 	if (err_code >= VAL_MAX_ERROR || vdr_msg_table[err_code].error)
 	{
+		logLevel = LogLevel::Error;
 		++vdr_errors;
 		s.insert(0, "Error: ");
 	}
 	else
 	{
+		logLevel = LogLevel::Warning;
 		++vdr_warns;
 		s.insert(0, "Warning: ");
 	}
 
 	if (relation)
 	{
-		Logger::log("Database: %s\n\t%s in table %s (%d)",
+		Logger::log(logLevel, "Database: %s\n\t%s in table %s (%d)",
 			fn, s.c_str(), relation->getName().toQuotedString().c_str(), relation->getId());
 	}
 	else
-		Logger::log("Database: %s\n\t%s", fn, s.c_str());
+		Logger::log(logLevel, "Database: %s\n\t%s", fn, s.c_str());
 
 	s.append("\n");
 	output(s.c_str());
@@ -3273,11 +3279,11 @@ Validation::RTN Validation::walk_relation(jrd_rel* relation)
 		{
 			if (relation->getName().hasData())
 			{
-				Logger::log("bugcheck during scan of table %d (%s)",
+				Logger::log(LogLevel::Error, "bugcheck during scan of table %d (%s)",
 					relation->getId(), relation->getName().toQuotedString().c_str());
 			}
 			else
-				Logger::log("bugcheck during scan of table %d", relation->getId());
+				Logger::log(LogLevel::Error, "bugcheck during scan of table %d", relation->getId());
 		}
 #ifdef DEBUG_VAL_VERBOSE
 		if (VAL_debug_level)

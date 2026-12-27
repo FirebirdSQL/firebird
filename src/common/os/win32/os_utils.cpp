@@ -26,6 +26,7 @@
 // File functions
 
 #include "firebird.h"
+#include "../common/Logger.h"
 
 #include "../common/classes/array.h"
 #include "../common/classes/init.h"
@@ -287,7 +288,7 @@ void createLockDirectory(const char* pathname)
 		if (!errorLogged)
 		{
 			errorLogged = true;
-			gds__log(err.c_str());
+			Logger::log(LogLevel::Error, "%s", err.c_str());
 		}
 		fatal_exception::raise(err.c_str());
 	}
@@ -298,7 +299,7 @@ void createLockDirectory(const char* pathname)
 		if (!errorLogged)
 		{
 			errorLogged = true;
-			gds__log(err.c_str());
+			Logger::log(LogLevel::Error, "%s", err.c_str());
 		}
 		fatal_exception::raise(err.c_str());
 	}
@@ -309,7 +310,7 @@ void createLockDirectory(const char* pathname)
 		if (!errorLogged)
 		{
 			errorLogged = true;
-			gds__log(err.c_str());
+			Logger::log(LogLevel::Error, "%s", err.c_str());
 		}
 		fatal_exception::raise(err.c_str());
 	}

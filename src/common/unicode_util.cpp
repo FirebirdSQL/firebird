@@ -143,7 +143,7 @@ ModuleLoader::Module* BaseICU::formatAndLoad(const char* templateName)
 		filename.printf(templateName, "");
 		filename.rtrim(".");
 
-		//Logger::log("ICU: link %s", filename.c_str());
+		//Logger::log(LogLevel::Debug, "ICU: link %s", filename.c_str());
 
 		module = ModuleLoader::fixAndLoadModule(NULL, filename);
 	}
@@ -1163,7 +1163,7 @@ UnicodeUtil::ICU* UnicodeUtil::loadICU(const string& icuVersion, const string& c
 	LocalStatus loadStatus;
 
 	if (versions.isEmpty())
-		Logger::log("No ICU versions specified");
+		Logger::log(LogLevel::Warning, "No ICU versions specified");
 
 	string version = icuVersion.isEmpty() ? versions[0] : icuVersion;
 	if (version == "default")
@@ -1210,7 +1210,7 @@ UnicodeUtil::ICU* UnicodeUtil::loadICU(const string& icuVersion, const string& c
 
 		if (!icu->ucModule)
 		{
-			Logger::log("failed to load UC icu module version %s", configVersion.c_str());
+			Logger::log(LogLevel::Error, "failed to load UC icu module version %s", configVersion.c_str());
 			delete icu;
 			continue;
 		}
@@ -1227,7 +1227,7 @@ UnicodeUtil::ICU* UnicodeUtil::loadICU(const string& icuVersion, const string& c
 		icu->inModule = icu->formatAndLoad(inTemplate);
 		if (!icu->inModule)
 		{
-			Logger::log("failed to load IN icu module version %s", configVersion.c_str());
+			Logger::log(LogLevel::Error, "failed to load IN icu module version %s", configVersion.c_str());
 			delete icu;
 			continue;
 		}
@@ -1266,7 +1266,7 @@ UnicodeUtil::ICU* UnicodeUtil::loadICU(const string& icuVersion, const string& c
 		UCollator* collator = icu->ucolOpen("", &errorCode);
 		if (!collator)
 		{
-			Logger::log("ucolOpen failed");
+			Logger::log(LogLevel::Error, "ucolOpen failed");
 			delete icu;
 			continue;
 		}
@@ -1422,7 +1422,7 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 		collVersion = IntlUtil::convertUtf16ToAscii(collVersion, &error);
 		if (error)
 		{
-			Logger::log("IntlUtil::convertUtf16ToAscii failed");
+			Logger::log(LogLevel::Error, "IntlUtil::convertUtf16ToAscii failed");
 			return NULL;
 		}
 	}
@@ -1435,7 +1435,7 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 		numericSort = IntlUtil::convertUtf16ToAscii(numericSort, &error);
 		if (error || !(numericSort == "0" || numericSort == "1"))
 		{
-			Logger::log("IntlUtil::convertUtf16ToAscii failed");
+			Logger::log(LogLevel::Error, "IntlUtil::convertUtf16ToAscii failed");
 			return NULL;
 		}
 	}
@@ -1448,7 +1448,7 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 		disableCompressions = IntlUtil::convertUtf16ToAscii(disableCompressions, &error);
 		if (error || !(disableCompressions == "0" || disableCompressions == "1"))
 		{
-			Logger::log("IntlUtil::convertUtf16ToAscii failed");
+			Logger::log(LogLevel::Error, "IntlUtil::convertUtf16ToAscii failed");
 			return NULL;
 		}
 	}
@@ -1456,7 +1456,7 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 	locale = IntlUtil::convertUtf16ToAscii(locale, &error);
 	if (error)
 	{
-		Logger::log("IntlUtil::convertUtf16ToAscii failed");
+		Logger::log(LogLevel::Error, "IntlUtil::convertUtf16ToAscii failed");
 		return NULL;
 	}
 
@@ -1466,7 +1466,8 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 			TEXTTYPE_ATTR_ACCENT_INSENSITIVE)/* ||
 		(specificAttributes.count() - attributeCount) != 0*/)
 	{
-		Logger::log("attributes (%x) failed or %d != %d ?", attributes, static_cast<int>(specificAttributes.count()), attributeCount);
+		Logger::log(LogLevel::Error, "attributes (%x) failed or %d != %d ?",
+			attributes, static_cast<int>(specificAttributes.count()), attributeCount);
 		return NULL;
 	}
 
@@ -1490,7 +1491,7 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 
 		if (!initialCollator)
 		{
-			Logger::log("ucolOpen failed");
+			Logger::log(LogLevel::Error, "ucolOpen failed");
 			return NULL;
 		}
 
@@ -1518,7 +1519,7 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 	UCollator* compareCollator = openCollation();
 	if (!compareCollator)
 	{
-		Logger::log("ucolOpen failed");
+		Logger::log(LogLevel::Error, "ucolOpen failed");
 		return NULL;
 	}
 
@@ -1526,7 +1527,7 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 
 	if (!partialCollator)
 	{
-		Logger::log("ucolOpen failed");
+		Logger::log(LogLevel::Error, "ucolOpen failed");
 		icu->ucolClose(compareCollator);
 		return NULL;
 	}
@@ -1534,7 +1535,7 @@ UnicodeUtil::Utf16Collation* UnicodeUtil::Utf16Collation::create(
 	UCollator* sortCollator = openCollation();
 	if (!sortCollator)
 	{
-		Logger::log("ucolOpen failed");
+		Logger::log(LogLevel::Error, "ucolOpen failed");
 		icu->ucolClose(compareCollator);
 		icu->ucolClose(partialCollator);
 		return NULL;

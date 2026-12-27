@@ -176,7 +176,7 @@ void DirectoryList::initialize(bool simple_mode)
 		}
 		if (! keyword(Restrict, val, "Restrict", " \t"))
 		{
-			Logger::log("DirectoryList: unknown parameter '%s', defaulting to None", val.c_str());
+			Logger::log(LogLevel::Warning, "DirectoryList: unknown parameter '%s', defaulting to None", val.c_str());
 			mode = None;
 			return;
 		}
