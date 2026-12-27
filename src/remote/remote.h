@@ -745,7 +745,8 @@ public:
 		DEFER_EXECUTE = 32,	// op_execute can be deferred
 		PAST_EOF = 64,		// EOF was returned by fetch from this statement
 		BOF_SET = 128,		// Beginning-of-stream
-		PAST_BOF = 256		// BOF was returned by fetch from this statement
+		PAST_BOF = 256,		// BOF was returned by fetch from this statement
+		BATCH_OPEN = 512	// Client: a batch is open for this statement
 	};
 
 	static constexpr auto STREAM_END = (BOF_SET | EOF_SET);
