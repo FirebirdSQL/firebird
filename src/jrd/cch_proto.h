@@ -108,17 +108,17 @@ inline void CCH_RELEASE_TAIL(Jrd::thread_db* tdbb, Jrd::win* window)
 
 inline void CCH_MARK(Jrd::thread_db* tdbb, Jrd::win* window)
 {
-	CCH_mark (tdbb, window, false, false);
+	CCH_mark(tdbb, window, false, false);
 }
 
 inline void CCH_MARK_SYSTEM(Jrd::thread_db* tdbb, Jrd::win* window)
 {
-	CCH_mark (tdbb, window, true, false);
+	CCH_mark(tdbb, window, true, false);
 }
 
 inline void CCH_MARK_MERGE(Jrd::thread_db* tdbb, Jrd::win* window)
 {
-	CCH_mark_merge (tdbb, window);
+	CCH_mark_merge(tdbb, window);
 }
 
 inline Ods::pag* CCH_HANDOFF(Jrd::thread_db* tdbb, Jrd::win* window, ULONG page, SSHORT lock, SCHAR page_type)
