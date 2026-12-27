@@ -11087,6 +11087,7 @@ bool get_foreign_server(BurpGlobals* tdgbl)
 		X.RDB$FOREIGN_SERVER_WRAPPER.NULL = TRUE;
 		X.RDB$SECURITY_CLASS.NULL = TRUE;
 		X.RDB$OWNER_NAME.NULL = TRUE;
+		X.RDB$DESCRIPTION.NULL = TRUE;
 
 		skip_init(&scan_next_attr);
 
@@ -11518,6 +11519,7 @@ bool get_foreign_user_mapping(BurpGlobals* tdgbl)
 	{
 		X.RDB$USER.NULL = TRUE;
 		X.RDB$FOREIGN_SERVER_NAME.NULL = TRUE;
+		X.RDB$DESCRIPTION.NULL = TRUE;
 
 		skip_init(&scan_next_attr);
 
