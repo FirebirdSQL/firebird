@@ -1263,7 +1263,6 @@ namespace
 	struct CopyColumn
 	{
 		const AssignmentNode* generic;	// non-null: execute this assignment instead of a copy
-		const Format* srcFormat;	// record format the source offset is valid for
 		StreamType stream;
 		USHORT fieldId;
 		ULONG srcOffset;
@@ -1273,16 +1272,24 @@ namespace
 		USHORT* paramFlags;			// parameter impure flags, reset on each message execution
 	};
 
+	// Record format of a source stream that the copied columns' offsets are valid for
+	struct CopySource
+	{
+		StreamType stream;
+		const Format* format;
+	};
+
 	struct CopyPlan
 	{
 		explicit CopyPlan(MemoryPool& pool)
-			: columns(pool)
+			: sources(pool), columns(pool)
 		{}
 
 		const MessageNode* message = nullptr;
 		ULONG generation = 0;		// MessageNode generation the plan was (attempted to be) built for
 		bool built = false;			// a build was attempted for this generation
 		bool usable = false;		// ... and at least one column is copied
+		Firebird::HalfStaticArray<CopySource, 4> sources;	// one entry per stream with copied columns
 		Firebird::Array<CopyColumn> columns;	// one entry per assignment, in statement order
 	};
 
@@ -1331,9 +1338,9 @@ namespace
 		return nullptr;
 	}
 
-	// Dynamic part for one assignment: resolve offsets for the current record format and
+	// Dynamic part for one assignment: resolve offsets for the stream format and the current
 	// message buffer. Returns false if this column must use the generic assignment.
-	bool resolveCopyColumn(thread_db* tdbb, Request* request, const CopyPlan* plan,
+	bool resolveCopyColumn(thread_db* tdbb, Request* request, CopyPlan* plan,
 		const AssignmentNode* assign, CopyColumn& col)
 	{
 		if (copyCandidate(assign, request) != plan->message)
@@ -1342,11 +1349,20 @@ namespace
 		const auto from = nodeAs<FieldNode>(assign->asgnFrom);
 		const auto to = nodeAs<ParameterNode>(assign->asgnTo);
 
-		const Record* record = request->req_rpb[from->fieldStream].rpb_record;
-		if (!record)
-			return false;
+		// The format the statement was compiled for: a record in an older format takes the
+		// generic path, where FieldNode::execute() upgrades the value (CORE-1432).
+		// A stream without a relation or procedure has no such format: use the record's one.
+		const Format* format = from->format;
 
-		const Format* format = record->getFormat();
+		if (!format)
+		{
+			const Record* record = request->req_rpb[from->fieldStream].rpb_record;
+			if (!record)
+				return false;
+
+			format = record->getFormat();
+		}
+
 		if (from->fieldId >= format->fmt_count)
 			return false;
 
@@ -1370,11 +1386,27 @@ namespace
 		}
 
 		const dsc* dstNull = EVL_assign_to(tdbb, to->argFlag);
-		if (!dstNull || dstNull->dsc_dtype != dtype_short)
+		if (!dstNull || dstNull->dsc_dtype != dtype_short || dstNull->dsc_scale != 0)
 			return false;
 
+		bool found = false;
+
+		for (const auto& source : plan->sources)
+		{
+			if (source.stream == from->fieldStream)
+			{
+				if (source.format != format)
+					return false;
+
+				found = true;
+				break;
+			}
+		}
+
+		if (!found)
+			plan->sources.add({from->fieldStream, format});
+
 		col.generic = nullptr;
-		col.srcFormat = format;
 		col.stream = from->fieldStream;
 		col.fieldId = from->fieldId;
 		col.srcOffset = (ULONG)(IPTR) src.dsc_address;
@@ -1391,6 +1423,7 @@ namespace
 		plan->built = true;
 		plan->usable = false;
 		plan->generation = plan->message->getGeneration(request);
+		plan->sources.clear();
 		plan->columns.clear();
 
 		unsigned copied = 0;
@@ -1414,13 +1447,10 @@ namespace
 	// Returns false if the plan does not match the current rows: caller uses the generic path.
 	bool executeCopyPlan(thread_db* tdbb, const CopyPlan* plan, Request* request)
 	{
-		for (const auto& col : plan->columns)
+		for (const auto& source : plan->sources)
 		{
-			if (col.generic)
-				continue;
-
-			const Record* record = request->req_rpb[col.stream].rpb_record;
-			if (!record || record->getFormat() != col.srcFormat)
+			const Record* record = request->req_rpb[source.stream].rpb_record;
+			if (!record || record->getFormat() != source.format)
 				return false;
 		}
 
@@ -1463,15 +1493,20 @@ CompoundStmtNode* CompoundStmtNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 	for (NestConst<StmtNode>* i = statements.begin(); i != statements.end(); ++i)
 		doPass2(tdbb, csb, i->getAddress(), this);
 
-	impureOffset = csb->allocImpure<CompoundImpure>();
+	onlyAssignments = true;
 
 	for (NestConst<StmtNode>* i = statements.begin(); i != statements.end(); ++i)
 	{
 		if (!nodeIs<AssignmentNode>(i->getObject()))
-			return this;
+		{
+			onlyAssignments = false;
+			break;
+		}
 	}
 
-	onlyAssignments = true;
+	// Only a block of assignments can use a copy plan
+	impureOffset = onlyAssignments ?
+		csb->allocImpure<CompoundImpure>() : csb->allocImpure<impure_state>();
 
 	return this;
 }
