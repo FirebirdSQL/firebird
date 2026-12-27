@@ -55,7 +55,7 @@ class RegisterFBProvider
 public:
 	RegisterFBProvider()
 	{
-		Provider* provider = FB_NEW Jrd::ForeignTableProvider(FIREBIRD_PROVIDER_NAME);
+		Provider* provider = FB_NEW ForeignTableProvider(FIREBIRD_PROVIDER_NAME);
 		Manager::addProvider(provider);
 	}
 };
