@@ -52,7 +52,7 @@ namespace Jrd
 	};
 }
 
-bool	VIO_backout(Jrd::thread_db*, Jrd::record_param*, const Jrd::jrd_tra*);
+void	VIO_backout(Jrd::thread_db*, Jrd::record_param*, const Jrd::jrd_tra*);
 bool	VIO_chase_record_version(Jrd::thread_db*, Jrd::record_param*,
 									Jrd::jrd_tra*, MemoryPool*, bool, bool);
 void	VIO_copy_record(Jrd::thread_db*, Jrd::jrd_rel*, Jrd::Record*, Jrd::Record*);
