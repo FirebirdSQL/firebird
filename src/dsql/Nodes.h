@@ -29,6 +29,7 @@
 #include "../common/classes/array.h"
 #include "../common/classes/NestConst.h"
 #include "../common/classes/TriState.h"
+#include "../common/utils_proto.h"
 #include <functional>
 #include <initializer_list>
 #include <type_traits>
@@ -128,6 +129,8 @@ public:
 	{
 		if (!node)
 			return NULL;
+
+		fb_utils::checkThreadStackDepth();
 
 		return node->dsqlPass(dsqlScratch);
 	}
@@ -235,6 +238,10 @@ public:
 
 public:
 	enum DdlTriggerWhen { DTW_BEFORE, DTW_AFTER };
+
+	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
+		DdlTriggerWhen when, int action, const QualifiedName& objectName,
+		const QualifiedName& oldNewObjectName, const Firebird::string* sqlText);
 
 	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
 		DdlTriggerWhen when, int action, const QualifiedName& objectName,
@@ -365,6 +372,8 @@ public:
 	{
 		if (!*node)
 			return;
+
+		fb_utils::checkThreadStackDepth();
 
 		*node = (*node)->pass1(tdbb, csb);
 	}
@@ -503,6 +512,7 @@ public:
 		TYPE_CURRENT_ROLE,
 		TYPE_CURRENT_SCHEMA,
 		TYPE_CURRENT_USER,
+		TYPE_OUTER_CURSOR_FIELD,
 		TYPE_DERIVED_EXPR,
 		TYPE_DECODE,
 		TYPE_DEFAULT,
@@ -596,6 +606,8 @@ public:
 		if (!*node)
 			return;
 
+		fb_utils::checkThreadStackDepth();
+
 		*node = (*node)->pass2(tdbb, csb);
 	}
 
@@ -605,6 +617,8 @@ public:
 
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor)
 	{
+		fb_utils::checkThreadStackDepth();
+
 		bool ret = false;
 
 		NodeRefsHolder holder(visitor.getPool());
@@ -1173,11 +1187,40 @@ public:
 	virtual void aggInit(thread_db* tdbb, Request* request) const = 0;	// pure, but defined
 	virtual void aggFinish(thread_db* tdbb, Request* request) const;
 	virtual bool aggPass(thread_db* tdbb, Request* request) const;
+	void aggRemove(thread_db* tdbb, Request* request) const;
 	dsc* execute(thread_db* tdbb, Request* request) const override;
 
 	virtual unsigned getCapabilities() const = 0;
 	virtual void aggPass(thread_db* tdbb, Request* request, dsc* desc) const = 0;
 	virtual dsc* aggExecute(thread_db* tdbb, Request* request) const = 0;
+
+	// Inverse of aggPass, removing a value from the aggregation. Used for sliding window frames.
+	// The result must be the same as aggregating again without the removed values, except that
+	// partial results may raise arithmetic overflow errors that the aggregation of the whole frame
+	// would not. The caller handles these errors by aggregating the whole frame again.
+	// With ignoreOrder, values may be removed in any order, not only in the order they were passed.
+	virtual bool supportsAggRemove(bool /*ignoreOrder*/) const
+	{
+		return false;
+	}
+
+	// Called during compilation when aggRemove may be used, so the node can allocate what it needs.
+	virtual void prepareAggRemove(CompilerScratch* /*csb*/)
+	{
+	}
+
+	virtual void aggRemove(thread_db* /*tdbb*/, Request* /*request*/, dsc* /*desc*/) const
+	{
+		fb_assert(false);
+	}
+
+	// aggRemove may become unavailable while aggregating (for example, by a memory limit). The result
+	// stays correct for the values passed and not removed yet, but the caller must not call aggRemove
+	// anymore until aggFinish.
+	virtual bool isAggRemoveAvailable(Request* /*request*/) const
+	{
+		return true;
+	}
 
 	AggNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 
@@ -1653,6 +1696,8 @@ public:
 	{
 		if (!*node)
 			return;
+
+		fb_utils::checkThreadStackDepth();
 
 		if (parentStmt)
 			(*node)->parentStmt = parentStmt;

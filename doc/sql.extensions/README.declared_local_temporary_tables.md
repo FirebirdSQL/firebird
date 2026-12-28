@@ -213,6 +213,8 @@ insert into t (...) values (...);
 select ... from t ...;
 update t set ... where ...;
 delete from t where ...;
+update t set ... where current of <cursor>;
+delete from t where current of <cursor>;
 ```
 
 They can be used in subqueries, joins and cursor loops like other record sources, subject to the restrictions below.

@@ -203,6 +203,8 @@ Statement::Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb)
 		csb->outerMessagesMap.clear();
 		csb->outerVarsMap.clear();
 		csb->outerLocalTablesMap.clear();
+		csb->outerCursorsMap.clear();
+		csb->csb_cursors.clear();
 		csb->csb_rpt.free();
 		csb->csb_resources = nullptr;
 	}
@@ -480,10 +482,12 @@ Request* Statement::findRequest(thread_db* tdbb, bool unique)
 
 	// Search clones for one request used whenever by this attachment.
 	// If not found, return first inactive request.
-	Request* clone = NULL;
+	Request* clone;
 
 	do
 	{
+		clone = nullptr;
+
 		USHORT count = 0;
 		auto g = requests.readAccessor();
 		const USHORT clones = g->getCount();
@@ -502,7 +506,7 @@ Request* Statement::findRequest(thread_db* tdbb, bool unique)
 				}
 
 				if (unique)
-					return NULL;
+					return nullptr;
 
 				++count;
 			}
@@ -1061,17 +1065,20 @@ bool Request::isRoot() const
 	return this == statement->rootRequest();
 }
 
-Request* Request::getLocalTableRequest(bool outerDecl)
+// Get the request of the main routine when running a subroutine.
+Request* Request::getMainRequest()
 {
 	Request* request = this;
 
-	if (outerDecl)
-	{
-		while (request->getStatement()->parentStatement)
-			request = request->req_caller;
-	}
+	while (request->getStatement()->parentStatement)
+		request = request->req_caller;
 
 	return request;
+}
+
+Request* Request::getLocalTableRequest(bool outerDecl)
+{
+	return outerDecl ? getMainRequest() : this;
 }
 
 jrd_tra* Request::getLocalTableTransaction() const

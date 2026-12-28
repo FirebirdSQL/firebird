@@ -734,35 +734,37 @@ idx_e IndexKey::compose(Record* record, bool skipNewFormat)
 
 	auto tail = m_index->idx_rpt;
 
-	if ((m_index->idx_state == Ods::irt_drop) && skipNewFormat)
+/*
+ *	Uncomment this block to enable column type check for non-expression indices
+ *
+	if ((m_index->idx_state == Ods::irt_drop || m_index->idx_state == Ods::irt_commit) && skipNewFormat)
 	{
-		// Treat expression/condition BLR as black boxes now.
-		// May be later using dependencies...
-		if (m_index->idx_code)
-			return idx_e_skip;
-
 		auto* format = record->getFormat();
-		if (!(format))
+		if (!format)
 			return idx_e_skip;
-		auto& desc = format->fmt_desc;
 
-		for (USHORT n = 0; n < m_index->idx_count; ++n)
+		if (!(m_index->idx_code && m_index->idx_code->expression))
 		{
-			const auto fldNum = tail[n].idx_field;
-			if (fldNum >= desc.getCount())
-				return idx_e_skip;
+			auto& desc = format->fmt_desc;
 
-			auto& dsc = desc[fldNum];
-			if (dsc.dsc_dtype == dtype_unknown)
-				return idx_e_skip;
+			for (USHORT n = 0; n < m_index->idx_count; ++n)
+			{
+				const auto fldNum = tail[n].idx_field;
+				if (fldNum >= desc.getCount())
+					return idx_e_skip;
 
-			auto iType = DFW_assign_index_type(m_tdbb, QualifiedName("index for composed key"),
-				dsc.dsc_dtype, dsc.isText() ? dsc.getTextType() : ttype_none);
-			if (tail[n].idx_itype != iType)
-				return idx_e_skip;
+				auto& dsc = desc[fldNum];
+				if (dsc.dsc_dtype == dtype_unknown)
+					return idx_e_skip;
+
+				auto iType = DFW_assign_index_type(m_tdbb, QualifiedName("index for composed key"),
+					dsc.dsc_dtype, dsc.isText() ? dsc.getTextType() : ttype_none);
+				if (tail[n].idx_itype != iType)
+					return idx_e_skip;
+			}
 		}
 	}
-
+ */
 	const auto dbb = m_tdbb->getDatabase();
 	const auto maxKeyLength = dbb->getMaxIndexKeyLength();
 
@@ -903,12 +905,19 @@ idx_e IndexKey::compose(Record* record, bool skipNewFormat)
 				  error.value()[1] == isc_expression_eval_index))
 			{
 				QualifiedName indexName;
-				auto* idv = m_relation->getPermanent()->lookup_index(m_tdbb, m_index->idx_id, CacheFlag::AUTOCREATE);
+				auto* idv = m_relation->getPermanent()->lookup_index(m_tdbb, m_index->idx_id,
+					CacheFlag::AUTOCREATE | CacheFlag::NOERASED);
 				if (idv)
 					indexName = idv->getName();
 
 				if (indexName.object.isEmpty())
 					indexName.object = "***unknown***";
+				else if ((m_index->idx_state == Ods::irt_drop || m_index->idx_state == Ods::irt_commit) &&
+					skipNewFormat)
+				{
+					m_tdbb->tdbb_status_vector->init();
+					return idx_e_skip;
+				}
 
 				error.prepend(Arg::Gds(isc_expression_eval_index) <<
 					indexName.toQuotedString() <<
@@ -1444,9 +1453,6 @@ void BTR_create(thread_db* tdbb,
 	// Now that the index id has been checked out, create the index.
 	idx->idx_root = fast_load<PartitionedSort>(tdbb, creation, selectivity, creation.sort);
 
-	if (creation.isConcurrently())
-		creation.lockWrites(LCK_WAIT);
-
 	// Index is created.  Go back to the index root page and update it to
 	// point to the index.
 
@@ -1526,6 +1532,7 @@ bool BTR_delete_index(thread_db* tdbb, WIN* window, MetaId id, bool withCleanup)
 		}
 
 		// remove the pointer to the top-level index page before we delete it
+		CCH_MARK(tdbb, window);
 		irt_desc->setEmpty();
 
 		const PageNumber prior(window->win_page);
@@ -1834,7 +1841,7 @@ bool BTR_description(thread_db* tdbb, Cached::Relation* relation, const index_ro
 	ISC_STATUS error = 0;
 	if (idx->idx_flags & (idx_expression | idx_condition))
 	{
-		auto* idv = relation->lookup_index(tdbb, idx->idx_id, CacheFlag::AUTOCREATE);
+		auto* idv = relation->lookup_index(tdbb, idx->idx_id, CacheFlag::AUTOCREATE | CacheFlag::NOERASED);
 		if (idv)
 			idx->idx_code = idv->lookupIndexCode(tdbb, relation, irt_desc);
 		else
@@ -3380,6 +3387,52 @@ bool BTR_cleanup_index(thread_db* tdbb, const QualifiedName& relName, jrd_tra* t
 		CCH_RELEASE(tdbb, &window);
 
 	return rc;
+}
+
+
+bool BTR_is_slot_used(thread_db* tdbb, RelationPermanent* relation, const PageNumber& rootPage, MetaId id)
+{
+/**************************************
+ *
+ *	B T R _ i s _ s l o t _ u s e d
+ *
+ **************************************
+ *
+ * Functional description
+ *	Check if an index root page slot is in use,
+ *	finishing a pending index deletion if possible.
+ *
+ **************************************/
+	SET_TDBB(tdbb);
+
+	WIN window(rootPage);
+	auto root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+	bool used = false;
+
+	if (id < root->irt_count)
+	{
+		switch (modifyIrtRepeat(tdbb, &root->irt_rpt[id], relation, &window, id))
+		{
+			case ModifyIrtRepeatValue::Skip:
+			case ModifyIrtRepeatValue::Modified:
+				// buffer could be released and refetched by modifyIrtRepeat
+				root = (index_root_page*) window.win_buffer;
+				break;
+
+			case ModifyIrtRepeatValue::Relock:
+				root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+				break;
+
+			case ModifyIrtRepeatValue::Deleted:
+				return false;
+		}
+
+		used = root->irt_rpt[id].isUsed();
+	}
+
+	CCH_RELEASE(tdbb, &window);
+
+	return used;
 }
 
 
@@ -6009,6 +6062,14 @@ static ULONG fast_load(thread_db* tdbb,
 		}
 		else
 			selectivity[0] = (float) (count ? (1.0 / (float) (count - duplicates)) : 0.0);
+
+		if (creation.isConcurrently())
+		{
+			// Main b-tree just loaded, next step is to merge temp index into it.
+			// Prevent modifications of relation while the merge is in progress.
+			// It must be done before put root of the main tree into index slot (see BTR_create).
+			creation.lockWrites(creation.transaction->getLockWait());	// LCK_WAIT ?
+		}
 	}	// try
 	catch (const Exception& ex)
 	{
@@ -7928,7 +7989,7 @@ static INT64_KEY make_int64_key(SINT64 q, SSHORT scale)
 	// being mapped to the same key.
 
 	int n = 0;
-	const FB_UINT64 uq = (FB_UINT64) ((q >= 0) ? q : -q);	// absolute value
+	const FB_UINT64 uq = fb_utils::abs64(q);
 
 	while (uq < int64_scale_control[n].limit)
 		n++;

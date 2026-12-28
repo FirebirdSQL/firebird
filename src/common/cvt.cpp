@@ -602,14 +602,9 @@ static void integer_to_text(const dsc* from, dsc* to, Callbacks* cb)
 
 	// Check for negation, then convert the number to a string of digits
 
-	FB_UINT64 u;
-	if (n >= 0)
-		u = n;
-	else
-	{
+	FB_UINT64 u = fb_utils::abs64(n);
+	if (n < 0)
 		neg = 1;
-		u = -n;
-	}
 
     string temp;
 
@@ -3046,8 +3041,12 @@ SSHORT CVT_decompose(const char* str, USHORT len, Int128* val, ErrorFunction err
 Int128 CVT_hex_to_int128(const char* str, USHORT len)
 {
 	Int128 val;
-	RetValue<I128Traits> value(&val);
-	hex_to_value(str, str + len, &value);
+	{
+		// The RetValue destructor writes the accumulated value into val,
+		// so it must run before the return value is copied.
+		RetValue<I128Traits> value(&val);
+		hex_to_value(str, str + len, &value);
+	}
 
 	return val;
 }

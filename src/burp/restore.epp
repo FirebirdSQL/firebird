@@ -63,7 +63,6 @@
 #include "memory_routines.h"
 #include "../burp/OdsDetection.h"
 #include "../auth/trusted/AuthSspi.h"
-#include "../common/os/path_utils.h"
 #include "../common/dsc_proto.h"
 #include "../common/ThreadStart.h"
 #include "../common/db_alias.h"
@@ -185,6 +184,7 @@ USHORT	get_view_base_relation_count(BurpGlobals* tdgbl, const QualifiedMetaStrin
 void	store_blr_gen_id(BurpGlobals* tdgbl, const QualifiedMetaString& gen_name, SINT64 value, SINT64 initial_value,
 	const ISC_QUAD* gen_desc, const char* secclass, const char* ownername, fb_sysflag sysFlag,
 	SLONG increment);
+void	store_computed_placeholder(BurpGlobals* tdgbl, ISC_QUAD&);
 void	update_global_field(BurpGlobals* tdgbl);
 void	update_ownership(BurpGlobals* tdgbl);
 void	update_view_dbkey_lengths(BurpGlobals* tdgbl);
@@ -1815,6 +1815,12 @@ void get_array(BurpGlobals* tdgbl, burp_rel* relation, UCHAR* record_buffer)
 
 		case att_array_dimensions:
 			field->fld_dimensions = (SSHORT) get_int32(tdgbl);
+			if (field->fld_dimensions > MAX_DIMENSION)
+			{
+				BURP_error(267, true, tdgbl->mvol_old_file);
+				// msg 267 backup file %s might be corrupt
+			}
+
 			end_ranges = fld_ranges + 2 * field->fld_dimensions;
 			for (range = fld_ranges; range < end_ranges; range += 2)
 			{
@@ -2361,7 +2367,7 @@ void get_blob(BurpGlobals* tdgbl, IBatch* batch, const burp_fld* fields, UCHAR* 
 	// Create new blob
 	ISC_QUAD* blob_id = (ISC_QUAD*) ((UCHAR*) record_buffer + field->fld_offset);
 	BlobBuffer local_buffer;
-	UCHAR* const buffer = local_buffer.getBuffer(max_segment);
+	UCHAR* buffer = local_buffer.getBuffer(max_segment);
 	bool first = true;
 	FbLocalStatus status_vector;
 	BlobWrapper blob(&status_vector);
@@ -2381,7 +2387,10 @@ void get_blob(BurpGlobals* tdgbl, IBatch* batch, const burp_fld* fields, UCHAR* 
 		USHORT length = get(tdgbl);
 		length |= get(tdgbl) << 8;
 		if (length)
+		{
+			buffer = local_buffer.getBuffer(length);
 			get_block(tdgbl, buffer, length);
+		}
 
 		if (blobInline)
 		{
@@ -4110,11 +4119,11 @@ burp_fld* get_field(BurpGlobals* tdgbl, burp_rel* relation, USHORT id)
 				case att_field_tablespace_name:
 				{
 					BASED_ON RDB$RELATIONS.RDB$TABLESPACE_NAME tablespaceName;
-
 					GET_TEXT(tablespaceName);
-					const auto str = tdgbl->tablespaceFileMap.get(tablespaceName);
 
-					if (str && !str->equals(PRIMARY_TABLESPACE_NAME))
+					// Keep the tablespace name unless the tablespace is explicitly
+					// mapped to PRIMARY by the -TS/-TS_MAP options
+					if (!tdgbl->isMappedToPrimary(tablespaceName))
 						strcpy(X.RDB$TABLESPACE_NAME, tablespaceName);
 					break;
 				}
@@ -5807,6 +5816,11 @@ bool get_global_field(BurpGlobals* tdgbl)
 
 						get_blr_blob (tdgbl, gfield->gfld_computed_blr, true);
 						gfield->gfld_flags |= GFLD_computed_blr;
+
+						// The real BLR may reference metadata not restored yet, but the
+						// field must be computed now or it counts in the record length.
+						X.RDB$COMPUTED_BLR.NULL = FALSE;
+						store_computed_placeholder(tdgbl, X.RDB$COMPUTED_BLR);
 					}
 					else
 					{
@@ -6172,6 +6186,11 @@ bool get_global_field(BurpGlobals* tdgbl)
 
 						get_blr_blob (tdgbl, gfield->gfld_computed_blr, true);
 						gfield->gfld_flags |= GFLD_computed_blr;
+
+						// The real BLR may reference metadata not restored yet, but the
+						// field must be computed now or it counts in the record length.
+						X.RDB$COMPUTED_BLR.NULL = FALSE;
+						store_computed_placeholder(tdgbl, X.RDB$COMPUTED_BLR);
 					}
 					else
 					{
@@ -6521,6 +6540,11 @@ bool get_global_field(BurpGlobals* tdgbl)
 
 						get_blr_blob (tdgbl, gfield->gfld_computed_blr, true);
 						gfield->gfld_flags |= GFLD_computed_blr;
+
+						// The real BLR may reference metadata not restored yet, but the
+						// field must be computed now or it counts in the record length.
+						X.RDB$COMPUTED_BLR.NULL = FALSE;
+						store_computed_placeholder(tdgbl, X.RDB$COMPUTED_BLR);
 					}
 					else
 					{
@@ -6983,11 +7007,11 @@ bool get_index(BurpGlobals* tdgbl, const burp_rel* relation)
 			case att_index_tablespace_name:
 			{
 				BASED_ON RDB$RELATIONS.RDB$TABLESPACE_NAME tablespaceName;
-
 				GET_TEXT(tablespaceName);
-				const auto str = tdgbl->tablespaceFileMap.get(tablespaceName);
 
-				if (str && !str->equals(PRIMARY_TABLESPACE_NAME))
+				// Keep the tablespace name unless the tablespace is explicitly
+				// mapped to PRIMARY by the -TS/-TS_MAP options
+				if (!tdgbl->isMappedToPrimary(tablespaceName))
 					strcpy(X.RDB$TABLESPACE_NAME, tablespaceName);
 				break;
 			}
@@ -7325,8 +7349,7 @@ bool get_tablespace(BurpGlobals* tdgbl)
 			SSHORT len = GET_TEXT(tablespace_name);
 			MISC_terminate(tablespace_name, temp, len, sizeof(temp));
 
-			const auto str = tdgbl->tablespaceFileMap.get(tablespace_name);
-			if (str && str->equals(PRIMARY_TABLESPACE_NAME))
+			if (tdgbl->isMappedToPrimary(tablespace_name))
 				moveToPrimary = true;		// Move the contents of this TS to PRIMARY
 			else
 				BURP_verbose(435, temp);	// msg 435 restoring tablespace @1
@@ -7416,29 +7439,18 @@ bool get_tablespace(BurpGlobals* tdgbl)
 		Firebird::string newFile;
 		if (tdgbl->tablespaceFileMap.get(X.RDB$TABLESPACE_NAME, newFile))
 		{
-			PathUtils::fixupSeparators(newFile.begin());
-			Firebird::PathName ts_file_name;
-
-			if (PathUtils::isRelative(newFile.c_str()))
-			{
-				Firebird::PathName expanded_db;
-				expandDatabaseName(tdgbl->gbl_database_file_name, expanded_db, NULL);
-
-				Firebird::PathName db_path, db_file;
-				PathUtils::splitLastComponent(db_path, db_file, expanded_db);
-				PathUtils::concatPath(ts_file_name, db_path, newFile.c_str());
-			}
-			else
-				ts_file_name = newFile.c_str();
-
-			if (ts_file_name.length() >= sizeof(X.RDB$FILE_NAME))
+			// The value is stored as it was given. Gbak may run on a machine with
+			// an incompatible file naming, so neither the separators nor the
+			// relativeness of the name are interpreted here: the engine handles that,
+			// against the real filename of the database being restored.
+			if (newFile.length() >= sizeof(X.RDB$FILE_NAME))
 			{
 				BURP_error(46, false); // msg 46 string truncated
 				return false;
 			}
 
 			X.RDB$FILE_NAME.NULL = FALSE;
-			strcpy(X.RDB$FILE_NAME, ts_file_name.c_str());
+			strcpy(X.RDB$FILE_NAME, newFile.c_str());
 		}
 		else if (!tdgbl->gbl_sw_ts_orig_paths)
 		{
@@ -7449,8 +7461,7 @@ bool get_tablespace(BurpGlobals* tdgbl)
 	}
 	END_STORE
 	ON_ERROR
-		BURP_print_status(&tdgbl->status_vector);
-		return false;
+		general_on_error ();
 	END_ERROR
 
 	return true;
@@ -8512,12 +8523,11 @@ bool get_relation(BurpGlobals* tdgbl, Coordinator* coord, RestoreRelationTask* t
 		case att_relation_tablespace_name:
 		{
 			BASED_ON RDB$RELATIONS.RDB$TABLESPACE_NAME tablespaceName;
-
 			GET_TEXT(tablespaceName);
 
-			const auto str = tdgbl->tablespaceFileMap.get(tablespaceName);
-
-			if (str && !str->equals(PRIMARY_TABLESPACE_NAME))
+			// Keep the tablespace name unless the tablespace is explicitly
+			// mapped to PRIMARY by the -TS/-TS_MAP options
+			if (!tdgbl->isMappedToPrimary(tablespaceName))
 				strcpy(tableSpace, tablespaceName);
 
 			break;
@@ -12329,6 +12339,43 @@ void store_blr_gen_id(BurpGlobals* tdgbl, const QualifiedMetaString& gen_name, S
 	// msg 185 restoring generator %s value: %ld
 }
 
+void store_computed_placeholder(BurpGlobals* tdgbl, ISC_QUAD& blob_id)
+{
+/**************************************
+ *
+ *	s t o r e _ c o m p u t e d _ p l a c e h o l d e r
+ *
+ **************************************
+ *
+ * Functional description
+ *	Store a computed BLR that returns NULL. It marks the field as
+ *	computed from the start, so it's left out of the record format
+ *	until update_global_field puts the real BLR in place (see #3540).
+ *
+ **************************************/
+	const UCHAR version = (tdgbl->runtimeODS >= DB_VERSION_DDL10) ? blr_version5 : blr_version4;
+	const UCHAR blr[] = {version, blr_null, blr_eoc};
+
+	FbLocalStatus status_vector;
+	BlobWrapper blob(&status_vector);
+	if (!blob.create(DB, gds_trans, blob_id))
+	{
+		BURP_error_redirect(&status_vector, 37);
+		// msg 37 isc_create_blob failed
+	}
+
+	if (!blob.putData(sizeof(blr), blr))
+	{
+		BURP_error_redirect(&status_vector, 38);
+		// msg 38 isc_put_segment failed
+	}
+
+	if (!blob.close())
+	{
+		BURP_error_redirect(&status_vector, 23);
+		// msg 23 isc_close_blob failed
+	}
+}
 
 void update_global_field(BurpGlobals* tdgbl)
 {
@@ -14563,8 +14610,8 @@ bool WriteRelationMeta::prepareBatch(BurpGlobals* tdgbl)
 		if (fbStatus->hasData())
 			general_on_error();
 
-		// Check for identity column
-		SSHORT identity_type = -1;
+		// Check for GENERATED ALWAYS identity column (a table may have many identity columns)
+		bool hasAlwaysIdentity = false;
 
 		RCRD_OFFSET offset = 0;
 		count = 0;
@@ -14623,14 +14670,14 @@ bool WriteRelationMeta::prepareBatch(BurpGlobals* tdgbl)
 
 			field->fld_parameter = count++;
 
-			if (field->fld_identity_type >= 0)
-				identity_type = field->fld_identity_type;
+			if (field->fld_identity_type == IDENT_TYPE_ALWAYS)
+				hasAlwaysIdentity = true;
 		}
 
 		fb_assert(m_sqlStatement.end()[-2] == ',');
 		m_sqlStatement.end()[-2] = ')';
 
-		if (identity_type == IDENT_TYPE_ALWAYS)
+		if (hasAlwaysIdentity)
 			m_sqlStatement += "overriding system value ";
 
 		m_batchMeta.assignRefNoIncr(builder->getMetadata(&tdgbl->throwStatus));
@@ -14722,8 +14769,8 @@ void WriteRelationMeta::prepareRequest(BurpGlobals* tdgbl)
 	// Let's reset count.
 	count = 0;
 
-	// Check for identity column
-	SSHORT identity_type = -1;
+	// Check for GENERATED ALWAYS identity column (a table may have many identity columns)
+	bool hasAlwaysIdentity = false;
 
 	for (field = m_relation->rel_fields; field; field = field->fld_next)
 	{
@@ -14819,8 +14866,8 @@ void WriteRelationMeta::prepareRequest(BurpGlobals* tdgbl)
 		field->fld_parameter = count++;
 		offset += length;
 
-		if (field->fld_identity_type >= 0)
-			identity_type = field->fld_identity_type;
+		if (field->fld_identity_type == IDENT_TYPE_ALWAYS)
+			hasAlwaysIdentity = true;
 	}
 
 	// Build fields for null flags
@@ -14846,7 +14893,7 @@ void WriteRelationMeta::prepareRequest(BurpGlobals* tdgbl)
 
 	if (!use_bulk_insert)
 	{
-		if (identity_type == IDENT_TYPE_ALWAYS)
+		if (hasAlwaysIdentity)
 		{
 			add_byte(blr, blr_store3);
 			add_byte(blr, blr_store_override_system);
@@ -14908,7 +14955,7 @@ void WriteRelationMeta::prepareRequest(BurpGlobals* tdgbl)
 	add_byte(blr, blr_end);
 	if (!use_bulk_insert)
 	{
-		if (identity_type == IDENT_TYPE_ALWAYS)
+		if (hasAlwaysIdentity)
 			add_byte(blr, blr_null);
 	}
 	add_byte(blr, blr_end);

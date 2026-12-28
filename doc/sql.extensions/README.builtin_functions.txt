@@ -43,6 +43,8 @@ Format:
 Notes:
     Argument to ACOS must be in the range -1 to 1 and returns a value in
     the range 0 to PI.
+    Arguments exceeding the range by a negligible floating-point rounding
+    error (a few units in the last place) are treated as -1 or 1.
 
 Example:
     select acos(x) from y;
@@ -111,6 +113,8 @@ Format:
 Notes:
     Argument to ASIN must be in the range -1 to 1 and returns a value in
     the range -PI / 2 to PI / 2.
+    Arguments exceeding the range by a negligible floating-point rounding
+    error (a few units in the last place) are treated as -1 or 1.
 
 Example:
     select asin(x) from y;

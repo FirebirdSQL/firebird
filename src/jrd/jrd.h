@@ -172,6 +172,23 @@ struct win
 
 typedef win WIN;
 
+class Window : public win		// Use on stack only!
+{
+public:
+	Window(thread_db* tdbb, const PageNumber& wp) noexcept
+		: win(wp), m_tdbb(tdbb)
+	{}
+
+	Window(thread_db* tdbb, const USHORT pageSpaceID, const ULONG pageNum) noexcept
+		: win(pageSpaceID, pageNum), m_tdbb(tdbb)
+	{}
+
+	~Window();		// in cch.cpp
+
+private:
+	thread_db* m_tdbb;
+};
+
 // This is a compilation artifact: I wanted to be sure I would pick all old "win"
 // declarations at the top, so "win" was built with a mandatory argument in
 // the constructor. This struct satisfies a single place with an array. The

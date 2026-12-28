@@ -273,6 +273,17 @@ public:
 		return HazardPtr<ListEntry>(nullptr);	// object created (not by us) and not committed yet
 	}
 
+	static bool getNext(HazardPtr<ListEntry>& listEntry)
+	{
+		if (listEntry)
+		{
+			listEntry.set(listEntry->next);
+			return true;
+		}
+		return false;
+	}
+
+
 	bool isBusy(TraNumber currentTrans, TraNumber* number = nullptr) const noexcept
 	{
 		bool busy = !((getFlags() & CacheFlag::COMMITTED) || (traNumber == currentTrans));
@@ -633,6 +644,12 @@ public:
 
 	static void cleanup(thread_db* tdbb, CacheElement* element)
 	{
+		// Release locks before destroying the element: its destructor deletes
+		// the lock object, which is only allowed for a released (unposted)
+		// lock. Normally the cleanup queue does it for us, but the cache is
+		// also cleaned up at detach without any prior release.
+		element->releaseLocks(tdbb);
+
 		auto* ptr = element->list.load(atomics::memory_order_relaxed);
 		if (ptr)
 		{
@@ -897,11 +914,17 @@ public:
 				curNumber = TransactionNumber::current(tdbb);
 
 			auto flags = current->commit(tdbb, curNumber, TransactionNumber::next(tdbb));
+			if (flags & CacheFlag::ERASED && ListEntry<Versioned>::getNext(current))
+			{
+				// May be we should commit not erased entry for same object
+				fb_assert(!(current->getFlags() & CacheFlag::ERASED));
+				current->commit(tdbb, curNumber, TransactionNumber::next(tdbb));
+			}
 
 			if (flags & CacheFlag::NOCOMMIT)	// Committed newly created version in cache
 				pingLock(tdbb, flags, this->getId(), Versioned::objectFamily(this));
 
-			if (flags & CacheFlag::ERASED)
+			if (flags & CacheFlag::ERASED && !(flags& CacheFlag::COMMITTED))
 				commitErase(tdbb);
 		}
 	}

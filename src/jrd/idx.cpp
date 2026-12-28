@@ -296,6 +296,16 @@ public:
 
 	~IdxCreationHelper()
 	{
+		if (m_creation.isConcurrently())
+		{
+			unlockWrites();
+
+			if (m_snapNumber)
+				releaseSnapshot();
+
+			if (m_tempRoot.getPageNum() && !(m_creation.index->idx_flags & irt_complementary))
+				BTR_delete_tree(m_tdbb, m_creation.relation->getId(), m_creation.index->idx_id, m_tempRoot);
+		}
 		m_creation.helper = nullptr;
 	}
 
@@ -307,6 +317,7 @@ private:
 	SnapshotHandle m_snapHandle = 0;
 	CommitNumber m_snapNumber = 0;
 	PageNumber m_tempRoot;
+	bool m_locked = false;
 
 public:
 	void beginPrepare()
@@ -315,8 +326,7 @@ public:
 
 		m_protectRelations.addRelation(m_creation.relation->getPermanent());
 
-		if (!lockWrites(transaction->getLockWait()))
-			status_exception::raise(Arg::Gds(isc_lock_timeout) << Arg::Str(m_creation.index_name.toQuotedString()));	// error message
+		lockWrites(transaction->getLockWait());
 
 		const auto dbb = m_tdbb->getDatabase();
 		const auto attachment = transaction->tra_attachment;
@@ -346,6 +356,8 @@ public:
 
 	void releaseSnapshot()
 	{
+		fb_assert(m_snapNumber);
+
 		Database* dbb = m_tdbb->getDatabase();
 
 		dbb->dbb_tip_cache->endSnapshot(m_tdbb, m_snapHandle,
@@ -355,13 +367,13 @@ public:
 
 	void mergeAndCleanup()
 	{
-		// A this point slot on IRT is marked with idx_temporary and irt_root points to the new index.
-		// Temp index root page was saved at m_tempRoot by BTR_create() earlier.
+		// A this point slot on IRT is marked with irt_complementary and irt_root points to the new index.
+		// Temp index root page was saved at m_tempRoot by endPrepare() earlier.
 		// Now merge temp index into new index.
 
 		BTR_merge_index(m_tdbb, m_creation, m_tempRoot);
 
-		unlockWrites();		// see lockWrites in BTR_create
+		unlockWrites();		// see lockWrites in fast_load()
 
 		// mark new index as ready for use
 		const auto relPages = m_creation.relation->getPages(m_tdbb);
@@ -380,26 +392,33 @@ public:
 
 		// release temp index
 		BTR_delete_tree(m_tdbb, m_creation.relation->getId(), m_creation.index->idx_id, m_tempRoot);
+		m_tempRoot.clear();
 	}
 
-	bool lockWrites(SSHORT wait)
+	void lockWrites(SSHORT wait)
 	{
-		bool ok = true;
+		fb_assert(!m_locked);
 
 		ThreadStatusGuard guard(m_tdbb);
 
-		/*ok = */m_protectRelations.lock();
+		m_protectRelations.lock(wait);	// throws on failure
 
-		if (ok)
-			ok = m_gcLock.acquire(wait);
-
-		return ok;
+		m_locked = m_gcLock.acquire(wait);
+		if (!m_locked)
+		{
+			m_protectRelations.unlock();
+			status_exception::raise(Arg::Gds(isc_lock_timeout) << Arg::Str(m_creation.index_name.toQuotedString()));	// error message
+		}
 	}
 
 	void unlockWrites()
 	{
+		if (!m_locked)
+			return;
+
 		m_gcLock.release();
 		m_protectRelations.unlock();
+		m_locked = false;
 	}
 
 	CommitNumber getSnapNumber() const
@@ -409,9 +428,9 @@ public:
 };
 
 
-bool IndexCreation::lockWrites(SSHORT wait)
+void IndexCreation::lockWrites(SSHORT wait)
 {
-	return helper->lockWrites(wait);
+	helper->lockWrites(wait);
 }
 
 
@@ -1123,6 +1142,18 @@ void IDX_create_index(thread_db* tdbb,
 
 	BTR_reserve_slot(tdbb, creation);
 
+	bool success = false;
+	Cleanup cleanupIndex([&]
+	{
+		if (success)
+			return;
+
+		const auto rootPage = relation->getIndexRootPage(tdbb);
+		WIN window(rootPage.value());
+		index_root_page* root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+		BTR_delete_index(tdbb, &window, idx->idx_id, false);
+	});
+
 	if (index_id)
 		*index_id = idx->idx_id;
 
@@ -1195,6 +1226,8 @@ void IDX_create_index(thread_db* tdbb,
 
 	if (creation.isConcurrently())
 		helper.mergeAndCleanup();
+
+	success = true;
 }
 
 
@@ -1378,7 +1411,7 @@ void IDX_garbage_collect(thread_db* tdbb, record_param* rpb, RecordStack& going,
 	if (!rootPage)
 		return;
 
-	WIN window(rootPage.value());
+	Window window(tdbb, rootPage.value());
 	auto root = BTR_fetch_root(FB_FUNCTION, tdbb, &window);
 
 	for (USHORT id = 0; id < root->irt_count; id++)
@@ -1789,7 +1822,7 @@ void IDX_store(thread_db* tdbb, record_param* rpb, jrd_tra* transaction)
 	if (!rootPage)
 		return;
 
-	WIN window(rootPage.value().getPageSpaceID(), -1);
+	Window window(tdbb, rootPage.value().getPageSpaceID(), -1);
 	while (BTR_next_index(tdbb, rpb->rpb_relation, transaction, &idx, &window))
 	{
 		IndexErrorContext context(rpb->rpb_relation, &idx);
@@ -1800,10 +1833,7 @@ void IDX_store(thread_db* tdbb, record_param* rpb, jrd_tra* transaction)
 			const auto checkResult = condition.check(rpb->rpb_record, &error_code);
 
 			if (error_code)
-			{
-				CCH_RELEASE(tdbb, &window);
 				context.raise(tdbb, error_code, rpb->rpb_record);
-			}
 
 			fb_assert(checkResult.isAssigned());
 			if (!checkResult.asBool())
@@ -1818,7 +1848,6 @@ void IDX_store(thread_db* tdbb, record_param* rpb, jrd_tra* transaction)
 			if (error_code == idx_e_skip)
 				continue;
 
-			CCH_RELEASE(tdbb, &window);
 			context.raise(tdbb, error_code, rpb->rpb_record);
 		}
 

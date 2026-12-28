@@ -1295,6 +1295,7 @@ public:
 		ThreadData::restoreSpecific();
 	}
 
+	bool isMappedToPrimary(const char* tablespaceName) const;
 	void loadMapping(const char* mapping_file, StringMap& map, bool clearMap = true, bool caseSensitive = true);
 
 	void setupSkipIncludePattern(const Firebird::string& regexp, USHORT alreadySetErrorCode,
