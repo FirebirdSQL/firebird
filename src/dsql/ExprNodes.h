@@ -1027,13 +1027,13 @@ public:
 class GroupingNode final : public TypedNode<ValueExprNode, ExprNode::TYPE_GROUPING>
 {
 public:
-	explicit GroupingNode(MemoryPool& pool, ValueListNode* aArgs = NULL,
+	explicit GroupingNode(MemoryPool& pool, ValueListNode* aArgs = nullptr,
 			bool aDsqlGroupingIdFunction = false)
 		: TypedNode<ValueExprNode, ExprNode::TYPE_GROUPING>(pool),
 		  args(aArgs),
 		  dsqlGroupingIdFunction(aDsqlGroupingIdFunction)
 	{
-		setDsqlDesc();
+		makeDesc(&dsqlDesc);
 	}
 
 	void getChildren(NodeRefsHolder& holder, bool dsql) const override
@@ -1052,7 +1052,6 @@ public:
 	ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override;
 	bool dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const override;
 	bool sameAs(const ExprNode* other, bool ignoreStreams) const override;
-	ValueExprNode* pass2(thread_db* tdbb, CompilerScratch* csb) override;
 	dsc* execute(thread_db* tdbb, Request* request) const override;
 
 public:
@@ -1061,17 +1060,13 @@ public:
 		return dsqlGroupingIdFunction ? "GROUPING_ID" : "GROUPING";
 	}
 
-	bool returnsInt64() const
+private:
+	void makeDesc(dsc* desc) const
 	{
-		return args && args->items.getCount() > 1;
-	}
-
-	void setDsqlDesc()
-	{
-		if (returnsInt64())
-			dsqlDesc.makeInt64(0);
+		if (args && args->items.getCount() > 1)
+			desc->makeInt64(0);
 		else
-			dsqlDesc.makeLong(0);
+			desc->makeLong(0);
 	}
 
 public:
@@ -1142,7 +1137,6 @@ public:
 		: TypedNode<ValueExprNode, ExprNode::TYPE_ALIAS>(pool),
 		  name(aName),
 		  value(aValue),
-		  dsqlGroupingExpression(NULL),
 		  implicitJoin(NULL)
 	{
 	}

@@ -32,6 +32,7 @@
 #include "../common/utils_proto.h"
 #include <functional>
 #include <initializer_list>
+#include <type_traits>
 
 namespace Jrd {
 
@@ -138,7 +139,10 @@ public:
 	template <typename T1, typename T2>
 	static void doDsqlPass(DsqlCompilerScratch* dsqlScratch, NestConst<T1>& target, NestConst<T2>& node)
 	{
-		target = node ? node->dsqlPass(dsqlScratch) : NULL;
+		if (!node)
+			target = NULL;
+		else
+			target = node->dsqlPass(dsqlScratch);
 	}
 
 	// Changes dsqlScratch->isPsql() value, calls doDsqlPass and restore dsqlScratch->isPsql().

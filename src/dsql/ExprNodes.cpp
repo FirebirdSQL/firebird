@@ -7905,9 +7905,6 @@ ValueExprNode* InternalInfoNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 //--------------------
 
 
-static RegisterNode<LiteralNode> regLiteralNode({blr_literal});
-
-
 string GroupingNode::internalPrint(NodePrinter& printer) const
 {
 	ValueExprNode::internalPrint(printer);
@@ -7950,27 +7947,18 @@ void GroupingNode::genBlr(DsqlCompilerScratch* /*dsqlScratch*/)
 
 void GroupingNode::make(DsqlCompilerScratch* /*dsqlScratch*/, dsc* desc)
 {
-	if (returnsInt64())
-		desc->makeInt64(0);
-	else
-		desc->makeLong(0);
+	makeDesc(desc);
 }
 
 void GroupingNode::getDesc(thread_db* /*tdbb*/, CompilerScratch* /*csb*/, dsc* desc)
 {
-	if (returnsInt64())
-		desc->makeInt64(0);
-	else
-		desc->makeLong(0);
+	makeDesc(desc);
 }
 
 ValueExprNode* GroupingNode::copy(thread_db* tdbb, NodeCopier& copier) const
 {
-	GroupingNode* node = FB_NEW_POOL(*tdbb->getDefaultPool()) GroupingNode(
-		*tdbb->getDefaultPool(), NULL, dsqlGroupingIdFunction);
-	node->args = copier.copy(tdbb, args);
-	node->setDsqlDesc();
-	return node;
+	MemoryPool& pool = *tdbb->getDefaultPool();
+	return FB_NEW_POOL(pool) GroupingNode(pool, copier.copy(tdbb, args), dsqlGroupingIdFunction);
 }
 
 bool GroupingNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other,
@@ -8028,17 +8016,17 @@ bool GroupingNode::sameAs(const ExprNode* other, bool ignoreStreams) const
 	return true;
 }
 
-ValueExprNode* GroupingNode::pass2(thread_db* tdbb, CompilerScratch* csb)
-{
-	ValueExprNode::pass2(tdbb, csb);
-	return this;
-}
-
 dsc* GroupingNode::execute(thread_db* /*tdbb*/, Request* /*request*/) const
 {
 	fb_assert(false);
-	return NULL;
+	return nullptr;
 }
+
+
+//--------------------
+
+
+static RegisterNode<LiteralNode> regLiteralNode({blr_literal});
 
 
 // Parse a literal value.

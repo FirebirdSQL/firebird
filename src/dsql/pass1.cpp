@@ -182,9 +182,6 @@ using namespace Firebird;
 
 
 static ValueListNode* pass1_group_by_list(DsqlCompilerScratch*, ValueListNode*, ValueListNode*);
-static GroupingSpec* pass1_grouping_spec_raw(DsqlCompilerScratch*, GroupingClause*, ValueListNode*);
-static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch*, RseNode*, ValueListNode*, RowsClause*,
-	bool, bool, USHORT);
 static ValueExprNode* pass1_make_derived_field(thread_db*, DsqlCompilerScratch*, ValueExprNode*);
 static RseNode* pass1_rse(DsqlCompilerScratch*, RecordSourceNode*, ValueListNode*, RowsClause*, bool, bool, USHORT);
 static RseNode* pass1_rse_impl(DsqlCompilerScratch*, RecordSourceNode*, ValueListNode*, RowsClause*, bool, bool, USHORT);
@@ -1749,7 +1746,7 @@ namespace
 		{
 			if (fieldNode->dsqlName.hasData())
 			{
-				ValueExprNode* found = NULL;
+				ValueExprNode* found = nullptr;
 
 				for (auto item = selectList->items.begin(); item != selectList->items.end(); ++item)
 				{
@@ -1865,8 +1862,7 @@ namespace
 			: dsqlScratch(aDsqlScratch),
 			  pool(aPool),
 			  selectList(aSelectList),
-			  resolvePositions(!pass1_select_list_has_asterisk(aSelectList)),
-			  spec(NULL)
+			  resolvePositions(!pass1_select_list_has_asterisk(aSelectList))
 		{
 		}
 
@@ -2074,7 +2070,7 @@ namespace
 		MemoryPool& pool;
 		ValueListNode* selectList;
 		bool resolvePositions;
-		GroupingSpec* spec;
+		GroupingSpec* spec = nullptr;
 	};
 }
 
@@ -2211,7 +2207,7 @@ namespace
 	ValueListNode* pass1_copy_grouping_select_list(MemoryPool& pool, ValueListNode* selectList)
 	{
 		if (!selectList)
-			return NULL;
+			return nullptr;
 
 		ValueListNode* copy = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
 
@@ -2238,7 +2234,7 @@ namespace
 	AggregateSourceNode* pass1_find_grouping_aggregate(RseNode* rse)
 	{
 		if (!rse || !rse->dsqlStreams)
-			return NULL;
+			return nullptr;
 
 		for (auto stream = rse->dsqlStreams->items.begin(); stream != rse->dsqlStreams->items.end();
 			 ++stream)
@@ -2258,7 +2254,7 @@ namespace
 			}
 		}
 
-		return NULL;
+		return nullptr;
 	}
 
 	bool pass1_grouping_contexts_match(const dsql_ctx* left, const dsql_ctx* right)
@@ -2326,7 +2322,7 @@ namespace
 	bool pass1_find_grouping_field_match_context(const dsql_ctx* context,
 		const HalfStaticArray<FieldNode*, 8>& fields, dsql_ctx*& target)
 	{
-		target = NULL;
+		target = nullptr;
 
 		if (!context)
 			return false;
@@ -2345,13 +2341,13 @@ namespace
 				return false;
 		}
 
-		return target != NULL;
+		return target != nullptr;
 	}
 
 	bool pass1_find_grouping_map_match_context(const dsql_ctx* context,
 		const HalfStaticArray<DsqlMapNode*, 4>& maps, dsql_ctx*& target)
 	{
-		target = NULL;
+		target = nullptr;
 
 		if (!context)
 			return false;
@@ -2370,19 +2366,19 @@ namespace
 				return false;
 		}
 
-		return target != NULL;
+		return target != nullptr;
 	}
 
 	struct GroupingFieldReferenceRestore
 	{
-		ExprNode** ref = NULL;
-		ExprNode* node = NULL;
+		ExprNode** ref = nullptr;
+		ExprNode* node = nullptr;
 	};
 
 	struct GroupingMapContextRestore
 	{
-		DsqlMapNode* node = NULL;
-		dsql_ctx* context = NULL;
+		DsqlMapNode* node = nullptr;
+		dsql_ctx* context = nullptr;
 	};
 
 	class GroupingContextMatcher
@@ -2434,7 +2430,7 @@ namespace
 
 		void remapFieldReference(ExprNode** ref, FieldNode* field)
 		{
-			dsql_ctx* target = NULL;
+			dsql_ctx* target = nullptr;
 
 			if (!pass1_find_grouping_field_match_context(field->dsqlContext, leftFields, target) ||
 				field->dsqlContext == target)
@@ -2480,7 +2476,7 @@ namespace
 		{
 			for (auto map = rightMaps.begin(); map != rightMaps.end(); ++map)
 			{
-				dsql_ctx* target = NULL;
+				dsql_ctx* target = nullptr;
 
 				if (!pass1_find_grouping_map_match_context((*map)->context, leftMaps, target) ||
 					(*map)->context == target)
@@ -2851,7 +2847,7 @@ namespace
 		bool selectListExpands)
 	{
 		if (!order)
-			return NULL;
+			return nullptr;
 
 		if (selectListExpands)
 			return order;
@@ -3032,7 +3028,7 @@ static bool pass1_contains_window_function(DsqlCompilerScratch* dsqlScratch, Val
 static ValueExprNode* pass1_as_value_expr(ExprNode* node)
 {
 	return node && node->getKind() == DmlNode::KIND_VALUE ?
-		static_cast<ValueExprNode*>(node) : NULL;
+		static_cast<ValueExprNode*>(node) : nullptr;
 }
 
 static ValueExprNode* pass1_make_grouping_window_placeholder(MemoryPool& pool, ValueExprNode* node)
@@ -3235,8 +3231,8 @@ static bool pass1_is_grouping_window_alias(DsqlCompilerScratch* dsqlScratch, Val
 
 struct GroupingWindowExpressionRestore
 {
-	ExprNode** ref = NULL;
-	ExprNode* node = NULL;
+	ExprNode** ref = nullptr;
+	ExprNode* node = nullptr;
 };
 
 class GroupingWindowExpressionRemapper
@@ -3459,13 +3455,13 @@ static RseNode* pass1_apply_grouping_window(DsqlCompilerScratch* dsqlScratch, Rs
 	if (rse->dsqlFirst)
 	{
 		parentRse->dsqlFirst = rse->dsqlFirst;
-		rse->dsqlFirst = NULL;
+		rse->dsqlFirst = nullptr;
 	}
 
 	if (rse->dsqlSkip)
 	{
 		parentRse->dsqlSkip = rse->dsqlSkip;
-		rse->dsqlSkip = NULL;
+		rse->dsqlSkip = nullptr;
 	}
 
 	AutoSetRestore<bool> autoProcessingWindow(&dsqlScratch->processingWindow, true);
@@ -3476,12 +3472,12 @@ static RseNode* pass1_apply_grouping_window(DsqlCompilerScratch* dsqlScratch, Rs
 	FieldRemapper remapper(dsqlScratch->getPool(), dsqlScratch, parent_context, true);
 
 	ExprNode::doDsqlFieldRemapper(remapper, parentRse->dsqlSelectList, rse->dsqlSelectList);
-	rse->dsqlSelectList = NULL;
+	rse->dsqlSelectList = nullptr;
 
 	if (order)
 	{
 		ExprNode::doDsqlFieldRemapper(remapper, parentRse->dsqlOrder, rse->dsqlOrder);
-		rse->dsqlOrder = NULL;
+		rse->dsqlOrder = nullptr;
 	}
 
 	for (FB_SIZE_T i = 0, mapCount = parent_context->ctx_win_maps.getCount(); i < mapCount; ++i)
@@ -3575,7 +3571,6 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		RseNode* branch = FB_NEW_POOL(pool) RseNode(pool);
 		branch->line = inputRse->line;
 		branch->column = inputRse->column;
-		branch->dsqlDistinct = NULL;
 		branch->dsqlSelectList = pass1_copy_grouping_select_list(pool, branchSelectList);
 		branch->dsqlFrom = inputRse->dsqlFrom;
 		branch->dsqlWhere = inputRse->dsqlWhere;
@@ -3583,10 +3578,10 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		branch->dsqlGroupingSpec = spec;
 		branch->dsqlGroupingSet = &set.dimensions;
 		branch->dsqlGroupingSelectList = inputRse->dsqlSelectList;
-		branch->dsqlGroupingOrder = (!hasWindow && selectListExpands) ? order : NULL;
+		branch->dsqlGroupingOrder = (!hasWindow && selectListExpands) ? order : nullptr;
 		branch->dsqlVisibleSelectItems = hasHiddenOrderItems ? visibleSelectItems : 0;
 		branch->dsqlHaving = inputRse->dsqlHaving;
-		branch->dsqlNamedWindows = hasWindow ? NULL : inputRse->dsqlNamedWindows;
+		branch->dsqlNamedWindows = hasWindow ? nullptr : inputRse->dsqlNamedWindows;
 		branch->rse_plan = inputRse->rse_plan;
 		branch->dsqlFlags = inputRse->dsqlFlags;
 
@@ -3596,7 +3591,7 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 	if (hasWindow && selectListExpands)
 		spec->windowColumnOffsets.resize(branchSelectList->items.getCount() + 1);
 
-	RseNode* unionRse = pass1_union(dsqlScratch, unionNode, unionOrder, hasWindow ? NULL : unionRows, updateLock,
+	RseNode* unionRse = pass1_union(dsqlScratch, unionNode, unionOrder, hasWindow ? nullptr : unionRows, updateLock,
 		skipLocked, flags);
 
 	if (hasWindow)
@@ -3905,6 +3900,7 @@ RecordSourceNode* PASS1_relation(DsqlCompilerScratch* dsqlScratch, RecordSourceN
 			tableValueFunctionNode->dsqlContext = context;
 			return tableValueFunctionNode;
 	}
+	//// TODO: LocalTableSourceNode
 
 	fb_assert(false);
 	return NULL;
@@ -4260,7 +4256,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 
 		// GROUP BY () still forces aggregation, but has no grouping keys.
 		if (!aggregate->dsqlGroup->items.hasData())
-			aggregate->dsqlGroup = NULL;
+			aggregate->dsqlGroup = nullptr;
 
 		// AB: An field pointing to another parent_context isn't
 		// allowed and GROUP BY items can't contain aggregates
