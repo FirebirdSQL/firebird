@@ -1105,6 +1105,146 @@ namespace Jrd
 		}
 	};
 
+	class RollupStream final : public RecordStream
+	{
+		enum State
+		{
+			STATE_INIT,
+			STATE_EMIT_CHANGE,
+			STATE_EMIT_EOF,
+			STATE_EMIT_EMPTY,
+			STATE_DONE
+		};
+
+		struct Impure final : public RecordSource::Impure
+		{
+			impure_value* groupValues;
+			State state;
+			FB_SSIZE_T emitLevel;
+			FB_SSIZE_T emitStopLevel;
+			ULONG remainingRepeats;
+			bool levelsInitialized;
+		};
+
+		struct Level
+		{
+			explicit Level(MemoryPool&)
+			{
+				activeMask.clear();
+			}
+
+			Level(MemoryPool&, const Level& other)
+				: prefixLen(other.prefixLen),
+				  repeatCount(other.repeatCount),
+				  activeMask(other.activeMask),
+				  aggMap(other.aggMap)
+			{
+			}
+
+			USHORT prefixLen = 0;
+			ULONG repeatCount = 1;
+			ImpureGrouping activeMask;
+			NestConst<MapNode> aggMap;
+		};
+
+		struct DimMapEntry
+		{
+			SSHORT chainKeyPos = -1;
+			NestConst<ValueExprNode> target;
+		};
+
+		struct ExprMapEntry
+		{
+			NestConst<ValueExprNode> source;
+			NestConst<ValueExprNode> target;
+		};
+
+	public:
+		RollupStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+			MapNode* map, const Firebird::Array<USHORT>& mapDimIndices,
+			ULONG groupingMaskImpure, const AggregateSourceNode::RollupChain& chain,
+			RecordSource* next);
+
+		void close(thread_db* tdbb) const override;
+
+		bool refetchRecord(thread_db* tdbb) const override;
+		WriteLockResult lockRecord(thread_db* tdbb) const override;
+
+		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+
+		void markRecursive() override;
+		void invalidateRecords(Request* request) const override;
+
+		void findUsedStreams(StreamList& streams, bool expandAll = false) const override;
+		bool isDependent(const StreamList& streams) const override;
+
+	protected:
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+		void internalOpen(thread_db* tdbb) const override;
+		bool internalGetRecord(thread_db* tdbb) const override;
+
+	private:
+		Impure* getImpure(Request* request) const
+		{
+			return request->getImpure<Impure>(m_impure);
+		}
+
+		void cacheGroupValues(thread_db* tdbb, Request* request, impure_value* values) const;
+		int findFirstChangedKey(thread_db* tdbb, Request* request, impure_value* values) const;
+		void aggInit(thread_db* tdbb, Request* request, const MapNode* map) const;
+		void aggPass(thread_db* tdbb, Request* request, const MapNode* map) const;
+		void aggFinish(thread_db* tdbb, Request* request, const MapNode* map) const;
+		void finishAllLevels(thread_db* tdbb, Request* request, Impure* impure) const;
+		void emitLevel(thread_db* tdbb, Request* request, Impure* impure,
+			FB_SIZE_T lvlIdx, bool emptyInput) const;
+
+		NestConst<RecordSource> m_next;
+		const NestValueArray* const m_keyExpressions;
+		const ULONG m_groupingMaskImpure;
+		Firebird::ObjectsArray<Level> m_levels;
+		Firebird::Array<DimMapEntry> m_dimEntries;
+		Firebird::Array<ExprMapEntry> m_groupingEntries;
+		Firebird::Array<ExprMapEntry> m_constEntries;
+	};
+
+	class GroupingSetsStream final : public RecordStream
+	{
+		struct Impure final : public RecordSource::Impure
+		{
+			FB_SIZE_T currentChain;
+			bool chainOpen;
+		};
+
+	public:
+		GroupingSetsStream(thread_db* tdbb, Optimizer* opt, StreamType stream,
+			MapNode* map, const Firebird::Array<USHORT>& mapDimIndices,
+			ULONG groupingMaskImpure,
+			Firebird::ObjectsArray<AggregateSourceNode::RollupChain>& chains,
+			RecordSource* next);
+
+		void close(thread_db* tdbb) const override;
+
+		bool refetchRecord(thread_db* tdbb) const override;
+		WriteLockResult lockRecord(thread_db* tdbb) const override;
+
+		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+
+		void markRecursive() override;
+		void invalidateRecords(Request* request) const override;
+
+		void findUsedStreams(StreamList& streams, bool expandAll = false) const override;
+		bool isDependent(const StreamList& streams) const override;
+
+	protected:
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+		void internalOpen(thread_db* tdbb) const override;
+		bool internalGetRecord(thread_db* tdbb) const override;
+
+	private:
+		NestConst<BufferedStream> m_buffer;
+		Firebird::Array<NestConst<RollupStream>> m_chains;
+	};
+
 	class WindowedStream : public RecordSource
 	{
 	public:

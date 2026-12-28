@@ -579,6 +579,8 @@ public:
 	dsql_map* map_next = nullptr;			// Next map in item
 	NestConst<ValueExprNode> map_node;		// Value for map item
 	USHORT map_position = 0;				// Position in map
+	USHORT map_dim_idx = MAX_USHORT;		// Grouping dimension index (MAX_USHORT if not a dimension)
+	bool map_nullable = false;				// Can be NULL due to grouping sets rollup
 	NestConst<WindowMap> map_window;		// Partition
 };
 

@@ -349,6 +349,7 @@ public:
 	USHORT inGroupByClause = 0;				// processing "group by clause"
 	USHORT inHavingClause = 0;				// processing "having clause"
 	USHORT inOrderByClause = 0;				// processing "order by clause"
+	USHORT inAggregateFunction = 0;			// processing aggregate function arguments
 	USHORT errorHandlers = 0;				// count of active error handlers
 	USHORT clientDialect = 0;				// dialect passed into the API call
 	USHORT inOuterJoin = 0;					// processing inside outer-join part

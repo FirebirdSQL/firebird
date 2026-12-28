@@ -162,7 +162,8 @@ class FieldRemapper : public Firebird::PermanentStorage
 {
 public:
 	FieldRemapper(Firebird::MemoryPool& pool, DsqlCompilerScratch* aDsqlScratch, dsql_ctx* aContext, bool aWindow,
-		WindowClause* aWindowNode = NULL);
+		WindowClause* aWindowNode = NULL, const ValueListNode* aGroup = nullptr,
+		const Firebird::Array<bool>* aNullableDims = nullptr, bool aIsGroupingSets = false);
 
 	static ExprNode* remap(Firebird::MemoryPool& pool, DsqlCompilerScratch* dsqlScratch, dsql_ctx* context, bool window,
 		ExprNode* field, WindowClause* windowNode = NULL)
@@ -172,12 +173,16 @@ public:
 	}
 
 	ExprNode* visit(ExprNode* node);
+	ValueExprNode* remapGroupDim(ValueExprNode* node);
 
 public:
 	DsqlCompilerScratch* const dsqlScratch;
 	dsql_ctx* const context;
 	const bool window;
 	WindowClause* windowNode;
+	const ValueListNode* const group;
+	const Firebird::Array<bool>* const nullableDims;
+	const bool isGroupingSets;
 	USHORT currentLevel;
 };
 

@@ -6902,6 +6902,9 @@ bool FieldNode::dsqlFieldFinder(FieldFinder& visitor)
 
 ValueExprNode* FieldNode::dsqlFieldRemapper(FieldRemapper& visitor)
 {
+	if (ValueExprNode* mapped = visitor.remapGroupDim(this))
+		return mapped;
+
 	if (dsqlContext->ctx_scope_level == visitor.context->ctx_scope_level)
 		return PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
 
@@ -7893,6 +7896,356 @@ ValueExprNode* InternalInfoNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 //--------------------
 
 
+static RegisterNode<GroupingNode> regGroupingNode({blr_grouping});
+
+DmlNode* GroupingNode::parse(thread_db* /*tdbb*/, MemoryPool& pool, CompilerScratch* csb, const UCHAR /*blrOp*/)
+{
+	const USHORT context = csb->csb_blr_reader.getByte();
+	if (context >= csb->csb_rpt.getCount())
+		PAR_error(csb, Arg::Gds(isc_ctxnotdef));
+
+	const UCHAR count = csb->csb_blr_reader.getByte();
+	if (count == 0 || count > MAX_ARGS)
+		PAR_error(csb, Arg::Gds(isc_random) << "Invalid argument count for blr_grouping");
+
+	GroupingNode* node = FB_NEW_POOL(pool) GroupingNode(pool);
+	node->groupingStream = csb->csb_rpt[context].csb_stream;
+
+	for (UCHAR i = 0; i < count; ++i)
+		node->dimIndices.add(csb->csb_blr_reader.getByte());
+
+	node->setDsqlDesc();
+	return node;
+}
+
+string GroupingNode::internalPrint(NodePrinter& printer) const
+{
+	ValueExprNode::internalPrint(printer);
+
+	NODE_PRINT(printer, args);
+	NODE_PRINT(printer, dsqlGroupingIdFunction);
+	NODE_PRINT(printer, groupingStream);
+
+	return "GroupingNode";
+}
+
+ValueExprNode* GroupingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
+{
+	const char* functionName = getDsqlFunctionName();
+
+	if (dsqlScratch->inWhereClause)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				  Arg::Gds(isc_dsql_command_err) <<
+				  Arg::Gds(isc_random) <<
+				  Arg::Str(string(functionName) + " is not allowed in the WHERE clause"));
+	}
+
+	if (dsqlScratch->inGroupByClause)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				  Arg::Gds(isc_dsql_command_err) <<
+				  Arg::Gds(isc_random) <<
+				  Arg::Str(string(functionName) + " is not allowed in the GROUP BY clause"));
+	}
+
+	if (dsqlScratch->inAggregateFunction)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				  Arg::Gds(isc_dsql_command_err) <<
+				  Arg::Gds(isc_random) <<
+				  Arg::Str(string(functionName) + " is not allowed in aggregate function arguments"));
+	}
+
+	if (!(dsqlScratch->inSelectList || dsqlScratch->inHavingClause || dsqlScratch->inOrderByClause))
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				  Arg::Gds(isc_dsql_command_err) <<
+				  Arg::Gds(isc_random) <<
+				  Arg::Str(string(functionName) +
+					  " is only allowed in SELECT, HAVING, or ORDER BY clauses"));
+	}
+
+	if (!args || args->items.isEmpty() || args->items.getCount() > MAX_ARGS)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				  Arg::Gds(isc_dsql_command_err) <<
+				  Arg::Gds(isc_random) <<
+				  Arg::Str(string(functionName) + " accepts between 1 and 63 arguments"));
+	}
+
+	GroupingNode* node = FB_NEW_POOL(dsqlScratch->getPool()) GroupingNode(
+		dsqlScratch->getPool(),
+		Node::doDsqlPass(dsqlScratch, args),
+		dsqlGroupingIdFunction);
+	node->dsqlScopeLevel = dsqlScratch->scopeLevel;
+	node->setDsqlDesc();
+	return node;
+}
+
+bool GroupingNode::dsqlAggregateFinder(AggregateFinder& /*visitor*/)
+{
+	return false;
+}
+
+bool GroupingNode::dsqlAggregate2Finder(Aggregate2Finder& /*visitor*/)
+{
+	return false;
+}
+
+bool GroupingNode::dsqlInvalidReferenceFinder(InvalidReferenceFinder& visitor)
+{
+	// Once mapped into the aggregate's ctx_map, arguments have already been validated
+	// against the GROUP BY dimensions.
+	if (visitor.insideOwnMap || visitor.insideHigherMap || dsqlResolved)
+		return false;
+
+	return false;
+}
+
+bool GroupingNode::dsqlFieldFinder(FieldFinder& visitor)
+{
+	return visitor.visit(args);
+}
+
+ValueExprNode* GroupingNode::dsqlFieldRemapper(FieldRemapper& visitor)
+{
+	if (visitor.window || dsqlResolved)
+		return this;
+
+	const char* functionName = getDsqlFunctionName();
+
+	if (!args || args->items.isEmpty() || args->items.getCount() > MAX_ARGS)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				  Arg::Gds(isc_dsql_command_err) <<
+				  Arg::Gds(isc_random) <<
+				  Arg::Str(string(functionName) + " accepts between 1 and 63 arguments"));
+	}
+
+	// If this GROUPING() belongs to a deeper subquery scope and does not reference
+	// fields from this scope, leave it alone.
+	if (dsqlScopeLevel > visitor.context->ctx_scope_level)
+	{
+		if (!FieldFinder::find(visitor.getPool(),
+				visitor.context->ctx_scope_level, FIELD_MATCH_TYPE_EQUAL, args))
+		{
+			return this;
+		}
+	}
+
+	// Check if any argument belongs to a lower (outer) scope when we have no match here.
+	const bool hasOnlyLowerFields =
+		FieldFinder::find(visitor.getPool(), visitor.context->ctx_scope_level, FIELD_MATCH_TYPE_LOWER, args) &&
+		!FieldFinder::find(visitor.getPool(), visitor.context->ctx_scope_level, FIELD_MATCH_TYPE_EQUAL, args);
+
+	if (!visitor.group || visitor.group->items.isEmpty())
+	{
+		if (hasOnlyLowerFields)
+			return this;
+
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				  Arg::Gds(isc_dsql_command_err) <<
+				  Arg::Gds(isc_random) <<
+				  Arg::Str(string(functionName) +
+					  " argument must match an expression in the GROUP BY clause"));
+	}
+
+	Array<UCHAR> resolvedDims(visitor.getPool());
+	for (const auto& arg : args->items)
+	{
+		bool matched = false;
+		for (FB_SIZE_T i = 0; i < visitor.group->items.getCount(); ++i)
+		{
+			if (PASS1_node_match(visitor.dsqlScratch, arg, visitor.group->items[i], true))
+			{
+				resolvedDims.add(static_cast<UCHAR>(i));
+				matched = true;
+				break;
+			}
+		}
+
+		if (!matched)
+		{
+			if (hasOnlyLowerFields)
+				return this;
+
+			ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+					  Arg::Gds(isc_dsql_command_err) <<
+					  Arg::Gds(isc_random) <<
+					  Arg::Str(string(functionName) +
+						  " argument must match an expression in the GROUP BY clause"));
+		}
+	}
+
+	// Plain GROUP BY (no grouping sets): every dimension is always active, so GROUPING() is 0.
+	if (!visitor.isGroupingSets)
+	{
+		if (returnsInt64())
+			return MAKE_const_sint64(0, 0);
+		return MAKE_const_slong(0);
+	}
+
+	dimIndices = resolvedDims;
+	dsqlContext = visitor.context;
+	dsqlResolved = true;
+	setDsqlDesc();
+
+	return PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
+}
+
+void GroupingNode::setParameterName(dsql_par* parameter) const
+{
+	parameter->par_name = parameter->par_alias = getDsqlFunctionName();
+}
+
+void GroupingNode::genBlr(DsqlCompilerScratch* dsqlScratch)
+{
+	if (!dsqlResolved || !dsqlContext || dimIndices.isEmpty())
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				  Arg::Gds(isc_dsql_command_err) <<
+				  Arg::Gds(isc_random) <<
+				  Arg::Str(string(getDsqlFunctionName()) + " requires a GROUP BY clause"));
+	}
+
+	dsqlScratch->appendUChar(blr_grouping);
+	GEN_stuff_context(dsqlScratch, dsqlContext);
+	dsqlScratch->appendUChar(static_cast<UCHAR>(dimIndices.getCount()));
+	for (const UCHAR dimIdx : dimIndices)
+		dsqlScratch->appendUChar(dimIdx);
+}
+
+void GroupingNode::make(DsqlCompilerScratch* /*dsqlScratch*/, dsc* desc)
+{
+	if (returnsInt64())
+		desc->makeInt64(0);
+	else
+		desc->makeLong(0);
+}
+
+void GroupingNode::getDesc(thread_db* /*tdbb*/, CompilerScratch* /*csb*/, dsc* desc)
+{
+	if (returnsInt64())
+		desc->makeInt64(0);
+	else
+		desc->makeLong(0);
+}
+
+ValueExprNode* GroupingNode::copy(thread_db* tdbb, NodeCopier& copier) const
+{
+	MemoryPool& pool = *tdbb->getDefaultPool();
+	GroupingNode* node = FB_NEW_POOL(pool) GroupingNode(pool, nullptr, dsqlGroupingIdFunction);
+	node->dimIndices = dimIndices;
+	node->groupingStream = copier.remap ? copier.remap[groupingStream] : groupingStream;
+	node->setDsqlDesc();
+	return node;
+}
+
+bool GroupingNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other,
+	bool ignoreMapCast) const
+{
+	if (!ExprNode::dsqlMatch(dsqlScratch, other, ignoreMapCast))
+		return false;
+
+	const GroupingNode* otherNode = nodeAs<GroupingNode>(other);
+	fb_assert(otherNode);
+
+	if (dsqlResolved && otherNode->dsqlResolved)
+	{
+		if (dsqlContext != otherNode->dsqlContext ||
+			dimIndices.getCount() != otherNode->dimIndices.getCount())
+		{
+			return false;
+		}
+
+		for (FB_SIZE_T i = 0; i < dimIndices.getCount(); ++i)
+		{
+			if (dimIndices[i] != otherNode->dimIndices[i])
+				return false;
+		}
+		return true;
+	}
+
+	if (!args || !otherNode->args)
+		return !args && !otherNode->args;
+
+	if (args->items.getCount() != otherNode->args->items.getCount())
+		return false;
+
+	for (FB_SIZE_T i = 0; i < args->items.getCount(); ++i)
+	{
+		if (!PASS1_node_match(dsqlScratch, args->items[i], otherNode->args->items[i], ignoreMapCast))
+			return false;
+	}
+
+	return true;
+}
+
+bool GroupingNode::sameAs(const ExprNode* other, bool ignoreStreams) const
+{
+	if (!ExprNode::sameAs(other, ignoreStreams))
+		return false;
+
+	const GroupingNode* otherNode = nodeAs<GroupingNode>(other);
+	fb_assert(otherNode);
+
+	if (!ignoreStreams && groupingStream != otherNode->groupingStream)
+		return false;
+
+	if (dimIndices.getCount() != otherNode->dimIndices.getCount())
+		return false;
+
+	for (FB_SIZE_T i = 0; i < dimIndices.getCount(); ++i)
+	{
+		if (dimIndices[i] != otherNode->dimIndices[i])
+			return false;
+	}
+
+	return true;
+}
+
+ValueExprNode* GroupingNode::pass2(thread_db* tdbb, CompilerScratch* csb)
+{
+	ValueExprNode::pass2(tdbb, csb);
+
+	if (groupingStream >= csb->csb_rpt.getCount() ||
+		!csb->csb_rpt[groupingStream].csb_grouping_impure)
+	{
+		ERR_post(Arg::Gds(isc_random) << "Invalid stream for blr_grouping");
+	}
+
+	impureOffset = csb->allocImpure<impure_value>();
+	maskImpureOffset = csb->csb_rpt[groupingStream].csb_grouping_impure;
+
+	return this;
+}
+
+dsc* GroupingNode::execute(thread_db* /*tdbb*/, Request* request) const
+{
+	const auto* mask = request->getImpure<ImpureGrouping>(maskImpureOffset);
+	impure_value* impure = request->getImpure<impure_value>(impureOffset);
+
+	SINT64 result = 0;
+	for (const UCHAR dimIdx : dimIndices)
+	{
+		result <<= 1;
+		if (!mask->test(dimIdx))
+			result |= 1;
+	}
+
+	if (dimIndices.getCount() > 1)
+		impure->make_int64(result);
+	else
+		impure->make_long(static_cast<SLONG>(result));
+
+	return &impure->vlu_desc;
+}
+
+
+//--------------------
+
+
 static RegisterNode<LiteralNode> regLiteralNode({blr_literal});
 
 // Parse a literal value.
@@ -8839,7 +9192,10 @@ string DsqlMapNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* DsqlMapNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
-	return FB_NEW_POOL(dsqlScratch->getPool()) DsqlMapNode(dsqlScratch->getPool(), context, map);
+	DsqlMapNode* node = FB_NEW_POOL(dsqlScratch->getPool()) DsqlMapNode(dsqlScratch->getPool(), context, map);
+	node->setNullable = setNullable;
+	node->clearNull = clearNull;
+	return node;
 }
 
 bool DsqlMapNode::dsqlAggregateFinder(AggregateFinder& visitor)
@@ -8918,6 +9274,7 @@ void DsqlMapNode::setParameterName(dsql_par* parameter) const
 	const ValueExprNode* alias;
 
 	const AggNode* aggNode;
+	const GroupingNode* groupingNode;
 	const DsqlAliasNode* aliasNode;
 	const LiteralNode* literalNode;
 	const DerivedFieldNode* derivedField;
@@ -8925,6 +9282,8 @@ void DsqlMapNode::setParameterName(dsql_par* parameter) const
 
 	if ((aggNode = nodeAs<AggNode>(nestNode)))
 		aggNode->setParameterName(parameter);
+	else if ((groupingNode = nodeAs<GroupingNode>(nestNode)))
+		groupingNode->setParameterName(parameter);
 	else if ((aliasNode = nodeAs<DsqlAliasNode>(nestNode)))
 	{
 		parameter->par_alias = aliasNode->name;
@@ -8943,6 +9302,8 @@ void DsqlMapNode::setParameterName(dsql_par* parameter) const
 	}
 	else if ((fieldNode = nodeAs<FieldNode>(nestNode)))
 		nameAlias = fieldNode->dsqlField->fld_name.c_str();
+	else if (nestNode)
+		nestNode->setParameterName(parameter);
 
 	const dsql_ctx* context = NULL;
 	const dsql_fld* field;
@@ -8977,7 +9338,7 @@ void DsqlMapNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	DsqlDescMaker::fromNode(dsqlScratch, desc, map->map_node);
 
 	// ASF: We should mark nod_agg_count as nullable when it's in an outer join - CORE-2660.
-	if (setNullable || (context->ctx_flags & CTX_outer_join))
+	if (setNullable || map->map_nullable || (context->ctx_flags & CTX_outer_join))
 		desc->setNullable(true);
 
 	if (clearNull)
@@ -9107,6 +9468,9 @@ bool DerivedFieldNode::dsqlFieldFinder(FieldFinder& visitor)
 
 ValueExprNode* DerivedFieldNode::dsqlFieldRemapper(FieldRemapper& visitor)
 {
+	if (ValueExprNode* mapped = visitor.remapGroupDim(this))
+		return mapped;
+
 	// If we got a field from a derived table we should not remap anything
 	// deeper in the alias, but this "virtual" field should be mapped to
 	// the given context (of course only if we're in the same scope-level).
@@ -10590,6 +10954,9 @@ bool RecordKeyNode::dsqlFieldFinder(FieldFinder& /*visitor*/)
 
 ValueExprNode* RecordKeyNode::dsqlFieldRemapper(FieldRemapper& visitor)
 {
+	if (ValueExprNode* mapped = visitor.remapGroupDim(this))
+		return mapped;
+
 	return PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
 }
 

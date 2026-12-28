@@ -521,6 +521,8 @@ public:
 		TYPE_EXTRACT,
 		TYPE_FIELD,
 		TYPE_GEN_ID,
+		TYPE_GROUPING,
+		TYPE_GROUPING_CLAUSE,
 		TYPE_INTERNAL_INFO,
 		TYPE_LITERAL,
 		TYPE_LOCAL_TIME,
@@ -928,11 +930,7 @@ public:
 	virtual void setParameterName(dsql_par* parameter) const = 0;
 	virtual void make(DsqlCompilerScratch* dsqlScratch, dsc* desc) = 0;
 
-	ValueExprNode* dsqlFieldRemapper(FieldRemapper& visitor) override
-	{
-		ExprNode::dsqlFieldRemapper(visitor);
-		return this;
-	}
+	ValueExprNode* dsqlFieldRemapper(FieldRemapper& visitor) override;
 
 	ValueExprNode* pass1(thread_db* tdbb, CompilerScratch* csb) override
 	{

@@ -305,12 +305,16 @@ bool InvalidReferenceFinder::visit(ExprNode* node)
 
 
 FieldRemapper::FieldRemapper(MemoryPool& pool, DsqlCompilerScratch* aDsqlScratch, dsql_ctx* aContext, bool aWindow,
-			WindowClause* aWindowNode)
+			WindowClause* aWindowNode, const ValueListNode* aGroup,
+			const Array<bool>* aNullableDims, bool aIsGroupingSets)
 	: PermanentStorage(pool),
 	  dsqlScratch(aDsqlScratch),
 	  context(aContext),
 	  window(aWindow),
 	  windowNode(aWindowNode),
+	  group(aGroup),
+	  nullableDims(aNullableDims),
+	  isGroupingSets(aIsGroupingSets),
 	  currentLevel(dsqlScratch->scopeLevel)
 {
 	DEV_BLKCHK(dsqlScratch, dsql_type_req);
@@ -320,6 +324,44 @@ FieldRemapper::FieldRemapper(MemoryPool& pool, DsqlCompilerScratch* aDsqlScratch
 ExprNode* FieldRemapper::visit(ExprNode* node)
 {
 	return node ? node->dsqlFieldRemapper(*this) : NULL;
+}
+
+ValueExprNode* FieldRemapper::remapGroupDim(ValueExprNode* node)
+{
+	if (!isGroupingSets || !group || window)
+		return nullptr;
+
+	if (nodeIs<AggNode>(node) || nodeIs<GroupingNode>(node) || nodeIs<OverNode>(node) ||
+		nodeIs<DsqlMapNode>(node) || nodeIs<DsqlAliasNode>(node))
+	{
+		return nullptr;
+	}
+
+	for (FB_SIZE_T i = 0; i < group->items.getCount(); ++i)
+	{
+		if (PASS1_node_match(dsqlScratch, node, group->items[i], false))
+		{
+			DsqlMapNode* mapNode = PASS1_post_map(dsqlScratch, node, context, windowNode);
+			mapNode->map->map_dim_idx = static_cast<USHORT>(i);
+			if (nullableDims && i < nullableDims->getCount() && (*nullableDims)[i])
+			{
+				mapNode->map->map_nullable = true;
+				mapNode->setNullable = true;
+			}
+			return mapNode;
+		}
+	}
+
+	return nullptr;
+}
+
+ValueExprNode* ValueExprNode::dsqlFieldRemapper(FieldRemapper& visitor)
+{
+	if (ValueExprNode* mapped = visitor.remapGroupDim(this))
+		return mapped;
+
+	ExprNode::dsqlFieldRemapper(visitor);
+	return this;
 }
 
 
@@ -1642,9 +1684,304 @@ static ValueListNode* pass1_group_by_list(DsqlCompilerScratch* dsqlScratch, Valu
 		retList->add(frnode);
 	}
 
-	// Finally make the complete list.
+// Finally make the complete list.
 	return retList;
 }
+
+namespace
+{
+	ValueExprNode* resolveGroupByItem(DsqlCompilerScratch* dsqlScratch, NestConst<ValueExprNode>& sub,
+		ValueListNode* selectList)
+	{
+		ValueExprNode* frnode = nullptr;
+
+		if (auto* field = nodeAs<FieldNode>(sub.getObject()))
+		{
+			if (selectList && field->dsqlQualifier.object.isEmpty() && field->dsqlName.hasData())
+				frnode = PASS1_lookup_alias(dsqlScratch, field->dsqlName, selectList, true);
+
+			if (!frnode)
+				frnode = field->internalDsqlPass(dsqlScratch, NULL);
+		}
+		else if (auto* literal = nodeAs<LiteralNode>(sub.getObject());
+			literal && literal->litDesc.dsc_dtype == dtype_long)
+		{
+			const ULONG position = literal->getSlong();
+
+			if (position < 1 || !selectList || position > static_cast<ULONG>(selectList->items.getCount()))
+			{
+				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+						  Arg::Gds(isc_dsql_column_pos_err) << Arg::Str("GROUP BY"));
+			}
+
+			frnode = Node::doDsqlPass(dsqlScratch, selectList->items[position - 1], false);
+		}
+		else
+			frnode = Node::doDsqlPass(dsqlScratch, sub, false);
+
+		while (auto* alias = nodeAs<DsqlAliasNode>(frnode))
+			frnode = alias->value;
+
+		return frnode;
+	}
+
+	class GroupingSpecBuilder
+	{
+	public:
+		GroupingSpecBuilder(DsqlCompilerScratch* aDsqlScratch, MemoryPool& aPool,
+				ValueListNode* aSelectList)
+			: dsqlScratch(aDsqlScratch),
+			  pool(aPool),
+			  selectList(aSelectList)
+		{
+		}
+
+		GroupingSpec* build(GroupingClause* clause)
+		{
+			fb_assert(clause && clause->hasAdvancedGrouping());
+
+			spec = FB_NEW_POOL(pool) GroupingSpec(pool);
+			spec->distinct = clause->distinct;
+
+			ObjectsArray<GroupingSpec::Set> sets(pool);
+			expandClause(clause, sets);
+
+			for (const auto& set : sets)
+				addResultSet(set);
+
+			return spec;
+		}
+
+	private:
+		static void tooManyGroupingSets()
+		{
+			ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+					  Arg::Gds(isc_dsql_command_err) <<
+					  Arg::Gds(isc_random) <<
+					  Arg::Str("Too many grouping sets (maximum is 4096)"));
+		}
+
+		static bool groupingSetMatches(const GroupingSpec::Set& left, const GroupingSpec::Set& right)
+		{
+			if (left.dimensions.getCount() != right.dimensions.getCount())
+				return false;
+
+			for (FB_SIZE_T i = 0; i < left.dimensions.getCount(); ++i)
+			{
+				if (left.dimensions[i] != right.dimensions[i])
+					return false;
+			}
+			return true;
+		}
+
+		static void mergeGroupingSet(GroupingSpec::Set& target, const GroupingSpec::Set& source)
+		{
+			for (const unsigned dim : source.dimensions)
+				target.dimensions.addUniq(dim);
+		}
+
+		void addScratchGroupingSet(ObjectsArray<GroupingSpec::Set>& output, const GroupingSpec::Set& set)
+		{
+			if (spec->distinct)
+			{
+				for (const auto& existing : output)
+				{
+					if (groupingSetMatches(existing, set))
+						return;
+				}
+			}
+
+			if (output.getCount() >= AggregateSourceNode::MAX_GROUPING_SETS)
+				tooManyGroupingSets();
+
+			output.add(set);
+		}
+
+		unsigned addDimension(ValueExprNode* expr)
+		{
+			for (const auto& dimension : spec->dimensions)
+			{
+				if (PASS1_node_match(dsqlScratch, dimension.expr, expr, true))
+					return dimension.index;
+			}
+
+			if (spec->dimensions.getCount() >= MAX_SORT_ITEMS)
+			{
+				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+						  Arg::Gds(isc_dsql_command_err) <<
+						  Arg::Gds(isc_dsql_max_group_items));
+			}
+
+			auto& dimension = spec->dimensions.add();
+			dimension.index = static_cast<unsigned>(spec->dimensions.getCount() - 1);
+			dimension.expr = expr;
+			return dimension.index;
+		}
+
+		void addItems(GroupingSpec::Set& set, ValueListNode* items)
+		{
+			if (!items)
+				return;
+
+			for (auto& item : items->items)
+				set.dimensions.addUniq(addDimension(resolveGroupByItem(dsqlScratch, item, selectList)));
+		}
+
+		void addResultSet(const GroupingSpec::Set& set)
+		{
+			if (spec->distinct)
+			{
+				for (const auto& existing : spec->sets)
+				{
+					if (groupingSetMatches(existing, set))
+						return;
+				}
+			}
+
+			if (spec->sets.getCount() >= AggregateSourceNode::MAX_GROUPING_SETS)
+				tooManyGroupingSets();
+
+			const auto pos = spec->sets.add(set);
+			spec->sets[pos].ordinal = static_cast<unsigned>(pos);
+		}
+
+		void expandClause(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& output)
+		{
+			GroupingSpec::Set empty(pool);
+			addScratchGroupingSet(output, empty);
+
+			for (auto& element : clause->elements)
+			{
+				ObjectsArray<GroupingSpec::Set> elementSets(pool);
+				expandElement(element, elementSets);
+
+				ObjectsArray<GroupingSpec::Set> combined(pool);
+				for (const auto& currentSet : output)
+				{
+					for (const auto& elementSet : elementSets)
+					{
+						GroupingSpec::Set merged(pool, currentSet);
+						mergeGroupingSet(merged, elementSet);
+						addScratchGroupingSet(combined, merged);
+					}
+				}
+
+				output.clear();
+				for (const auto& set : combined)
+					addScratchGroupingSet(output, set);
+			}
+		}
+
+		void expandElement(GroupingClause::Element& element,
+			ObjectsArray<GroupingSpec::Set>& output)
+		{
+			switch (element.type)
+			{
+				case GroupingClause::Element::Type::SIMPLE:
+				{
+					GroupingSpec::Set set(pool);
+					addItems(set, element.items);
+					addScratchGroupingSet(output, set);
+					break;
+				}
+
+				case GroupingClause::Element::Type::EMPTY:
+				{
+					GroupingSpec::Set set(pool);
+					addScratchGroupingSet(output, set);
+					break;
+				}
+
+				case GroupingClause::Element::Type::ROLLUP:
+					expandRollup(element.groupingSets, output);
+					break;
+
+				case GroupingClause::Element::Type::CUBE:
+					expandCube(element.groupingSets, output);
+					break;
+
+				case GroupingClause::Element::Type::GROUPING_SETS:
+					expandGroupingSets(element.groupingSets, output);
+					break;
+			}
+		}
+
+		void expandGroupingSets(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& output)
+		{
+			fb_assert(clause);
+
+			for (auto& element : clause->elements)
+			{
+				ObjectsArray<GroupingSpec::Set> elementSets(pool);
+				expandElement(element, elementSets);
+
+				for (const auto& set : elementSets)
+					addScratchGroupingSet(output, set);
+			}
+		}
+
+		void expandUnitList(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& units)
+		{
+			fb_assert(clause);
+
+			for (auto& element : clause->elements)
+			{
+				ObjectsArray<GroupingSpec::Set> elementSets(pool);
+				expandElement(element, elementSets);
+
+				for (const auto& set : elementSets)
+					addScratchGroupingSet(units, set);
+			}
+		}
+
+		void expandRollup(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& output)
+		{
+			ObjectsArray<GroupingSpec::Set> units(pool);
+			expandUnitList(clause, units);
+
+			for (FB_SIZE_T count = units.getCount();; --count)
+			{
+				GroupingSpec::Set set(pool);
+				for (FB_SIZE_T i = 0; i < count; ++i)
+					mergeGroupingSet(set, units[i]);
+
+				addScratchGroupingSet(output, set);
+
+				if (count == 0)
+					break;
+			}
+		}
+
+		void expandCube(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& output)
+		{
+			ObjectsArray<GroupingSpec::Set> units(pool);
+			expandUnitList(clause, units);
+
+			if (units.getCount() > 12)
+				tooManyGroupingSets();
+
+			const FB_SIZE_T total = FB_SIZE_T(1) << units.getCount();
+			for (FB_SIZE_T mask = total; mask > 0; --mask)
+			{
+				const FB_SIZE_T bits = mask - 1;
+				GroupingSpec::Set set(pool);
+
+				for (FB_SIZE_T i = 0; i < units.getCount(); ++i)
+				{
+					if (bits & (FB_SIZE_T(1) << (units.getCount() - 1 - i)))
+						mergeGroupingSet(set, units[i]);
+				}
+
+				addScratchGroupingSet(output, set);
+			}
+		}
+
+		DsqlCompilerScratch* const dsqlScratch;
+		MemoryPool& pool;
+		ValueListNode* const selectList;
+		GroupingSpec* spec = nullptr;
+	};
+} // anonymous namespace
 
 
 // Process the limit clause (FIRST/SKIP/ROWS)
@@ -2104,6 +2441,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	AggregateSourceNode* aggregate = NULL;
 
 	if (inputRse->dsqlGroup ||
+		inputRse->dsqlGrouping ||
 		inputRse->dsqlHaving ||
 		(rse->dsqlSelectList && AggregateFinder::find(dsqlScratch->getPool(), dsqlScratch, false, rse->dsqlSelectList)) ||
 		(rse->dsqlOrder && AggregateFinder::find(dsqlScratch->getPool(), dsqlScratch, false, rse->dsqlOrder)))
@@ -2148,7 +2486,54 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	}
 
 	// Process GROUP BY clause, if any
-	if (inputRse->dsqlGroup)
+	Array<bool> nullableDims(pool);
+	bool isGroupingSets = false;
+
+	if (inputRse->dsqlGrouping && inputRse->dsqlGrouping->hasAdvancedGrouping())
+	{
+		++dsqlScratch->inGroupByClause;
+		GroupingSpecBuilder builder(dsqlScratch, pool, selectList);
+		GroupingSpec* spec = builder.build(inputRse->dsqlGrouping);
+		--dsqlScratch->inGroupByClause;
+
+		if (spec->dimensions.hasData())
+		{
+			ValueListNode* dimList = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
+			for (auto& dim : spec->dimensions)
+				dimList->add(dim.expr);
+			aggregate->dsqlGroup = dimList;
+
+			if (FieldFinder::find(dsqlScratch->getPool(), dsqlScratch->scopeLevel, FIELD_MATCH_TYPE_LOWER, aggregate->dsqlGroup) ||
+				Aggregate2Finder::find(dsqlScratch->getPool(), dsqlScratch->scopeLevel, FIELD_MATCH_TYPE_LOWER_EQUAL,
+					false, aggregate->dsqlGroup))
+			{
+				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+						  Arg::Gds(isc_dsql_agg_group_err));
+			}
+
+			nullableDims.resize(spec->dimensions.getCount());
+			for (FB_SIZE_T d = 0; d < spec->dimensions.getCount(); ++d)
+			{
+				bool inAllSets = true;
+				for (const auto& set : spec->sets)
+				{
+					if (!set.dimensions.exist(static_cast<unsigned>(d)))
+					{
+						inAllSets = false;
+						break;
+					}
+				}
+				nullableDims[d] = !inAllSets;
+			}
+		}
+
+		if (spec->sets.getCount() > 1)
+		{
+			aggregate->dsqlGroupingSpec = spec;
+			isGroupingSets = true;
+		}
+	}
+	else if (inputRse->dsqlGroup)
 	{
 		// if there are positions in the group by clause then replace them
 		// by the (newly pass) items from the select_list
@@ -2201,7 +2586,8 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 
 	if (parent_context)
 	{
-		FieldRemapper remapper(dsqlScratch->getPool(), dsqlScratch, parent_context, false);
+		FieldRemapper remapper(dsqlScratch->getPool(), dsqlScratch, parent_context, false,
+			nullptr, aggregate->dsqlGroup, &nullableDims, isGroupingSets);
 
 		// Reset context of select items to point to the parent stream
 

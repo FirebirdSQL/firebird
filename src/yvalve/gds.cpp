@@ -333,6 +333,8 @@ constexpr int op_table_value_fun	= 35;
 constexpr int op_for_range		= 36;
 constexpr int op_within_group_order	= 37;
 constexpr int op_custom_agg_function	= 38;
+constexpr int op_grouping_sets		= 39;
+constexpr int op_grouping			= 40;
 
 static constexpr UCHAR
 	// generic print formats
@@ -447,7 +449,9 @@ static constexpr UCHAR
 				   op_line, op_indent, op_byte, op_literal,
 				   op_line, op_indent, op_byte, op_literal,
 				   op_line, 0 },
-	custom_agg_function[] = { op_custom_agg_function, 0 };
+	custom_agg_function[] = { op_custom_agg_function, 0 },
+	grouping_sets[] = { op_byte, op_grouping_sets, 0 },
+	grouping[] = { op_grouping, 0 };
 
 
 #include "../jrd/blp.h"
@@ -4369,6 +4373,96 @@ static void blr_print_verb(gds_ctl* control, SSHORT level)
 			// print blr_end
 			control->ctl_blr_reader.seekBackward(1);
 			blr_print_verb(control, level);
+			break;
+		}
+
+		case op_grouping_sets:
+		{
+			offset = blr_print_line(control, (SSHORT) offset);
+			blr_print_verb(control, level);	// underlying rse
+
+			static const char* subCodes[] =
+			{
+				nullptr,
+				"dims",
+				"sets",
+				"map"
+			};
+
+			while ((blr_operator = control->ctl_blr_reader.getByte()) != blr_end)
+			{
+				blr_indent(control, level);
+
+				if (blr_operator == 0 || blr_operator >= FB_NELEM(subCodes))
+					blr_error(control, "*** invalid blr_grouping_sets sub code ***");
+
+				blr_format(control, "blr_grouping_sets_%s, ", subCodes[blr_operator]);
+
+				switch (blr_operator)
+				{
+					case blr_grouping_sets_dims:
+						n = blr_print_byte(control);
+						offset = blr_print_line(control, (SSHORT) offset);
+						++level;
+
+						while (--n >= 0)
+							blr_print_verb(control, level);
+
+						--level;
+						break;
+
+					case blr_grouping_sets_sets:
+						n = blr_print_word(control);
+						offset = blr_print_line(control, (SSHORT) offset);
+						++level;
+
+						while (--n >= 0)
+						{
+							blr_indent(control, level);
+							int elemCount = blr_print_byte(control);
+							while (--elemCount >= 0)
+								blr_print_byte(control);
+							offset = blr_print_line(control, (SSHORT) offset);
+						}
+
+						--level;
+						break;
+
+					case blr_grouping_sets_map:
+						n = blr_print_word(control);
+						offset = blr_print_line(control, (SSHORT) offset);
+						++level;
+
+						while (--n >= 0)
+						{
+							blr_indent(control, level);
+							blr_print_word(control);	// field id
+							blr_print_word(control);	// dimension index (0xFFFF if none)
+							offset = blr_print_line(control, (SSHORT) offset);
+							blr_print_verb(control, level);
+						}
+
+						--level;
+						break;
+
+					default:
+						fb_assert(false);
+				}
+			}
+
+			// print blr_end
+			control->ctl_blr_reader.seekBackward(1);
+			blr_print_verb(control, level);
+			break;
+		}
+
+		case op_grouping:
+		{
+			blr_print_byte(control);	// context
+			n = blr_print_byte(control);	// arg count
+			while (--n >= 0)
+				blr_print_byte(control);	// dim index
+			offset = blr_print_line(control, (SSHORT) offset);
 			break;
 		}
 

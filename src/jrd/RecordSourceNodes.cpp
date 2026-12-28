@@ -2028,20 +2028,302 @@ void ProcedureSourceNode::collectStreams(SortedStreamList& streamList) const
 //--------------------
 
 
-// Parse an aggregate reference.
-AggregateSourceNode* AggregateSourceNode::parse(thread_db* tdbb, CompilerScratch* csb)
+// Parse an aggregate or grouping sets reference.
+AggregateSourceNode* AggregateSourceNode::parse(thread_db* tdbb, CompilerScratch* csb, SSHORT blrOp)
 {
 	SET_TDBB(tdbb);
 
-	AggregateSourceNode* node = FB_NEW_POOL(*tdbb->getDefaultPool()) AggregateSourceNode(
-		*tdbb->getDefaultPool());
+	MemoryPool& pool = *tdbb->getDefaultPool();
+	AggregateSourceNode* node = FB_NEW_POOL(pool) AggregateSourceNode(pool);
 
 	node->stream = PAR_context(csb, NULL);
 	node->rse = PAR_rse(tdbb, csb);
-	node->group = PAR_sort(tdbb, csb, blr_group_by, true);
-	node->map = parseMap(tdbb, csb, node->stream, true);
+
+	if (blrOp == blr_aggregate)
+	{
+		node->group = PAR_sort(tdbb, csb, blr_group_by, true);
+		node->map = parseMap(tdbb, csb, node->stream, true);
+		return node;
+	}
+
+	fb_assert(blrOp == blr_grouping_sets);
+	node->hasGroupingSets = true;
+
+	bool hasDims = false;
+	bool hasSets = false;
+	bool hasMap = false;
+
+	UCHAR subCode;
+	while ((subCode = csb->csb_blr_reader.getByte()) != blr_end)
+	{
+		switch (subCode)
+		{
+			case blr_grouping_sets_dims:
+			{
+				if (hasDims)
+					PAR_error(csb, Arg::Gds(isc_random) << "Duplicate blr_grouping_sets_dims");
+				hasDims = true;
+
+				const UCHAR dimCount = csb->csb_blr_reader.getByte();
+				if (dimCount > 0)
+				{
+					SortNode* sort = FB_NEW_POOL(pool) SortNode(pool);
+					for (UCHAR i = 0; i < dimCount; ++i)
+					{
+						sort->expressions.add(PAR_parse_value(tdbb, csb));
+						sort->direction.add(ORDER_ASC);
+						sort->nullOrder.add(NULLS_DEFAULT);
+					}
+					node->group = sort;
+				}
+				break;
+			}
+
+			case blr_grouping_sets_sets:
+			{
+				if (hasSets)
+					PAR_error(csb, Arg::Gds(isc_random) << "Duplicate blr_grouping_sets_sets");
+				hasSets = true;
+
+				const USHORT setCount = csb->csb_blr_reader.getWord();
+				if (setCount == 0 || setCount > MAX_GROUPING_SETS)
+					PAR_error(csb, Arg::Gds(isc_random) << "Invalid grouping sets count in BLR");
+
+				const FB_SIZE_T dimCount = node->group ? node->group->expressions.getCount() : 0;
+
+				for (USHORT s = 0; s < setCount; ++s)
+				{
+					GroupingSet& set = node->groupingSets.add();
+					const UCHAR elemCount = csb->csb_blr_reader.getByte();
+					for (UCHAR e = 0; e < elemCount; ++e)
+					{
+						const UCHAR dimIdx = csb->csb_blr_reader.getByte();
+						if (dimIdx >= dimCount)
+							PAR_error(csb, Arg::Gds(isc_random) << "Invalid dimension index in blr_grouping_sets");
+						set.dims.add(dimIdx);
+					}
+				}
+				break;
+			}
+
+			case blr_grouping_sets_map:
+			{
+				if (hasMap)
+					PAR_error(csb, Arg::Gds(isc_random) << "Duplicate blr_grouping_sets_map");
+				hasMap = true;
+
+				const FB_SIZE_T dimCount = node->group ? node->group->expressions.getCount() : 0;
+				const USHORT mapCount = csb->csb_blr_reader.getWord();
+				node->map = FB_NEW_POOL(csb->csb_pool) MapNode(csb->csb_pool, node->stream);
+
+				for (USHORT m = 0; m < mapCount; ++m)
+				{
+					const USHORT fieldId = csb->csb_blr_reader.getWord();
+					const USHORT dimIdx = csb->csb_blr_reader.getWord();
+					if (dimIdx != MAX_USHORT && dimIdx >= dimCount)
+						PAR_error(csb, Arg::Gds(isc_random) << "Invalid map dimension index in blr_grouping_sets");
+
+					node->map->targetList.add(PAR_gen_field(tdbb, node->stream, fieldId));
+					node->map->sourceList.add(PAR_parse_value(tdbb, csb));
+					node->mapDimIndices.add(dimIdx);
+				}
+				break;
+			}
+
+			default:
+				PAR_syntax_error(csb, "blr_grouping_sets subcode");
+		}
+	}
+
+	if (!hasSets)
+		PAR_error(csb, Arg::Gds(isc_random) << "blr_grouping_sets_sets missing");
+
+	if (!node->map)
+		node->map = FB_NEW_POOL(csb->csb_pool) MapNode(csb->csb_pool, node->stream);
 
 	return node;
+}
+
+void AggregateSourceNode::decomposeGroupingSets(MemoryPool& pool,
+	const ObjectsArray<GroupingSet>& sets, ObjectsArray<RollupChain>& chains)
+{
+	chains.clear();
+
+	struct UniqueSet
+	{
+		explicit UniqueSet(MemoryPool& p)
+			: dims(p)
+		{
+		}
+
+		UniqueSet(MemoryPool& p, const UniqueSet& o)
+			: dims(p),
+			  repeatCount(o.repeatCount)
+		{
+			dims = o.dims;
+		}
+
+		SortedArray<USHORT> dims;
+		ULONG repeatCount = 1;
+	};
+
+	ObjectsArray<UniqueSet> uniqueSets(pool);
+
+	for (const auto& rawSet : sets)
+	{
+		SortedArray<USHORT> normalized(pool);
+		for (const USHORT dim : rawSet.dims)
+		{
+			if (!normalized.exist(dim))
+				normalized.add(dim);
+		}
+
+		bool found = false;
+		for (auto& existing : uniqueSets)
+		{
+			if (existing.dims.getCount() == normalized.getCount())
+			{
+				bool same = true;
+				for (FB_SIZE_T i = 0; i < normalized.getCount(); ++i)
+				{
+					if (existing.dims[i] != normalized[i])
+					{
+						same = false;
+						break;
+					}
+				}
+
+				if (same)
+				{
+					++existing.repeatCount;
+					found = true;
+					break;
+				}
+			}
+		}
+
+		if (!found)
+		{
+			UniqueSet& added = uniqueSets.add();
+			added.dims = normalized;
+			added.repeatCount = 1;
+		}
+	}
+
+	// Sort uniqueSets by descending cardinality, tie-breaking lexicographically.
+	for (FB_SIZE_T i = 0; i < uniqueSets.getCount(); ++i)
+	{
+		FB_SIZE_T best = i;
+		for (FB_SIZE_T j = i + 1; j < uniqueSets.getCount(); ++j)
+		{
+			const auto& a = uniqueSets[j].dims;
+			const auto& b = uniqueSets[best].dims;
+			bool better = false;
+
+			if (a.getCount() != b.getCount())
+				better = a.getCount() > b.getCount();
+			else
+			{
+				for (FB_SIZE_T k = 0; k < a.getCount(); ++k)
+				{
+					if (a[k] != b[k])
+					{
+						better = a[k] < b[k];
+						break;
+					}
+				}
+			}
+
+			if (better)
+				best = j;
+		}
+
+		if (best != i)
+		{
+			UniqueSet tmp(pool, uniqueSets[i]);
+			uniqueSets[i].dims = uniqueSets[best].dims;
+			uniqueSets[i].repeatCount = uniqueSets[best].repeatCount;
+			uniqueSets[best].dims = tmp.dims;
+			uniqueSets[best].repeatCount = tmp.repeatCount;
+		}
+	}
+
+	auto isStrictSuperset = [](const SortedArray<USHORT>& sup, const SortedArray<USHORT>& sub) -> bool
+	{
+		if (sup.getCount() <= sub.getCount())
+			return false;
+
+		for (const USHORT dim : sub)
+		{
+			if (!sup.exist(dim))
+				return false;
+		}
+		return true;
+	};
+
+	struct RawChain
+	{
+		explicit RawChain(MemoryPool& p)
+			: sets(p)
+		{
+		}
+
+		RawChain(MemoryPool& p, const RawChain& o)
+			: sets(p)
+		{
+			sets = o.sets;
+		}
+
+		ObjectsArray<UniqueSet> sets;
+	};
+
+	ObjectsArray<RawChain> rawChains(pool);
+
+	for (const auto& u : uniqueSets)
+	{
+		FB_SIZE_T bestChain = MAX_USHORT;
+		FB_SIZE_T bestTailSize = MAX_USHORT;
+
+		for (FB_SIZE_T c = 0; c < rawChains.getCount(); ++c)
+		{
+			const auto& tail = rawChains[c].sets.back().dims;
+			if (isStrictSuperset(tail, u.dims) && tail.getCount() < bestTailSize)
+			{
+				bestChain = c;
+				bestTailSize = tail.getCount();
+			}
+		}
+
+		if (bestChain != MAX_USHORT)
+			rawChains[bestChain].sets.add(u);
+		else
+		{
+			RawChain& rc = rawChains.add();
+			rc.sets.add(u);
+		}
+	}
+
+	// Build each RollupChain with keyDims ordered from smallest prefix to largest,
+	// and levels ordered by ascending prefixLen.
+	for (const auto& rc : rawChains)
+	{
+		RollupChain& chain = chains.add();
+
+		for (FB_SSIZE_T s = static_cast<FB_SSIZE_T>(rc.sets.getCount()) - 1; s >= 0; --s)
+		{
+			for (const USHORT dim : rc.sets[s].dims)
+			{
+				if (!chain.keyDims.exist(dim))
+					chain.keyDims.add(dim);
+			}
+
+			RollupLevel& lvl = chain.levels.add();
+			lvl.prefixLen = static_cast<USHORT>(rc.sets[s].dims.getCount());
+			lvl.repeatCount = rc.sets[s].repeatCount;
+			for (USHORT k = 0; k < lvl.prefixLen; ++k)
+				lvl.activeDims.add(chain.keyDims[k]);
+		}
+	}
 }
 
 string AggregateSourceNode::internalPrint(NodePrinter& printer) const
@@ -2101,6 +2383,47 @@ bool AggregateSourceNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const Expr
 
 void AggregateSourceNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
+	if (dsqlGroupingSpec)
+	{
+		dsqlScratch->appendUChar(blr_grouping_sets);
+		GEN_stuff_context(dsqlScratch, dsqlContext);
+		GEN_rse(dsqlScratch, dsqlRse);
+
+		const FB_SIZE_T dimCount = dsqlGroup ? dsqlGroup->items.getCount() : 0;
+		dsqlScratch->appendUChar(blr_grouping_sets_dims);
+		dsqlScratch->appendUChar(static_cast<UCHAR>(dimCount));
+		if (dsqlGroup)
+		{
+			for (auto& item : dsqlGroup->items)
+				item->genBlr(dsqlScratch);
+		}
+
+		dsqlScratch->appendUChar(blr_grouping_sets_sets);
+		dsqlScratch->appendUShort(static_cast<USHORT>(dsqlGroupingSpec->sets.getCount()));
+		for (const auto& set : dsqlGroupingSpec->sets)
+		{
+			dsqlScratch->appendUChar(static_cast<UCHAR>(set.dimensions.getCount()));
+			for (const unsigned dimIdx : set.dimensions)
+				dsqlScratch->appendUChar(static_cast<UCHAR>(dimIdx));
+		}
+
+		USHORT mapCount = 0;
+		for (dsql_map* temp = dsqlContext->ctx_map; temp; temp = temp->map_next)
+			++mapCount;
+
+		dsqlScratch->appendUChar(blr_grouping_sets_map);
+		dsqlScratch->appendUShort(mapCount);
+		for (dsql_map* temp = dsqlContext->ctx_map; temp; temp = temp->map_next)
+		{
+			dsqlScratch->appendUShort(temp->map_position);
+			dsqlScratch->appendUShort(temp->map_dim_idx);
+			GEN_expr(dsqlScratch, temp->map_node);
+		}
+
+		dsqlScratch->appendUChar(blr_end);
+		return;
+	}
+
 	dsqlScratch->appendUChar((dsqlWindow ? blr_window : blr_aggregate));
 
 	if (!dsqlWindow)
@@ -2259,6 +2582,9 @@ AggregateSourceNode* AggregateSourceNode::copy(thread_db* tdbb, NodeCopier& copi
 	if (group)
 		newSource->group = group->copy(tdbb, copier);
 	newSource->map = map->copy(tdbb, copier);
+	newSource->hasGroupingSets = hasGroupingSets;
+	newSource->groupingSets = groupingSets;
+	newSource->mapDimIndices = mapDimIndices;
 
 	return newSource;
 }
@@ -2291,6 +2617,58 @@ void AggregateSourceNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, Rse
 RecordSourceNode* AggregateSourceNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 {
 	rse->pass2Rse(tdbb, csb);
+
+	if (hasGroupingSets)
+	{
+		MemoryPool& pool = *tdbb->getDefaultPool();
+
+		groupingMaskImpure = csb->allocImpure<ImpureGrouping>();
+		csb->csb_rpt[stream].csb_grouping_impure = groupingMaskImpure;
+
+		decomposeGroupingSets(pool, groupingSets, rollupChains);
+
+		// Identity stream map for cloning per-level aggregate expressions pre-pass2.
+		Array<StreamType> identityRemap(pool, csb->csb_n_stream);
+		for (StreamType s = 0; s < csb->csb_n_stream; ++s)
+			identityRemap.add(s);
+
+		NodeCopier copier(pool, csb, identityRemap.begin());
+
+		for (auto& chain : rollupChains)
+		{
+			if (chain.keyDims.hasData())
+			{
+				fb_assert(group);
+				SortNode* chainSort = FB_NEW_POOL(pool) SortNode(pool);
+				for (const USHORT dimIdx : chain.keyDims)
+				{
+					chainSort->expressions.add(copier.copy(tdbb, group->expressions[dimIdx]));
+					chainSort->direction.add(ORDER_ASC);
+					chainSort->nullOrder.add(NULLS_DEFAULT);
+				}
+				chain.sort = chainSort;
+				ExprNode::doPass2(tdbb, csb, chain.sort.getAddress());
+			}
+
+			for (auto& level : chain.levels)
+			{
+				MapNode* aggMap = FB_NEW_POOL(pool) MapNode(pool, stream);
+
+				for (FB_SIZE_T i = 0; i < map->sourceList.getCount(); ++i)
+				{
+					if (nodeIs<AggNode>(map->sourceList[i]))
+					{
+						aggMap->sourceList.add(copier.copy(tdbb, map->sourceList[i]));
+						aggMap->targetList.add(copier.copy(tdbb, map->targetList[i]));
+					}
+				}
+
+				level.aggMap = aggMap;
+				ExprNode::doPass2(tdbb, csb, level.aggMap.getAddress());
+			}
+		}
+	}
+
 	ExprNode::doPass2(tdbb, csb, map.getAddress());
 	ExprNode::doPass2(tdbb, csb, group.getAddress());
 
@@ -2324,6 +2702,40 @@ bool AggregateSourceNode::containsStream(StreamType checkStream) const
 RecordSource* AggregateSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool /*innerSubStream*/)
 {
 	const auto csb = opt->getCompilerScratch();
+
+	if (hasGroupingSets)
+	{
+		fb_assert(rollupChains.hasData());
+
+		for (auto& chain : rollupChains)
+		{
+			for (auto& level : chain.levels)
+				opt->generateAggregateDistincts(level.aggMap);
+		}
+
+		// Single-chain fast path (e.g. ROLLUP(a,b,c), a, ROLLUP(b,c), nested prefix sets):
+		// no BufferedStream needed — sort once (or reuse an index) and roll up in a single pass.
+		if (rollupChains.getCount() == 1)
+		{
+			RollupChain& chain = rollupChains[0];
+			rse->rse_sorted = chain.sort;
+
+			RecordSource* const nextRsb = opt->compile(rse, nullptr);
+
+			return FB_NEW_POOL(*tdbb->getDefaultPool()) RollupStream(
+				tdbb, csb, stream, map, mapDimIndices, groupingMaskImpure, chain, nextRsb);
+		}
+
+		// Multi-chain path (e.g. CUBE, general GROUPING SETS):
+		// execute the base RSE once into a single BufferedStream, then run one sorted
+		// single-pass RollupStream per chain.
+		rse->rse_sorted = nullptr;
+		RecordSource* const baseRsb = opt->compile(rse, nullptr);
+
+		return FB_NEW_POOL(*tdbb->getDefaultPool()) GroupingSetsStream(
+			tdbb, opt, stream, map, mapDimIndices, groupingMaskImpure, rollupChains, baseRsb);
+	}
+
 	rse->rse_sorted = group;
 
 	// AB: Try to distribute items from the HAVING CLAUSE to the WHERE CLAUSE.
@@ -3246,6 +3658,7 @@ string RseNode::internalPrint(NodePrinter& printer) const
 	NODE_PRINT(printer, dsqlWhere);
 	NODE_PRINT(printer, dsqlJoinUsing);
 	NODE_PRINT(printer, dsqlGroup);
+	NODE_PRINT(printer, dsqlGrouping);
 	NODE_PRINT(printer, dsqlHaving);
 	NODE_PRINT(printer, dsqlOrder);
 	NODE_PRINT(printer, dsqlStreams);

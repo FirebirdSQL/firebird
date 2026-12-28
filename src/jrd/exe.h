@@ -668,6 +668,7 @@ public:
 		StreamType* csb_map;			// Stream map for views
 		RecordSource** csb_rsb_ptr;		// point to rsb for nod_stream
 		jrd_table_value_fun* csb_table_value_fun;  // Table value function
+		ULONG csb_grouping_impure;		// Impure offset for active grouping-set dimension mask
 	};
 
 	typedef csb_repeat* rpt_itr;
@@ -692,9 +693,32 @@ inline CompilerScratch::csb_repeat::csb_repeat() noexcept
 	  csb_plan(0),
 	  csb_map(0),
 	  csb_rsb_ptr(0),
-	  csb_table_value_fun(0)
+	  csb_table_value_fun(0),
+	  csb_grouping_impure(0)
 {
 }
+
+struct ImpureGrouping
+{
+	FB_UINT64 bits[4];
+
+	void clear() noexcept
+	{
+		bits[0] = bits[1] = bits[2] = bits[3] = 0;
+	}
+
+	void set(USHORT dimIdx) noexcept
+	{
+		fb_assert(dimIdx < 256);
+		bits[dimIdx >> 6] |= (FB_UINT64(1) << (dimIdx & 63));
+	}
+
+	bool test(USHORT dimIdx) const noexcept
+	{
+		fb_assert(dimIdx < 256);
+		return (bits[dimIdx >> 6] & (FB_UINT64(1) << (dimIdx & 63))) != 0;
+	}
+};
 
 inline void CompilerScratch::csb_repeat::activate() noexcept
 {

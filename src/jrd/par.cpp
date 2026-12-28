@@ -1326,7 +1326,8 @@ RecordSourceNode* PAR_parseRecordSource(thread_db* tdbb, CompilerScratch* csb)
 			return WindowSourceNode::parse(tdbb, csb);
 
 		case blr_aggregate:
-			return AggregateSourceNode::parse(tdbb, csb);
+		case blr_grouping_sets:
+			return AggregateSourceNode::parse(tdbb, csb, blrOp);
 
 		case blr_table_value_fun:
 			return TableValueFunctionSourceNode::parse(tdbb, csb, blrOp);
@@ -1666,6 +1667,7 @@ DmlNode* PAR_parse_node(thread_db* tdbb, CompilerScratch* csb)
 		case blr_recurse:
 		case blr_window:
 		case blr_aggregate:
+		case blr_grouping_sets:
 		case blr_table_value_fun:
 			csb->csb_blr_reader.seekBackward(1);
 			return PAR_parseRecordSource(tdbb, csb);

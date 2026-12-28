@@ -140,6 +140,7 @@
     <ClCompile Include="..\..\..\src\jrd\recsrc\FirstRowsStream.cpp" />
     <ClCompile Include="..\..\..\src\jrd\recsrc\FullOuterJoin.cpp" />
     <ClCompile Include="..\..\..\src\jrd\recsrc\FullTableScan.cpp" />
+    <ClCompile Include="..\..\..\src\jrd\recsrc\GroupingSetsStream.cpp" />
     <ClCompile Include="..\..\..\src\jrd\recsrc\HashJoin.cpp" />
     <ClCompile Include="..\..\..\src\jrd\recsrc\IndexTableScan.cpp" />
     <ClCompile Include="..\..\..\src\jrd\recsrc\LocalTableStream.cpp" />
