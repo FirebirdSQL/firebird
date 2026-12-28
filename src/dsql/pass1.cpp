@@ -322,12 +322,6 @@ FieldRemapper::FieldRemapper(MemoryPool& pool, DsqlCompilerScratch* aDsqlScratch
 	DEV_BLKCHK(context, dsql_type_ctx);
 }
 
-ExprNode* FieldRemapper::visit(ExprNode* node)
-{
-	return node ? node->dsqlFieldRemapper(*this) : NULL;
-}
-
-
 bool SubSelectFinder::visit(ExprNode* node)
 {
 	return node && node->dsqlSubSelectFinder(*this);
@@ -997,6 +991,11 @@ bool PASS1_node_match(DsqlCompilerScratch* dsqlScratch, const ExprNode* node1, c
 	{
 		return true;
 	}
+
+	// Before DSQL compilation the children of a scalar subquery are empty.
+	// Only the same occurrence can be reused as a window input at this point.
+	if (const auto subQuery = nodeAs<SubQueryNode>(node1); subQuery && !subQuery->rse)
+		return node1 == node2;
 
 	return node1->getType() == node2->getType() && node1->dsqlMatch(dsqlScratch, node2, ignoreMapCast);
 }
@@ -3070,6 +3069,63 @@ namespace
 }
 
 
+ExprNode* FieldRemapper::visit(ExprNode* node)
+{
+	if (!node)
+		return nullptr;
+
+	// A subquery is compiled in its own grouping context. Only when remapping
+	// its outer references do we know which grouping set supplies their values.
+	const auto set = dsqlScratch->activeGroupingSet;
+	const auto spec = dsqlScratch->activeGroupingSpec;
+	if (set && !window && currentLevel > context->ctx_scope_level &&
+		set->getCount() < spec->dimensions.getCount() &&
+		node->getKind() == DmlNode::KIND_VALUE && !nodeIs<SubQueryNode>(node) &&
+		!nodeIs<DsqlMapNode>(node) && !nodeIs<AggNode>(node) && !nodeIs<DsqlAliasNode>(node) &&
+		FieldFinder::find(getPool(), context->ctx_scope_level, FIELD_MATCH_TYPE_EQUAL, node))
+	{
+		// Resolve the keys in the outer scope once per branch. Comparing raw
+		// names could also match a local field inside a correlated expression.
+		if (!groupingKeys)
+		{
+			ValueListNode keys(getPool(), 0u);
+			for (auto& dimension : spec->dimensions)
+				keys.add(dimension.expr);
+
+			AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause,
+				dsqlScratch->inGroupByClause + 1);
+			groupingKeys = pass1_group_by_list(dsqlScratch, &keys, dsqlScratch->activeGroupingSelectList);
+		}
+
+		bool omitted = false;
+		for (auto& dimension : spec->dimensions)
+		{
+			if (PASS1_node_match(dsqlScratch, node, groupingKeys->items[dimension.index], true))
+			{
+				// A present key takes precedence over any omitted key inside
+				// it, e.g. UPPER(region) in GROUPING SETS (UPPER(region), region).
+				if (set->exist(dimension.index))
+				{
+					ActiveGroupingContextDisabler disableGrouping(dsqlScratch);
+					return node->dsqlFieldRemapper(*this);
+				}
+
+				omitted = true;
+			}
+		}
+
+		if (omitted)
+		{
+			dsc desc;
+			DsqlDescMaker::fromNode(dsqlScratch, &desc, static_cast<ValueExprNode*>(node), true);
+			return pass1_make_typed_null(desc);
+		}
+	}
+
+	return node->dsqlFieldRemapper(*this);
+}
+
+
 ValueExprNode* DsqlCompilerScratch::makeGroupingValue(ValueExprNode* node)
 {
 	if (!activeGroupingSpec || !activeGroupingSet)
@@ -3117,17 +3173,23 @@ ValueExprNode* DsqlCompilerScratch::makeGroupingValue(ValueExprNode* node)
 
 	if (pass1_find_grouping_dimension_match(this, activeGroupingSpec,
 			activeGroupingSelectList, node, activeGroupingSet, dimension, present, true, false,
-			true) &&
-		!present)
+			true))
 	{
-		dsc desc;
+		if (present)
+		{
+			// Compile the whole key without substituting its arguments.
+			if (activeGroupingSet->getCount() == activeGroupingSpec->dimensions.getCount())
+				return nullptr;
 
-		GroupingSpec* groupingSpec = activeGroupingSpec;
-		ActiveGroupingContextDisabler disableGrouping(this);
+			ActiveGroupingContextDisabler disableGrouping(this);
+			return node->dsqlPass(this);
+		}
 
-		NestConst<ValueExprNode> dimensionNode = pass1_resolve_grouping_dimension(groupingSpec,
+		NestConst<ValueExprNode> dimensionNode = pass1_resolve_grouping_dimension(activeGroupingSpec,
 			activeGroupingSelectList, dimension);
+		ActiveGroupingContextDisabler disableGrouping(this);
 		ValueExprNode* value = Node::doDsqlPass(this, dimensionNode, false);
+		dsc desc;
 		DsqlDescMaker::fromNode(this, &desc, value, true);
 
 		ValueExprNode* nullValue = pass1_make_typed_null(desc);
@@ -3224,7 +3286,7 @@ static ValueListNode* pass1_make_grouping_window_select_list(DsqlCompilerScratch
 static void pass1_append_grouping_window_dependency(DsqlCompilerScratch* dsqlScratch, MemoryPool& pool,
 	ValueListNode* selectList, ValueExprNode* node)
 {
-	if (!selectList || !node || nodeIs<OverNode>(node) || nodeIs<SubQueryNode>(node))
+	if (!selectList || !node || nodeIs<OverNode>(node))
 		return;
 
 	SLONG position = 0;
@@ -3486,7 +3548,7 @@ private:
 
 	void remapRef(ExprNode** ref)
 	{
-		if (!ref || !*ref || nodeIs<SubQueryNode>(*ref))
+		if (!ref || !*ref)
 			return;
 
 		if (auto aliasNode = nodeAs<DsqlAliasNode>(*ref))
@@ -3520,7 +3582,9 @@ private:
 			}
 		}
 
-		remapChildren(*ref);
+		// Subqueries are evaluated in the grouping branch, as a single value.
+		if (!nodeIs<SubQueryNode>(*ref))
+			remapChildren(*ref);
 	}
 
 private:

@@ -707,10 +707,7 @@ public:
 		getChildren(holder, true);
 
 		for (auto i : holder.refs)
-		{
-			if (*i)
-				*i = (*i)->dsqlFieldRemapper(visitor);
-		}
+			*i = visitor.visit(*i);
 
 		return this;
 	}

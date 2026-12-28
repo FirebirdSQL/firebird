@@ -307,16 +307,7 @@ ValueExprNode* AggNode::dsqlFieldRemapper(FieldRemapper& visitor)
 			return PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
 	}
 
-	NodeRefsHolder holder(visitor.getPool());
-	getChildren(holder, true);
-
-	for (auto i : holder.refs)
-	{
-		if (*i)
-			*i = (*i)->dsqlFieldRemapper(visitor);
-	}
-
-	return this;
+	return ValueExprNode::dsqlFieldRemapper(visitor);
 }
 
 bool AggNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const
