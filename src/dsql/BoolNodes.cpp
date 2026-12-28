@@ -1549,21 +1549,35 @@ void InListBoolNode::pass2Boolean(thread_db* tdbb, CompilerScratch* csb, std::fu
 		// fractional values and could overflow, unlike the generic comparison
 		// rules. Use DECFLOAT instead, which preserves the numeric value.
 		dsc castDesc = argDesc;
+		bool castItems = true;
 
 		if (argDesc.isExact() && listDesc.isText())
 		{
-			castDesc.clear();
-			castDesc.dsc_dtype = dtype_dec128;
-			castDesc.dsc_length = sizeof(Decimal128);
+			if (argDesc.dsc_dtype == dtype_int128)
+			{
+				// DECFLOAT(34) cannot hold all INT128 values losslessly.
+				// Fall back to the generic per-item comparison.
+				nodFlags |= FLAG_DEOPTIMIZE;
+				castItems = false;
+			}
+			else
+			{
+				castDesc.clear();
+				castDesc.dsc_dtype = dtype_dec128;
+				castDesc.dsc_length = sizeof(Decimal128);
+			}
 		}
 
-		for (auto& item : list->items)
+		if (castItems)
 		{
-			const auto castNode = FB_NEW_POOL(csb->csb_pool) CastNode(csb->csb_pool);
-			castNode->castDesc = castDesc;
-			castNode->source = item;
-			castNode->impureOffset = csb->allocImpure<impure_value>();
-			item = castNode;
+			for (auto& item : list->items)
+			{
+				const auto castNode = FB_NEW_POOL(csb->csb_pool) CastNode(csb->csb_pool);
+				castNode->castDesc = castDesc;
+				castNode->source = item;
+				castNode->impureOffset = csb->allocImpure<impure_value>();
+				item = castNode;
+			}
 		}
 	}
 
@@ -1580,7 +1594,7 @@ TriState InListBoolNode::execute(thread_db* tdbb, Request* request) const
 		bool anyMatch = false;
 		bool anyNull = false;
 
-		if (nodFlags & FLAG_INVARIANT)
+		if ((nodFlags & FLAG_INVARIANT) && !(nodFlags & FLAG_DEOPTIMIZE))
 		{
 			const auto lookupState = lookup->find(tdbb, request, arg, argDesc);
 			anyMatch = lookupState.asBool();
