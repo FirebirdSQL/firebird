@@ -82,6 +82,9 @@ public:
 	static const unsigned FLAG_ALLOW_CREATED_LTT_REFERENCE	= 0x020000;
 	static const unsigned FLAG_USING_STATEMENT		= 0x040000;
 	static const unsigned FLAG_ACTUAL_LTT_DDL		= 0x080000;
+	static const unsigned FLAG_BULK_INSERT			= 0x100000;
+	static const unsigned FLAG_POSITIONAL_PARAMS	= 0x200000;
+	static const unsigned FLAG_NAMED_PARAMS			= 0x400000;
 
 	static const unsigned MAX_NESTING = 512;
 
@@ -99,6 +102,7 @@ public:
 		  labels(p),
 		  cursors(p),
 		  localTables(p),
+		  localTableNames(p),
 		  aliasRelationPrefix(p),
 		  package(p),
 		  currCtes(p),
@@ -108,6 +112,11 @@ public:
 		  mainScratch(aMainScratch),
 		  outerMessagesMap(p),
 		  outerVarsMap(p),
+		  outerLocalTablesMap(p),
+		  outerCursorsMap(p),
+		  outerContextsMap(p),
+		  emittedOuterMaps(p),
+		  outerLocalContextsMap(p),
 		  ddlSchema(p),
 		  ctes(p),
 		  cteAliases(p),
@@ -200,6 +209,17 @@ public:
 	dsql_var* makeVariable(dsql_fld*, const char*, const dsql_var::Type type, USHORT,
 		USHORT, std::optional<USHORT> = std::nullopt);
 	dsql_var* resolveVariable(const MetaName& varName);
+
+	DeclareLocalTableNode* getLocalTable(const MetaName& name, bool* outerDecl = nullptr);
+	USHORT getOuterLocalTableNumber(USHORT tableNumber);
+	void putLocalTable(DeclareLocalTableNode* table);
+
+	DeclareCursorNode* getCursor(const MetaName& name, USHORT mask) const;
+	USHORT getOuterCursorNumber(USHORT cursorNumber);
+	void putOuterContext(USHORT outerNumber);
+	void putOuterVariable(dsql_var* variable);
+	USHORT remapContext(USHORT number);
+
 	void genReturn(bool eosFlag = false);
 
 	void genParameters(Firebird::Array<NestConst<ParameterClause> >& parameters,
@@ -326,6 +346,7 @@ public:
 	Firebird::Array<DeclareCursorNode*> cursors; // Cursors
 	USHORT localTableNumber = 0;			// Local table number
 	Firebird::Array<DeclareLocalTableNode*> localTables; // Local tables
+	Firebird::LeftPooledMap<MetaName, DeclareLocalTableNode*> localTableNames;
 	USHORT inSelectList = 0;				// now processing "select list"
 	USHORT inWhereClause = 0;				// processing "where clause"
 	USHORT inGroupByClause = 0;				// processing "group by clause"
@@ -358,6 +379,12 @@ public:
 	DsqlCompilerScratch* mainScratch = nullptr;
 	Firebird::NonPooledMap<USHORT, USHORT> outerMessagesMap;	// <outer, inner>
 	Firebird::NonPooledMap<USHORT, USHORT> outerVarsMap;		// <outer, inner>
+	Firebird::NonPooledMap<USHORT, USHORT> outerLocalTablesMap;	// <outer, inner>
+	Firebird::NonPooledMap<USHORT, USHORT> outerCursorsMap;		// <outer, inner>
+	Firebird::NonPooledMap<USHORT, USHORT> outerContextsMap;	// <outer, inner>
+	Firebird::SortedArray<ULONG> emittedOuterMaps;			// <sub code, outer> already in blr_outer_map
+	Firebird::NonPooledMap<USHORT, USHORT> outerLocalContextsMap;	// <outer, inner> for outerContextsRemap
+	bool outerContextsRemap = false;	// generating BLR of a main routine node in a sub-routine
 	MetaName ddlSchema;
 	Firebird::AutoPtr<Firebird::ObjectsArray<Firebird::MetaString>> cachedDdlSchemaSearchPath;
 	dsql_msg* recordKeyMessage = nullptr;	// Side message for positioned DML

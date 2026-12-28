@@ -313,11 +313,12 @@ void SCL_check_database(thread_db* tdbb, SecurityClass::flags_t mask)
 	SET_TDBB(tdbb);
 
 	Jrd::Attachment* const attachment = tdbb->getAttachment();
+
+	if (!attachment->att_security_class)
+		attachment->att_security_class = SCL_get_class(tdbb, DATABASE_CLASS);
+
 	const SecurityClass* const att_class = attachment->att_security_class;
 	if (att_class && (att_class->scl_flags & mask))
-		return;
-
-	if (mask == SCL_alter && attachment->locksmith(tdbb, USE_NBACKUP_UTILITY))
 		return;
 
 	if (mask == SCL_drop && attachment->locksmith(tdbb, DROP_DATABASE))
@@ -881,6 +882,38 @@ void SCL_check_role(thread_db* tdbb, const MetaName& name, SecurityClass::flags_
 	SCL_check_access(tdbb, s_class, 0, {}, mask, obj_roles, false, QualifiedName(name));
 }
 
+void SCL_check_tablespace(thread_db* tdbb, const MetaName& name, SecurityClass::flags_t mask)
+{
+/**************************************
+ *
+ *	S C L _ c h e c k _ t a b l e s p a c e
+ *
+ **************************************
+ *
+ * Functional description
+ *	Given a tablespace name, check for a set of privileges.
+ *
+ **************************************/
+	SET_TDBB(tdbb);
+
+	Jrd::Attachment* const attachment = tdbb->getAttachment();
+
+	const SecurityClass* s_class = NULL;
+	AutoCacheRequest request(tdbb, irq_ts_security, IRQ_REQUESTS);
+
+	FOR (REQUEST_HANDLE request)
+		X IN RDB$TABLESPACES
+		WITH X.RDB$TABLESPACE_NAME EQ name.c_str()
+	{
+		if (!X.RDB$SECURITY_CLASS.NULL)
+			s_class = SCL_get_class(tdbb, X.RDB$SECURITY_CLASS);
+	}
+	END_FOR
+
+	SCL_check_access(tdbb, s_class, 0, {}, mask, obj_tablespaces, false, QualifiedName(name));
+}
+
+
 SecurityClass* SCL_get_class(thread_db* tdbb, const MetaName& name)
 {
 /**************************************
@@ -1155,7 +1188,16 @@ void UserId::sclInit(thread_db* tdbb, bool create)
 	user->usr_init_role = role_name;
 	attachment->att_user = user;
 
-	if (!create)
+	if (create)
+	{
+		dbb->dbb_owner = user->getUserName();
+		user->usr_privileges.load(INI_owner_privileges().c_str());
+		user->usr_granted_roles.clear();
+		user->usr_granted_roles.add(ADMIN_ROLE);
+
+		user->usr_flags &= ~USR_newrole;
+	}
+	else
 	{
 		AutoCacheRequest request(tdbb, irq_get_att_class, IRQ_REQUESTS);
 
@@ -1173,22 +1215,13 @@ void UserId::sclInit(thread_db* tdbb, bool create)
 			FOR(REQUEST_HANDLE request2)
 				FIRST 1 REL IN RDB$RELATIONS
 				WITH REL.RDB$SCHEMA_NAME EQ SYSTEM_SCHEMA AND
-					 REL.RDB$RELATION_NAME EQ "RDB$DATABASE"
+					REL.RDB$RELATION_NAME EQ "RDB$DATABASE"
 			{
-	            if (!REL.RDB$OWNER_NAME.NULL)
+				if (!REL.RDB$OWNER_NAME.NULL)
 					dbb->dbb_owner = REL.RDB$OWNER_NAME;
 			}
 			END_FOR
 		}
-	}
-	else
-	{
-		dbb->dbb_owner = user->getUserName();
-		user->usr_privileges.load(INI_owner_privileges().c_str());
-		user->usr_granted_roles.clear();
-		user->usr_granted_roles.add("RDB$ADMIN");
-
-		user->usr_flags &= ~USR_newrole;
 	}
 }
 
@@ -1253,8 +1286,13 @@ void SCL_clear_classes(thread_db* tdbb, const MetaName& name)
 
 	while (list->current()->sclClassUser.first == name)
 	{
-		delete list->current();
-		if (!list->fastRemove())	// removing moves current item to the next one
+		// The tree key is generated from the SecurityClass object itself.
+		// Remove it from the tree first, otherwise fastRemove() (and the
+		// iterator advance) read the key from an already freed object.
+		const auto s_class = list->current();
+		const bool hasNext = list->fastRemove();	// moves current to the next item
+		delete s_class;
+		if (!hasNext)
 			break;
 	}
 }

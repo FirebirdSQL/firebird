@@ -72,6 +72,7 @@ public:
 	bool computable(CompilerScratch* csb, StreamType stream, bool allowOnlyCurrentStream);
 	void findDependentFromStreams(const CompilerScratch* csb,
 		StreamType currentStream, SortedStreamList* streamList);
+	void collectStreams(SortedStreamList& streamList) const;
 
 	NullsPlacement getEffectiveNullOrder(unsigned index) const
 	{
@@ -94,16 +95,22 @@ public:
 class MapNode : public Firebird::PermanentStorage, public Printable
 {
 public:
-	explicit MapNode(MemoryPool& pool)
+	explicit MapNode(MemoryPool& pool, StreamType aShellStream)
 		: PermanentStorage(pool),
 		  sourceList(pool),
-		  targetList(pool)
+		  targetList(pool),
+		  shellStream(aShellStream)
 	{
 	}
 
 	MapNode* copy(thread_db* tdbb, NodeCopier& copier) const;
 	MapNode* pass1(thread_db* tdbb, CompilerScratch* csb);
 	MapNode* pass2(thread_db* tdbb, CompilerScratch* csb);
+	bool computable(CompilerScratch* csb, StreamType stream, bool allowOnlyCurrentStream);
+	void findDependentFromStreams(const CompilerScratch* csb,
+		StreamType currentStream, SortedStreamList* streamList);
+	void collectStreams(SortedStreamList& streamList) const;
+	void assertTargetStreams() const;
 
 public:
 	virtual Firebird::string internalPrint(NodePrinter& printer) const
@@ -119,6 +126,7 @@ public:
 public:
 	NestValueArray sourceList;
 	NestValueArray targetList;
+	const StreamType shellStream;	// stream whose fields are used in targetList
 };
 
 class GroupingClause final : public DsqlNode<GroupingClause, ExprNode::TYPE_GROUPING_CLAUSE>
@@ -582,6 +590,7 @@ public:
 public:
 	Firebird::string alias;
 	USHORT tableNumber = 0;
+	bool outerDecl = false;
 	SSHORT context = 0;			// user-specified context number for the local table reference
 };
 
@@ -795,6 +804,7 @@ public:
 		bool allowOnlyCurrentStream, ValueExprNode* value);
 	virtual void findDependentFromStreams(const CompilerScratch* csb,
 		StreamType currentStream, SortedStreamList* streamList);
+	virtual void collectStreams(SortedStreamList& streamList) const;
 
 	virtual RecordSource* compile(thread_db* tdbb, Optimizer* opt, bool innerSubStream);
 
@@ -860,6 +870,7 @@ public:
 		bool allowOnlyCurrentStream, ValueExprNode* value);
 	virtual void findDependentFromStreams(const CompilerScratch* csb,
 		StreamType currentStream, SortedStreamList* streamList);
+	virtual void collectStreams(SortedStreamList& streamList) const;
 
 	virtual RecordSource* compile(thread_db* tdbb, Optimizer* opt, bool innerSubStream);
 
@@ -969,7 +980,8 @@ public:
 		FLAG_DSQL_COMPARATIVE	= 0x10,		// transformed from DSQL ComparativeBoolNode
 		FLAG_LATERAL			= 0x20,		// lateral derived table
 		FLAG_SKIP_LOCKED		= 0x40,		// skip locked
-		FLAG_SUB_QUERY			= 0x80		// sub-query
+		FLAG_SUB_QUERY			= 0x80,		// sub-query
+		FLAG_ORDER_DEPENDENT	= 0x100		// order of the leading stream must be preserved
 	};
 
 	bool isInnerJoin() const

@@ -67,6 +67,7 @@
 
 #include <functional>
 #include <cmath>
+#include <limits>
 #include <math.h>
 
 #ifndef WIN_NT
@@ -1974,6 +1975,32 @@ void makeUuidToChar(DataTypeUtilBase*, const SysFunction* function, dsc* result,
 }
 
 
+// Floating-point expressions that are mathematically in [-1, 1] (e.g. great-circle distance formulas)
+// may overshoot the range by a few ULPs due to rounding. Treat such values as exactly -1 or 1.
+// Returns false if the value is really outside the range.
+bool clampUnitRange(double& v)
+{
+	constexpr double TOLERANCE = 8 * std::numeric_limits<double>::epsilon();	// ~1.8e-15
+
+	if (v > 1)
+	{
+		if (v - 1 > TOLERANCE)
+			return false;
+
+		v = 1;
+	}
+	else if (v < -1)
+	{
+		if (-1 - v > TOLERANCE)
+			return false;
+
+		v = -1;
+	}
+
+	return true;
+}
+
+
 dsc* evlStdMath(thread_db* tdbb, const SysFunction* function, const NestValueArray& args,
 	impure_value* impure)
 {
@@ -1986,7 +2013,7 @@ dsc* evlStdMath(thread_db* tdbb, const SysFunction* function, const NestValueArr
 	if (!value)	// return NULL if value is NULL
 		return NULL;
 
-	const double v = MOV_get_double(tdbb, value);
+	double v = MOV_get_double(tdbb, value);
 	double rc;
 
 	// CVC: Apparently, gcc has built-in inverse hyperbolic functions, but since
@@ -2012,7 +2039,7 @@ dsc* evlStdMath(thread_db* tdbb, const SysFunction* function, const NestValueArr
 		rc = fbcot(v);
 		break;
 	case trfAsin:
-		if (v < -1 || v > 1)
+		if (!clampUnitRange(v))
 		{
 			status_exception::raise(Arg::Gds(isc_expression_eval_err) <<
 									Arg::Gds(isc_sysf_argmustbe_range_inc1_1) << Arg::Str(function->name));
@@ -2020,7 +2047,7 @@ dsc* evlStdMath(thread_db* tdbb, const SysFunction* function, const NestValueArr
 		rc = asin(v);
 		break;
 	case trfAcos:
-		if (v < -1 || v > 1)
+		if (!clampUnitRange(v))
 		{
 			status_exception::raise(Arg::Gds(isc_expression_eval_err) <<
 									Arg::Gds(isc_sysf_argmustbe_range_inc1_1) << Arg::Str(function->name));
@@ -3972,7 +3999,10 @@ dsc* evlRsaSign(thread_db* tdbb, const SysFunction* function, const NestValueArr
 	{
 		saltLength = MOV_get_long(tdbb, dscs[RSA_SIGN_ARG_SALTLEN], 0);
 		if (saltLength < 0 || saltLength > getMaxSaltlen(hash, &rsaKey))
+		{
+			rsa_free(&rsaKey);
 			status_exception::raise(Arg::Gds(isc_arith_except) << Arg::Gds(isc_numeric_out_of_range));
+		}
 	}
 
 	unsigned long signLen = 1024;
@@ -4044,7 +4074,10 @@ dsc* evlRsaVerify(thread_db* tdbb, const SysFunction* function, const NestValueA
 	{
 		saltLength = MOV_get_long(tdbb, dscs[RSA_VERIFY_ARG_SALTLEN], 0);
 		if (saltLength < 0 || saltLength > getMaxSaltlen(hash, &rsaKey))
+		{
+			rsa_free(&rsaKey);
 			status_exception::raise(Arg::Gds(isc_arith_except) << Arg::Gds(isc_numeric_out_of_range));
+		}
 	}
 
 	int state = 0;
@@ -5733,6 +5766,10 @@ dsc* evlOverlay(thread_db* tdbb, const SysFunction* function, const NestValueArr
 	const auto resultTextType = DataTypeUtil::getResultTextType(value, placing);
 	const CharSet* cs = INTL_charset_lookup(tdbb, resultTextType);
 
+	// Blob arguments are read as the result blob type; impure->vlu_desc isn't set until below.
+	dsc blobResultDesc;
+	blobResultDesc.makeBlob(DataTypeUtil::getResultBlobSubType(value, placing), resultTextType);
+
 	MoveBuffer temp1;
 	UCHAR* str1;
 	ULONG len1;
@@ -5740,7 +5777,7 @@ dsc* evlOverlay(thread_db* tdbb, const SysFunction* function, const NestValueArr
 	if (value->isBlob())
 	{
 		UCharBuffer bpb;
-		BLB_gen_bpb_from_descs(value, &impure->vlu_desc, bpb);
+		BLB_gen_bpb_from_descs(value, &blobResultDesc, bpb);
 
 		blb* blob = blb::open2(tdbb, tdbb->getRequest()->req_transaction,
 			reinterpret_cast<bid*>(value->dsc_address), bpb.getCount(), bpb.begin());
@@ -5761,7 +5798,7 @@ dsc* evlOverlay(thread_db* tdbb, const SysFunction* function, const NestValueArr
 	if (placing->isBlob())
 	{
 		UCharBuffer bpb;
-		BLB_gen_bpb_from_descs(placing, &impure->vlu_desc, bpb);
+		BLB_gen_bpb_from_descs(placing, &blobResultDesc, bpb);
 
 		blb* blob = blb::open2(tdbb, tdbb->getRequest()->req_transaction,
 			reinterpret_cast<bid*>(placing->dsc_address), bpb.getCount(), bpb.begin());
@@ -5802,7 +5839,7 @@ dsc* evlOverlay(thread_db* tdbb, const SysFunction* function, const NestValueArr
 	else
 	{
 		EVL_make_value(tdbb, (value->isBlob() ? value : placing), impure);
-		impure->vlu_desc.setBlobSubType(DataTypeUtil::getResultBlobSubType(value, placing));
+		impure->vlu_desc.setBlobSubType(blobResultDesc.getBlobSubType());
 		impure->vlu_desc.setTextType(resultTextType);
 		newBlob = blb::create(tdbb, tdbb->getRequest()->req_transaction, &impure->vlu_misc.vlu_bid);
 	}

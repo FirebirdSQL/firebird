@@ -111,7 +111,6 @@ class VersionIncr;
 class jrd_prc : public Routine
 {
 public:
-	const Format*	prc_record_format;
 	prc_t			prc_type;					// procedure type
 
 	const ExtEngineManager::Procedure* getExternal() const { return prc_external; }
@@ -120,11 +119,11 @@ public:
 private:
 	Cached::Procedure* cachedProcedure;
 	const ExtEngineManager::Procedure* prc_external;
+	Firebird::AutoPtr<const Format> prc_record_format;
 
 public:
 	explicit jrd_prc(Cached::Procedure* perm)
 		: Routine(perm->getPool()),
-		  prc_record_format(NULL),
 		  prc_type(prc_legacy),
 		  cachedProcedure(perm),
 		  prc_external(NULL)
@@ -133,7 +132,6 @@ public:
 
 	explicit jrd_prc(MemoryPool& p)
 		: Routine(p),
-		  prc_record_format(NULL),
 		  prc_type(prc_legacy),
 		  cachedProcedure(FB_NEW_POOL(p) Cached::Procedure(p)),
 		  prc_external(NULL)
@@ -151,12 +149,6 @@ public:
 		return obj_procedures;
 	}
 
-	void releaseFormat() override
-	{
-		delete prc_record_format;
-		prc_record_format = NULL;
-	}
-
 private:
 	virtual ~jrd_prc() override
 	{
@@ -166,7 +158,10 @@ private:
 public:
 	static jrd_prc* create(thread_db* tdbb, MemoryPool& p, Cached::Procedure* perm);
 	ScanResult scan(thread_db* tdbb, ObjectBase::Flag);
-	static std::optional<MetaId> getIdByName(thread_db* tdbb, const QualifiedName& name);
+	static std::optional<MetaId> getIdByName(thread_db* tdbb, ExName<> name);
+
+	const Format* getRecordFormat() const noexcept { return prc_record_format; }
+	void setRecordFormat(const Format* value) noexcept { prc_record_format.reset(value); }
 
 	void releaseExternal() override
 	{
@@ -187,7 +182,7 @@ public:
 	ScanResult reload(thread_db* tdbb, ObjectBase::Flag fl);
 	void checkReload(thread_db* tdbb) const override;
 
-	static int objectType() noexcept;
+	static ObjectType objectType() noexcept;
 	static const enum lck_t LOCKTYPE = LCK_prc_rescan;
 };
 
@@ -253,7 +248,6 @@ public:
 		mdc_cleanup_queue.check(tdbb, oldest);
 	}
 
-	void releaseRelations(thread_db* tdbb);
 	void releaseLocks(thread_db* tdbb);
 	void releaseGTTs(thread_db* tdbb);
 	void runDBTriggers(thread_db* tdbb, TriggerAction action);
@@ -377,9 +371,12 @@ public:
 	template <typename C>
 	static C* oldVersion(thread_db* tdbb, MetaId id, ObjectBase::Flag scanType)
 	{
+	/*
 		auto& vector = Vector<C>::get(getCache(tdbb));
 		auto* vrsn = vector.getVersioned(tdbb, id, CacheFlag::AUTOCREATE | scanType);
 		return vrsn ? getPermanent(vrsn) : nullptr;
+		*/
+		return getPerm<C>(tdbb, id, CacheFlag::AUTOCREATE | scanType);
 	}
 
 	// Create new version of object in cache (if not exists)
@@ -389,6 +386,15 @@ public:
 	{
 		auto& vector = Vector<C>::get(getCache(tdbb));
 		return vector.newVersion(tdbb, id);
+	}
+
+	// Upgrade object in cache from requested version
+
+	template <typename C, typename V>
+	static bool upgrade(thread_db* tdbb, MetaId id, V* from)
+	{
+		auto& vector = Vector<C>::get(getCache(tdbb));
+		return vector.upgrade(tdbb, id, from);
 	}
 
 	// Mark object in cache as dropped
@@ -443,6 +449,11 @@ public:
 	static bool isLTT(MetaId id)
 	{
 		return (id >= MIN_LTT_ID && id <= MAX_LTT_ID);
+	}
+
+	static bool isDeclaredLTT(MetaId id)
+	{
+		return (id >= MIN_DECLARED_LTT_ID && id <= MAX_DECLARED_LTT_ID);
 	}
 
 
@@ -673,6 +684,13 @@ inline Cached::Relation* MetadataCache::getPerm<Cached::Relation>(thread_db* tdb
 	}
 	return rc;
 }
+
+template <>
+inline bool CacheElement<CharSetVers, CharSetContainer>::nameIs(const QualifiedName& name)
+{
+	return this->names.exist(name);
+}
+
 
 } // namespace Jrd
 

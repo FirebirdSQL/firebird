@@ -79,6 +79,7 @@ inline constexpr double DEFAULT_INDEX_COST = 3.0;
 struct index_desc;
 class jrd_rel;
 class IndexTableScan;
+class DeclareLocalTableNode;
 class ComparativeBoolNode;
 class InversionNode;
 class PlanNode;
@@ -392,25 +393,29 @@ public:
 
 	static double getSelectivity(const BoolExprNode* node)
 	{
-		auto factor = REDUCE_SELECTIVITY_FACTOR_OTHER;
-
 		if (const auto notNode = nodeAs<NotBoolNode>(node))
 		{
-			factor = MAXIMUM_SELECTIVITY - getSelectivity(notNode->arg);
+			const auto factor = MAXIMUM_SELECTIVITY - getSelectivity(notNode->arg);
+			return factor ? factor : DEFAULT_SELECTIVITY;
 		}
-		else if (const auto binaryNode = nodeAs<BinaryBoolNode>(node))
+
+		if (const auto binaryNode = nodeAs<BinaryBoolNode>(node))
 		{
 			const auto selectivity1 = getSelectivity(binaryNode->arg1);
 			const auto selectivity2 = getSelectivity(binaryNode->arg2);
 
 			if (binaryNode->blrOp == blr_and)
-				factor = selectivity1 * selectivity2;
-			else if (binaryNode->blrOp == blr_or)
-				factor = selectivity1 + selectivity2 - selectivity1 * selectivity2;
-			else
-				fb_assert(false);
+				return selectivity1 * selectivity2;
+
+			if (binaryNode->blrOp == blr_or)
+				return MIN(selectivity1 + selectivity2 - selectivity1 * selectivity2, MAXIMUM_SELECTIVITY);
+
+			fb_assert(false);
 		}
-		else if (const auto listNode = nodeAs<InListBoolNode>(node))
+
+		auto factor = REDUCE_SELECTIVITY_FACTOR_OTHER;
+
+		if (const auto listNode = nodeAs<InListBoolNode>(node))
 		{
 			factor = REDUCE_SELECTIVITY_FACTOR_EQUALITY * listNode->list->items.getCount();
 		}
@@ -451,9 +456,9 @@ public:
 		}
 
 		if (!factor)
-			factor = DEFAULT_SELECTIVITY;
+			return DEFAULT_SELECTIVITY;
 
-		return MIN(factor, MAXIMUM_SELECTIVITY);
+		return MIN(factor, MAXIMUM_SELECTIVITY / 2);
 	}
 
 	static double estimateSelectivity(const BooleanList& filters, double cardinality = 0, unsigned priorConjuncts = 0);
@@ -508,8 +513,12 @@ public:
 	~Optimizer();
 
 	RecordSource* compile(RseNode* subRse, BoolExprNodeStack* parentStack);
+	void compileLocalTable(StreamType stream);
 	void compileRelation(StreamType stream);
-	unsigned decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& stack);
+	unsigned decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& stack, bool transformed = false);
+
+	static BoolExprNode* transformBoolean(thread_db* tdbb, CompilerScratch* csb);
+
 	void generateAggregateDistincts(MapNode* map);
 	void generateAggregateSort(AggNode* aggNode);
 	RecordSource* generateRetrieval(StreamType stream,
@@ -808,6 +817,7 @@ private:
 	const bool outerFlag;
 	SortNode* const sort;
 	Rsc::Rel relation;
+	const DeclareLocalTableNode* localTable = nullptr;
 	const bool createIndexScanNodes;
 	const bool setConjunctionsMatched;
 	Firebird::string alias;

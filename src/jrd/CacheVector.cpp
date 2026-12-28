@@ -117,7 +117,11 @@ void ElementBase::commitErase(thread_db* tdbb)
 }
 
 ElementBase::~ElementBase()
-{ }
+{
+	// The lock object is owned by the element and has to be deleted with it
+	fb_assert(!lock || lock->lck_id == 0);
+	delete lock;
+}
 
 int ElementBase::blockingAst(void* ast_object)
 {
@@ -204,7 +208,7 @@ void ElementBase::setLock(thread_db* tdbb, MetaId id, const char* family)
 void ElementBase::releaseLock(thread_db* tdbb)
 {
 	bool t = true;
-	if (lock && locked.compare_exchange_strong(t,false))
+	if (lock && locked.compare_exchange_strong(t, false))
 		LCK_release(tdbb, lock);
 }
 

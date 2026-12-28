@@ -691,6 +691,7 @@ type
 	ITraceInitInfo_getDatabaseNamePtr = function(this: ITraceInitInfo): PAnsiChar; cdecl;
 	ITraceInitInfo_getConnectionPtr = function(this: ITraceInitInfo): ITraceDatabaseConnection; cdecl;
 	ITraceInitInfo_getLogWriterPtr = function(this: ITraceInitInfo): ITraceLogWriter; cdecl;
+	ITraceInitInfo_getTraceSessionFlagsPtr = function(this: ITraceInitInfo): Cardinal; cdecl;
 	ITracePlugin_trace_get_errorPtr = function(this: ITracePlugin): PAnsiChar; cdecl;
 	ITracePlugin_trace_attachPtr = function(this: ITracePlugin; connection: ITraceDatabaseConnection; create_db: Boolean; att_result: Cardinal): Boolean; cdecl;
 	ITracePlugin_trace_detachPtr = function(this: ITracePlugin; connection: ITraceDatabaseConnection; drop_db: Boolean): Boolean; cdecl;
@@ -791,6 +792,10 @@ type
 	IProfilerSession_beforeRecordSourceGetRecordPtr = procedure(this: IProfilerSession; statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal); cdecl;
 	IProfilerSession_afterRecordSourceGetRecordPtr = procedure(this: IProfilerSession; statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; stats: IProfilerStats); cdecl;
 	IProfilerSession_defineStatement2Ptr = procedure(this: IProfilerSession; status: IStatus; statementId: Int64; parentStatementId: Int64; type_: PAnsiChar; schemaName: PAnsiChar; packageName: PAnsiChar; routineName: PAnsiChar; sqlText: PAnsiChar); cdecl;
+	IProfilerSession_addPsqlLineColumnStatsPtr = procedure(this: IProfilerSession; statementId: Int64; requestId: Int64; line: Cardinal; column: Cardinal; counter: QWord; elapsedTicks: QWord); cdecl;
+	IProfilerSession_addRecordSourceOpenStatsPtr = procedure(this: IProfilerSession; statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord); cdecl;
+	IProfilerSession_addRecordSourceGetRecordStatsPtr = procedure(this: IProfilerSession; statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord); cdecl;
+	IProfilerSession_setSamplingIntervalPtr = procedure(this: IProfilerSession; microseconds: Cardinal); cdecl;
 	IProfilerStats_getElapsedTicksPtr = function(this: IProfilerStats): QWord; cdecl;
 	IPerformanceCounters_getObjectCountPtr = function(this: IPerformanceCounters): Cardinal; cdecl;
 	IPerformanceCounters_getMaxCounterIndexPtr = function(this: IPerformanceCounters): Cardinal; cdecl;
@@ -3540,10 +3545,16 @@ type
 		getDatabaseName: ITraceInitInfo_getDatabaseNamePtr;
 		getConnection: ITraceInitInfo_getConnectionPtr;
 		getLogWriter: ITraceInitInfo_getLogWriterPtr;
+		getTraceSessionFlags: ITraceInitInfo_getTraceSessionFlagsPtr;
 	end;
 
 	ITraceInitInfo = class(IVersioned)
 		const VERSION = 2;
+		const SESSION_FLAG_ADMIN = Cardinal($1);
+		const SESSION_FLAG_ACTIVE = Cardinal($2);
+		const SESSION_FLAG_SYSTEM = Cardinal($4);
+		const SESSION_FLAG_LOG_FULL = Cardinal($8);
+		const SESSION_FLAG_LOCAL = Cardinal($10);
 
 		function getConfigText(): PAnsiChar;
 		function getTraceSessionID(): Integer;
@@ -3552,6 +3563,7 @@ type
 		function getDatabaseName(): PAnsiChar;
 		function getConnection(): ITraceDatabaseConnection;
 		function getLogWriter(): ITraceLogWriter;
+		function getTraceSessionFlags(): Cardinal;
 	end;
 
 	ITraceInitInfoImpl = class(ITraceInitInfo)
@@ -3564,6 +3576,7 @@ type
 		function getDatabaseName(): PAnsiChar; virtual; abstract;
 		function getConnection(): ITraceDatabaseConnection; virtual; abstract;
 		function getLogWriter(): ITraceLogWriter; virtual; abstract;
+		function getTraceSessionFlags(): Cardinal; virtual; abstract;
 	end;
 
 	TracePluginVTable = class(ReferenceCountedVTable)
@@ -4085,6 +4098,10 @@ type
 		beforeRecordSourceGetRecord: IProfilerSession_beforeRecordSourceGetRecordPtr;
 		afterRecordSourceGetRecord: IProfilerSession_afterRecordSourceGetRecordPtr;
 		defineStatement2: IProfilerSession_defineStatement2Ptr;
+		addPsqlLineColumnStats: IProfilerSession_addPsqlLineColumnStatsPtr;
+		addRecordSourceOpenStats: IProfilerSession_addRecordSourceOpenStatsPtr;
+		addRecordSourceGetRecordStats: IProfilerSession_addRecordSourceGetRecordStatsPtr;
+		setSamplingInterval: IProfilerSession_setSamplingIntervalPtr;
 	end;
 
 	IProfilerSession = class(IDisposable)
@@ -4108,6 +4125,10 @@ type
 		procedure beforeRecordSourceGetRecord(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal);
 		procedure afterRecordSourceGetRecord(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; stats: IProfilerStats);
 		procedure defineStatement2(status: IStatus; statementId: Int64; parentStatementId: Int64; type_: PAnsiChar; schemaName: PAnsiChar; packageName: PAnsiChar; routineName: PAnsiChar; sqlText: PAnsiChar);
+		procedure addPsqlLineColumnStats(statementId: Int64; requestId: Int64; line: Cardinal; column: Cardinal; counter: QWord; elapsedTicks: QWord);
+		procedure addRecordSourceOpenStats(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord);
+		procedure addRecordSourceGetRecordStats(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord);
+		procedure setSamplingInterval(microseconds: Cardinal);
 	end;
 
 	IProfilerSessionImpl = class(IProfilerSession)
@@ -4130,6 +4151,10 @@ type
 		procedure beforeRecordSourceGetRecord(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal); virtual; abstract;
 		procedure afterRecordSourceGetRecord(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; stats: IProfilerStats); virtual; abstract;
 		procedure defineStatement2(status: IStatus; statementId: Int64; parentStatementId: Int64; type_: PAnsiChar; schemaName: PAnsiChar; packageName: PAnsiChar; routineName: PAnsiChar; sqlText: PAnsiChar); virtual; abstract;
+		procedure addPsqlLineColumnStats(statementId: Int64; requestId: Int64; line: Cardinal; column: Cardinal; counter: QWord; elapsedTicks: QWord); virtual; abstract;
+		procedure addRecordSourceOpenStats(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord); virtual; abstract;
+		procedure addRecordSourceGetRecordStats(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord); virtual; abstract;
+		procedure setSamplingInterval(microseconds: Cardinal); virtual; abstract;
 	end;
 
 	ProfilerStatsVTable = class(VersionedVTable)
@@ -4504,6 +4529,7 @@ const
 	isc_spb_bkp_no_triggers = $8000;
 	isc_spb_bkp_zip = $010000;
 	isc_spb_bkp_direct_io = $020000;
+	isc_spb_bkp_fast_path = $040000;
 	isc_spb_prp_page_buffers = byte(5);
 	isc_spb_prp_sweep_interval = byte(6);
 	isc_spb_prp_shutdown_db = byte(7);
@@ -4584,6 +4610,9 @@ const
 	isc_spb_res_create = $2000;
 	isc_spb_res_use_all_space = $4000;
 	isc_spb_res_replica_mode = byte(20);
+	isc_spb_res_ts_mapping_file = byte(24);
+	isc_spb_res_ts_path = byte(25);
+	isc_spb_res_ts_org_paths = $080000;
 	isc_spb_val_tab_incl = byte(1);
 	isc_spb_val_tab_excl = byte(2);
 	isc_spb_val_idx_incl = byte(3);
@@ -4595,6 +4624,7 @@ const
 	isc_spb_num_db = byte(6);
 	isc_spb_sts_table = byte(64);
 	isc_spb_sts_schema = byte(65);
+	isc_spb_sts_tablespace = byte(66);
 	isc_spb_sts_data_pages = $01;
 	isc_spb_sts_db_log = $02;
 	isc_spb_sts_hdr_pages = $04;
@@ -4603,6 +4633,7 @@ const
 	isc_spb_sts_record_versions = $20;
 	isc_spb_sts_nocreation = $80;
 	isc_spb_sts_encryption = $100;
+	isc_spb_sts_user_tablespaces = $200;
 	isc_spb_nbk_level = byte(5);
 	isc_spb_nbk_file = byte(6);
 	isc_spb_nbk_direct = byte(7);
@@ -6062,6 +6093,16 @@ const
 	 isc_dsql_agg_param_not_accum = 335545338;
 	 isc_dsql_agg_exit_group = 335545339;
 	 isc_dsql_agg_return = 335545340;
+	 isc_hypfun_args_non_equal_sort_item = 335545341;
+	 isc_old_format = 335545342;
+	 isc_user_savepoint = 335545343;
+	 isc_ts_file_exists = 335545344;
+	 isc_tablespace_name = 335545345;
+	 isc_ts_file_not_exists = 335545346;
+	 isc_ts_file_dup = 335545347;
+	 isc_stack_size_limit = 335545348;
+	 isc_too_long_format_string = 335545349;
+	 isc_cursor_busy = 335545350;
 	 isc_gfix_db_name = 335740929;
 	 isc_gfix_invalid_sw = 335740930;
 	 isc_gfix_incmp_sw = 335740932;
@@ -6131,6 +6172,10 @@ const
 	 isc_upd_ins_cannot_default = 336003113;
 	 isc_dsql_ltt_invalid_reference = 336003114;
 	 isc_dsql_using_statement_must_contain_clause = 336003115;
+	 isc_dsql_mixed_named_positional_params = 336003116;
+	 isc_dsql_param_datatype_unknown = 336003117;
+	 isc_dsql_named_param_output_conflict = 336003118;
+	 isc_dsql_merge_unreachable_when = 336003119;
 	 isc_dyn_filter_not_found = 336068645;
 	 isc_dyn_func_not_found = 336068649;
 	 isc_dyn_index_not_found = 336068656;
@@ -6229,6 +6274,11 @@ const
 	 isc_dyn_cannot_infer_schema = 336068929;
 	 isc_dyn_column_name_exists = 336068931;
 	 isc_dyn_function_mismatch = 336068935;
+	 isc_dyn_ts_not_found = 336068940;
+	 isc_dyn_cant_set_ts_table = 336068941;
+	 isc_dyn_cant_set_ts_index = 336068942;
+	 isc_dyn_dup_tablespace = 336068943;
+	 isc_dyn_cannot_mod_sys_ts = 336068944;
 	 isc_gbak_unknown_switch = 336330753;
 	 isc_gbak_page_size_missing = 336330754;
 	 isc_gbak_page_size_toobig = 336330755;
@@ -6331,6 +6381,10 @@ const
 	 isc_gbak_writing_constant = 336331176;
 	 isc_gbak_constant = 336331177;
 	 isc_gbak_restoring_constant = 336331178;
+	 isc_gbak_inv_column = 336331180;
+	 isc_gbak_inv_record_length = 336331181;
+	 isc_gbak_fast_path_needs_service = 336331182;
+	 isc_gbak_fast_path_no_snapshot = 336331184;
 	 isc_dsql_too_old_ods = 336397205;
 	 isc_dsql_table_not_found = 336397206;
 	 isc_dsql_view_not_found = 336397207;
@@ -6470,6 +6524,11 @@ const
 	 isc_dsql_create_const_failed = 336397341;
 	 isc_dsql_alter_const_failed = 336397342;
 	 isc_dsql_create_alter_const_failed = 336397343;
+	 isc_dsql_create_ts_failed = 336397344;
+	 isc_dsql_alter_ts_failed = 336397345;
+	 isc_dsql_create_alter_ts_failed = 336397346;
+	 isc_dsql_drop_ts_failed = 336397347;
+	 isc_dsql_recreate_ts_failed = 336397348;
 	 isc_gsec_cant_open_db = 336723983;
 	 isc_gsec_switches_error = 336723984;
 	 isc_gsec_no_op_spec = 336723985;
@@ -6572,6 +6631,7 @@ const
 	 isc_nbackup_clean_hist_missed = 337117270;
 	 isc_nbackup_keep_hist_missed = 337117271;
 	 isc_nbackup_second_keep_switch = 337117272;
+	 isc_nbackup_miss_backup_file = 337117274;
 	 isc_trace_conflict_acts = 337182750;
 	 isc_trace_act_notfound = 337182751;
 	 isc_trace_switch_once = 337182752;
@@ -9807,6 +9867,11 @@ begin
 	Result := TraceInitInfoVTable(vTable).getLogWriter(Self);
 end;
 
+function ITraceInitInfo.getTraceSessionFlags(): Cardinal;
+begin
+	Result := TraceInitInfoVTable(vTable).getTraceSessionFlags(Self);
+end;
+
 function ITracePlugin.trace_get_error(): PAnsiChar;
 begin
 	Result := TracePluginVTable(vTable).trace_get_error(Self);
@@ -10408,6 +10473,42 @@ begin
 		ProfilerSessionVTable(vTable).defineStatement2(Self, status, statementId, parentStatementId, type_, schemaName, packageName, routineName, sqlText);
 	end;
 	FbException.checkException(status);
+end;
+
+procedure IProfilerSession.addPsqlLineColumnStats(statementId: Int64; requestId: Int64; line: Cardinal; column: Cardinal; counter: QWord; elapsedTicks: QWord);
+begin
+	if (vTable.version < 4) then begin
+	end
+	else begin
+		ProfilerSessionVTable(vTable).addPsqlLineColumnStats(Self, statementId, requestId, line, column, counter, elapsedTicks);
+	end;
+end;
+
+procedure IProfilerSession.addRecordSourceOpenStats(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord);
+begin
+	if (vTable.version < 4) then begin
+	end
+	else begin
+		ProfilerSessionVTable(vTable).addRecordSourceOpenStats(Self, statementId, requestId, cursorId, recSourceId, counter, elapsedTicks);
+	end;
+end;
+
+procedure IProfilerSession.addRecordSourceGetRecordStats(statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord);
+begin
+	if (vTable.version < 4) then begin
+	end
+	else begin
+		ProfilerSessionVTable(vTable).addRecordSourceGetRecordStats(Self, statementId, requestId, cursorId, recSourceId, counter, elapsedTicks);
+	end;
+end;
+
+procedure IProfilerSession.setSamplingInterval(microseconds: Cardinal);
+begin
+	if (vTable.version < 4) then begin
+	end
+	else begin
+		ProfilerSessionVTable(vTable).setSamplingInterval(Self, microseconds);
+	end;
 end;
 
 function IProfilerStats.getElapsedTicks(): QWord;
@@ -16874,6 +16975,16 @@ begin
 	end
 end;
 
+function ITraceInitInfoImpl_getTraceSessionFlagsDispatcher(this: ITraceInitInfo): Cardinal; cdecl;
+begin
+	Result := 0;
+	try
+		Result := ITraceInitInfoImpl(this).getTraceSessionFlags();
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
 var
 	ITraceInitInfoImpl_vTable: TraceInitInfoVTable;
 
@@ -18137,6 +18248,42 @@ begin
 	end
 end;
 
+procedure IProfilerSessionImpl_addPsqlLineColumnStatsDispatcher(this: IProfilerSession; statementId: Int64; requestId: Int64; line: Cardinal; column: Cardinal; counter: QWord; elapsedTicks: QWord); cdecl;
+begin
+	try
+		IProfilerSessionImpl(this).addPsqlLineColumnStats(statementId, requestId, line, column, counter, elapsedTicks);
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+procedure IProfilerSessionImpl_addRecordSourceOpenStatsDispatcher(this: IProfilerSession; statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord); cdecl;
+begin
+	try
+		IProfilerSessionImpl(this).addRecordSourceOpenStats(statementId, requestId, cursorId, recSourceId, counter, elapsedTicks);
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+procedure IProfilerSessionImpl_addRecordSourceGetRecordStatsDispatcher(this: IProfilerSession; statementId: Int64; requestId: Int64; cursorId: Cardinal; recSourceId: Cardinal; counter: QWord; elapsedTicks: QWord); cdecl;
+begin
+	try
+		IProfilerSessionImpl(this).addRecordSourceGetRecordStats(statementId, requestId, cursorId, recSourceId, counter, elapsedTicks);
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
+procedure IProfilerSessionImpl_setSamplingIntervalDispatcher(this: IProfilerSession; microseconds: Cardinal); cdecl;
+begin
+	try
+		IProfilerSessionImpl(this).setSamplingInterval(microseconds);
+	except
+		on e: Exception do FbException.catchException(nil, e);
+	end
+end;
+
 var
 	IProfilerSessionImpl_vTable: ProfilerSessionVTable;
 
@@ -19172,6 +19319,7 @@ initialization
 	ITraceInitInfoImpl_vTable.getDatabaseName := @ITraceInitInfoImpl_getDatabaseNameDispatcher;
 	ITraceInitInfoImpl_vTable.getConnection := @ITraceInitInfoImpl_getConnectionDispatcher;
 	ITraceInitInfoImpl_vTable.getLogWriter := @ITraceInitInfoImpl_getLogWriterDispatcher;
+	ITraceInitInfoImpl_vTable.getTraceSessionFlags := @ITraceInitInfoImpl_getTraceSessionFlagsDispatcher;
 
 	ITracePluginImpl_vTable := TracePluginVTable.create;
 	ITracePluginImpl_vTable.version := 5;
@@ -19340,6 +19488,10 @@ initialization
 	IProfilerSessionImpl_vTable.beforeRecordSourceGetRecord := @IProfilerSessionImpl_beforeRecordSourceGetRecordDispatcher;
 	IProfilerSessionImpl_vTable.afterRecordSourceGetRecord := @IProfilerSessionImpl_afterRecordSourceGetRecordDispatcher;
 	IProfilerSessionImpl_vTable.defineStatement2 := @IProfilerSessionImpl_defineStatement2Dispatcher;
+	IProfilerSessionImpl_vTable.addPsqlLineColumnStats := @IProfilerSessionImpl_addPsqlLineColumnStatsDispatcher;
+	IProfilerSessionImpl_vTable.addRecordSourceOpenStats := @IProfilerSessionImpl_addRecordSourceOpenStatsDispatcher;
+	IProfilerSessionImpl_vTable.addRecordSourceGetRecordStats := @IProfilerSessionImpl_addRecordSourceGetRecordStatsDispatcher;
+	IProfilerSessionImpl_vTable.setSamplingInterval := @IProfilerSessionImpl_setSamplingIntervalDispatcher;
 
 	IProfilerStatsImpl_vTable := ProfilerStatsVTable.create;
 	IProfilerStatsImpl_vTable.version := 2;

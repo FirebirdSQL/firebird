@@ -36,9 +36,11 @@
 #include "../jrd/met_proto.h"
 #include "../jrd/scl_proto.h"
 #include "../jrd/Collation.h"
+#include "../jrd/Tablespace.h"
 #include "../jrd/met.h"
 #include "../jrd/recsrc/Cursor.h"
 #include "../common/classes/auto.h"
+#include "../jrd/optimizer/Optimizer.h"
 
 using namespace Firebird;
 using namespace Jrd;
@@ -74,10 +76,12 @@ Statement::Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb)
 	  subStatements(*p),
 	  fors(*p),
 	  localTables(*p),
+	  outerLocalTables(*p),
 	  invariants(*p),
 	  blr(*p),
 	  mapFieldInfo(*p),
 	  resources(nullptr),
+	  tablespaces(*p),
 	  messages(*p, 2) // Most statements have two messages, preallocate space for them
 {
 	if (csb->csb_resources)
@@ -114,6 +118,17 @@ Statement::Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb)
 
 		localTables = csb->csb_localTables;
 		csb->csb_localTables.clear();
+
+		if (csb->outerLocalTablesMap.count())
+		{
+			outerLocalTables.grow(localTables.getCount());
+
+			for (const auto& [innerNumber, outerNumber] : csb->outerLocalTablesMap)
+			{
+				fb_assert(innerNumber < outerLocalTables.getCount());
+				outerLocalTables[innerNumber] = true;
+			}
+		}
 
 		// make a vector of all invariant-type nodes, so that we will
 		// be able to easily reinitialize them when we restart the request
@@ -154,6 +169,7 @@ Statement::Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb)
 		// versioned metadata support
 		if (csb->csb_g_flags & csb_internal)
 			flags |= FLAG_INTERNAL;
+
 		loadResources(tdbb, nullptr, false);
 
 		messages.grow(csb->csb_rpt.getCount());
@@ -186,6 +202,9 @@ Statement::Statement(thread_db* tdbb, MemoryPool* p, CompilerScratch* csb)
 		csb->subProcedures.clear();
 		csb->outerMessagesMap.clear();
 		csb->outerVarsMap.clear();
+		csb->outerLocalTablesMap.clear();
+		csb->outerCursorsMap.clear();
+		csb->csb_cursors.clear();
 		csb->csb_rpt.free();
 		csb->csb_resources = nullptr;
 	}
@@ -258,7 +277,6 @@ void Request::setResources(VersionedObjects* r, RecordParameters& rpbsSetup)
 	{
 		req_rpb[n] = rpbsSetup[n];
 		req_rpb[n].rpb_relation = rpbsSetup[n].rpb_relation(r);
-		//fb_assert(req_rpb[n].rpb_relation);
 	}
 }
 
@@ -397,7 +415,7 @@ Statement* Statement::makeBoolExpression(thread_db* tdbb, BoolExprNode*& node,
 	return makeStatement(tdbb, csb, internalFlag,
 		[&]
 		{
-			node = static_cast<BoolExprNode*>(csb->csb_node);
+			node = Optimizer::transformBoolean(tdbb, csb);
 		});
 }
 
@@ -464,10 +482,12 @@ Request* Statement::findRequest(thread_db* tdbb, bool unique)
 
 	// Search clones for one request used whenever by this attachment.
 	// If not found, return first inactive request.
-	Request* clone = NULL;
+	Request* clone;
 
 	do
 	{
+		clone = nullptr;
+
 		USHORT count = 0;
 		auto g = requests.readAccessor();
 		const USHORT clones = g->getCount();
@@ -486,7 +506,7 @@ Request* Statement::findRequest(thread_db* tdbb, bool unique)
 				}
 
 				if (unique)
-					return NULL;
+					return nullptr;
 
 				++count;
 			}
@@ -751,7 +771,7 @@ void Statement::release(thread_db* tdbb)
 {
 	SET_TDBB(tdbb);
 
-	// Release sub statements.
+	// Release sub statements
 	for (Statement** subStatement = subStatements.begin();
 		 subStatement != subStatements.end();
 		 ++subStatement)
@@ -771,6 +791,15 @@ void Statement::release(thread_db* tdbb)
 			MemoryPool::deletePool((*instance)->req_pool);
 			*instance = nullptr;
 		}
+	}
+
+	for (FB_SIZE_T i = 0; i < localTables.getCount(); ++i)
+	{
+		if (i < outerLocalTables.getCount() && outerLocalTables[i])
+			continue;
+
+		if (const auto localTable = localTables[i])
+			localTable->destroyRelation(tdbb);
 	}
 
 	sqlText = NULL;
@@ -1036,6 +1065,50 @@ bool Request::isRoot() const
 	return this == statement->rootRequest();
 }
 
+// Get the request of the main routine when running a subroutine.
+Request* Request::getMainRequest()
+{
+	Request* request = this;
+
+	while (request->getStatement()->parentStatement)
+		request = request->req_caller;
+
+	return request;
+}
+
+Request* Request::getLocalTableRequest(bool outerDecl)
+{
+	return outerDecl ? getMainRequest() : this;
+}
+
+jrd_tra* Request::getLocalTableTransaction() const
+{
+	Stack<AutoTranCtx>::const_iterator autoTran(req_auto_trans);
+
+	return autoTran.hasData() ? autoTran.object().m_transaction : req_transaction;
+}
+
+FB_UINT64 Request::getLocalTableInstanceId(thread_db* tdbb) const
+{
+	if (!req_local_table_instance_id)
+		req_local_table_instance_id = tdbb->getDatabase()->generateLocalTableId();
+
+	return req_local_table_instance_id;
+}
+
+bool Request::getLocalTableAutoTranCtx(AutoTranCtx& ctx) const
+{
+	Stack<AutoTranCtx>::const_iterator autoTran(req_auto_trans);
+
+	if (autoTran.hasData())
+	{
+		ctx = autoTran.object();
+		return true;
+	}
+
+	return false;
+}
+
 StmtNumber Request::getRequestId() const
 {
 	if (!req_id)
@@ -1050,6 +1123,8 @@ StmtNumber Request::getRequestId() const
 
 Request::Request(Firebird::AutoMemoryPool& pool, Database* dbb, /*const*/ Statement* aStatement)
 	: statement(aStatement),
+	  req_id(0),
+	  req_local_table_instance_id(0),
 	  req_inUse(false),
 	  req_pool(pool),
 	  req_memory_stats(&aStatement->pool->getStatsGroup()),

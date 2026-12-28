@@ -62,6 +62,7 @@ namespace Jrd
 	class GeneratorItem;
 	class BlobFilter;
 	class RelationPermanent;
+	class Tablespace;
 	class Triggers;
 	class TrigArray;
 
@@ -110,7 +111,8 @@ Jrd::BlobFilter*	MET_lookup_filter(Jrd::thread_db*, SSHORT, SSHORT);
 bool		MET_load_generator(Jrd::thread_db*, Jrd::GeneratorItem&, bool* sysGen = 0, SLONG* step = 0);
 SLONG		MET_lookup_generator(Jrd::thread_db*, const Jrd::QualifiedName&, bool* sysGen = 0, SLONG* step = 0);
 bool		MET_lookup_generator_id(Jrd::thread_db*, SLONG, Jrd::QualifiedName&, bool* sysGen = 0);
-void		MET_update_generator_increment(Jrd::thread_db* tdbb, SLONG gen_id, SLONG step);
+void		MET_update_generator_increment(Jrd::thread_db* tdbb, SLONG gen_id, SLONG step,
+	Jrd::jrd_tra* transaction);
 bool		MET_lookup_index_expr_cond_blr(Jrd::thread_db* tdbb, const Jrd::QualifiedName& index_name,
 				Jrd::bid& expr_blob_id, Jrd::bid& cond_blob_id);
 
@@ -126,6 +128,8 @@ void		MET_store_dependencies(Jrd::thread_db*, Firebird::Array<Jrd::Dependency>&,
 	const Jrd::QualifiedName&, int);
 void		MET_store_dependency(Jrd::thread_db*, Jrd::Dependency&, const Jrd::jrd_rel*,
 	const Jrd::QualifiedName&, int);
+Jrd::MetaName	MET_dep_field_name(Jrd::thread_db* tdbb, const Jrd::Dependency& dependency,
+	Jrd::Cached::Relation* relation, Jrd::Cached::Procedure* procedure);
 void		MET_trigger_msg(Jrd::thread_db*, Firebird::string&, const Jrd::QualifiedName&, USHORT);
 void		MET_update_shadow(Jrd::thread_db*, Jrd::Shadow*, USHORT);
 void		MET_update_transaction(Jrd::thread_db*, Jrd::jrd_tra*, const bool);
@@ -141,5 +145,12 @@ std::optional<ObjectType> MET_qualify_existing_name(Jrd::thread_db* tdbb, Jrd::Q
 bool MET_check_schema_exists(Jrd::thread_db* tdbb, const Jrd::MetaName& name);
 bool MET_get_ltt_index(Jrd::Attachment* attachment, const Jrd::QualifiedName& indexName,
 	Jrd::LocalTemporaryTable** outLtt = nullptr, Jrd::LocalTemporaryTable::Index** outIndex = nullptr);
+
+ULONG MET_rel_pagespace(Jrd::thread_db* tdbb, USHORT rel_id);
+ULONG MET_index_pagespace(Jrd::thread_db* tdbb, Jrd::RelationPermanent* relation, USHORT idx_id);
+ULONG MET_tablespace_id(Jrd::thread_db* tdbb, const Jrd::MetaName& name, Firebird::PathName& fileName);
+bool MET_tablespace(Jrd::thread_db* tdbb, ULONG id, Jrd::MetaName& name, Firebird::PathName& fileName);
+void MET_get_ts_files(Jrd::thread_db* tdbb, Firebird::ObjectsArray<Firebird::PathName> &files);
+void MET_scan_tablespaces(Jrd::thread_db*);
 
 #endif // JRD_MET_PROTO_H

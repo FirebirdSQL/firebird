@@ -31,6 +31,7 @@
 #include "../dsql/AggNodes.h"
 #include "../dsql/WinNodes.h"
 #include "../dsql/PackageNodes.h"
+#include "../dsql/TablespaceNodes.h"
 #include "../dsql/StmtNodes.h"
 #include "../jrd/RecordSourceNodes.h"
 #include "../common/classes/PodOptional.h"
@@ -235,6 +236,8 @@ private:
 	void transformString(const char* start, unsigned length, Firebird::string& dest);
 	Firebird::string makeParseStr(const Position& p1, const Position& p2);
 	ParameterNode* make_parameter();
+	ParameterNode* makeNamedParameter(const MetaName& name);
+	USHORT getNamedParamIndex(const MetaName& name);
 
 	// Set the value of a clause, checking if it was already specified.
 
@@ -359,6 +362,14 @@ private:
 	}
 	void checkTimeDialect();
 
+	void exceptionNumericLiterals(const Firebird::string& text)
+	{
+		using namespace Firebird;
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) << Arg::Gds(isc_dsql_token_unk_err)
+									   << Arg::Num(yyposn.firstLine) << Arg::Num(yyposn.firstColumn)
+									   << Arg::Gds(isc_random) << Arg::Str(text));
+	}
+
 // start - defined in btyacc_fb.ske
 private:
 	static void yySCopy(YYSTYPE* to, YYSTYPE* from, int size);
@@ -388,6 +399,7 @@ private:
 	Firebird::CharSet* metadataCharSet;
 	Firebird::string transformedString;
 	Firebird::GenericMap<Firebird::NonPooled<IntlString*, StrMark> > strMarks;
+	Firebird::LeftPooledMap<MetaName, USHORT> namedParams;
 	bool stmt_ambiguous;
 	DsqlStatement* parsedStatement = nullptr;
 

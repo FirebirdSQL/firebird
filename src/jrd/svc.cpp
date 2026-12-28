@@ -1250,18 +1250,6 @@ ISC_STATUS Service::query2(thread_db* /*tdbb*/,
 			}
 			break;
 
-		case isc_info_svc_dump_pool_info:
-			{
-				char fname[MAXPATHLEN];
-				size_t length2 = gds__vax_integer(items, sizeof(USHORT));
-				if (length2 >= sizeof(fname))
-					length2 = sizeof(fname) - 1; // truncation
-				items += sizeof(USHORT);
-				strncpy(fname, (const char*) items, length2);
-				fname[length2] = 0;
-				break;
-			}
-
 		case isc_info_svc_get_config:
 			// TODO: iterate through all integer-based config values
 			//		 and return them to the client
@@ -1704,17 +1692,6 @@ void Service::query(USHORT			send_item_length,
 			//	need_admin_privs(status, "isc_info_svc_get_env");
 			break;
 
-		case isc_info_svc_dump_pool_info:
-			{
-				char fname[MAXPATHLEN];
-				size_t length2 = gds__vax_integer(items, sizeof(USHORT));
-				if (length2 >= sizeof(fname))
-					length2 = sizeof(fname) - 1; // truncation
-				items += sizeof(USHORT);
-				memcpy(fname, items, length2);
-				fname[length2] = 0;
-				break;
-			}
 		/*
 		case isc_info_svc_get_config:
 			// TODO: iterate through all integer-based config values
@@ -1823,6 +1800,9 @@ void Service::query(USHORT			send_item_length,
 			length = MIN(end - (info + 4), l);
 			get(info + 3, length, GET_BINARY, 0, &length);
 			info = INF_put_item(item, length, info + 3, info, end);
+			if (info == nullptr)
+				return;
+
 			if (length != l)
 			{
 				*info++ = isc_info_truncated;
@@ -1884,6 +1864,8 @@ void Service::query(USHORT			send_item_length,
 			// with an indication that more is available.
 
 			info = INF_put_item(item, length, info + 3, info, end);
+			if (info == nullptr)
+				return;
 
 			if (svc_timeout)
 				*info++ = isc_info_svc_timeout;
@@ -2899,6 +2881,7 @@ bool Service::process_switches(ClumpletReader& spb, string& switches)
 			{
 			case isc_spb_sts_table:
 			case isc_spb_sts_schema:
+			case isc_spb_sts_tablespace:
 				if (!get_action_svc_parameter(spb.getClumpTag(), dba_in_sw_table, switches))
 				{
 					return false;
@@ -3014,6 +2997,7 @@ bool Service::process_switches(ClumpletReader& spb, string& switches)
 				break;
 			case isc_spb_res_fix_fss_data:
 			case isc_spb_res_fix_fss_metadata:
+			case isc_spb_res_ts_mapping_file:
 			case isc_spb_bkp_stat:
 			case isc_spb_bkp_skip_data:
 			case isc_spb_bkp_include_data:
@@ -3027,6 +3011,15 @@ bool Service::process_switches(ClumpletReader& spb, string& switches)
 					return false;
 				}
 				get_action_svc_string(spb, switches);
+				break;
+			case isc_spb_res_ts_path:
+				if (!get_action_svc_parameter(spb.getClumpTag(), reference_burp_in_sw_table, switches))
+				{
+					return false;
+				}
+				get_action_svc_string(spb, switches); // tablespace name
+				spb.moveNext();
+				get_action_svc_string(spb, switches); // path to tablespace
 				break;
 			default:
 				return false;
@@ -3185,6 +3178,8 @@ bool Service::process_switches(ClumpletReader& spb, string& switches)
 		// unexpected item in service parameter block, expected @1
 		status_exception::raise(Arg::Gds(isc_unexp_spb_form) << Arg::Str(SPB_SEC_USERNAME));
 	}
+
+	// FAST_PATH requires -service; this is enforced in burp.cpp via uSvc->isService().
 
 	// postfixes for burp & nbackup
 	switch (svc_action)

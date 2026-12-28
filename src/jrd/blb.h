@@ -75,6 +75,26 @@ public:
 	{
 	}
 
+	class BufferArrayDesc
+	{
+	public:
+		static constexpr USHORT MAX_DIMENSIONS = 16;
+		static constexpr USHORT CAPACITY = IAD_LEN(MAX_DIMENSIONS);
+
+		Ods::InternalArrayDesc* operator->() { return &desc; }
+		const Ods::InternalArrayDesc* operator->() const { return &desc; }
+
+		operator Ods::InternalArrayDesc*() { return &desc; }
+		explicit operator char*() { return memory; }
+
+	private:
+		union
+		{
+			char memory[CAPACITY];
+			Ods::InternalArrayDesc desc;
+		};
+	};
+
 	jrd_rel* blb_relation = nullptr; // Relation, if known
 	JBlob* blb_interface = nullptr;
 
@@ -104,8 +124,8 @@ public:
 	void	BLB_check_well_formed(thread_db*, const dsc* desc);
 	bool	BLB_close(thread_db*);
 	static blb*	create(thread_db*, jrd_tra*, bid*);
-	static blb*	create2(thread_db*, jrd_tra*, bid*, USHORT, const UCHAR*, bool = false);
-	static blb* get_array(thread_db*, jrd_tra*, const bid*, Ods::InternalArrayDesc*);
+	static blb* create2(thread_db*, jrd_tra*, bid*, USHORT, const UCHAR*, bool = false);
+	static blb* get_array(thread_db*, jrd_tra*, const bid*, BufferArrayDesc&);
 	ULONG	BLB_get_data(thread_db*, UCHAR*, SLONG, bool = true);
 	USHORT	BLB_get_segment(thread_db*, void*, USHORT);
 	static SLONG get_slice(thread_db*, jrd_tra*, const bid*, const UCHAR*, USHORT,
@@ -118,6 +138,12 @@ public:
 	void	BLB_put_segment(thread_db*, const void*, USHORT);
 	static void	put_slice(thread_db*, jrd_tra*, bid*, const UCHAR*, USHORT, const UCHAR*, SLONG, UCHAR*);
 	static void release_array(ArrayField*);
+
+	// Release ArrayFields created on the request-less fast-path (arr_request
+	// == nullptr), e.g. arrays belonging to records skipped after a conversion
+	// failure. Safe to call after a batch: future batches have not created their
+	// arrays yet, so all remaining request-less arrays belong to processed records.
+	static void releaseRequestlessArrays(jrd_tra* transaction);
 	static void scalar(thread_db*, jrd_tra*, const bid*, USHORT, const SLONG*, impure_value*);
 
 	static void delete_blob_id(thread_db*, const bid*, ULONG, Jrd::jrd_rel*);
@@ -136,7 +162,7 @@ public:
 private:
 	static blb* allocate_blob(thread_db*, jrd_tra*);
 	static blb* copy_blob(thread_db* tdbb, const bid* source, bid* destination,
-					USHORT bpb_length, const UCHAR* bpb, USHORT destPageSpaceID);
+					USHORT bpb_length, const UCHAR* bpb, ULONG destPageSpaceID);
 	void delete_blob(thread_db*, ULONG);
 	Ods::blob_page* get_next_page(thread_db*, win*);
 	void insert_page(thread_db*);
@@ -165,7 +191,7 @@ private:
 	USHORT blb_space_remaining = 0;	// Data space left
 	USHORT blb_max_pages = 0;		// Max pages in vector
 	USHORT blb_level = 0;			// Storage type
-	USHORT blb_pg_space_id = 0;		// page space
+	ULONG blb_pg_space_id = 0;		// page space
 	USHORT blb_fragment_size = 0;	// Residual fragment size
 	USHORT blb_max_segment = 0;		// Longest segment
 #ifdef CHECK_BLOB_FIELD_ACCESS_FOR_SELECT
@@ -183,6 +209,7 @@ inline constexpr int BLB_seek			= 32;		// Seek is pending
 inline constexpr int BLB_large_scan		= 64;		// Blob is larger than page buffer cache
 inline constexpr int BLB_close_on_read	= 128;		// Temporary blob is not closed until read
 inline constexpr int BLB_user			= 256;		// User-defined blob
+inline constexpr int BLB_dltt			= 512;		// Blob stored in a declared local temporary table
 
 /* Blob levels are:
 

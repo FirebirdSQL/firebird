@@ -97,27 +97,34 @@ namespace Jrd
 
 	void Database::assignLatestAttachmentId(AttNumber number)
 	{
-		if (dbb_tip_cache)
+		if (dbb_tip_cache && dbb_tip_cache->isInitialized())
 			dbb_tip_cache->assignLatestAttachmentId(number);
 	}
 
 	StmtNumber Database::generateStatementId()
 	{
-		if (!dbb_tip_cache)
+		if (!dbb_tip_cache || !dbb_tip_cache->isInitialized())
 			return 0;
 		return dbb_tip_cache->generateStatementId();
 	}
 
-	AttNumber Database::getLatestAttachmentId() const
+	FB_UINT64 Database::generateLocalTableId()
 	{
 		if (!dbb_tip_cache)
+			return 0;
+		return dbb_tip_cache->generateLocalTableId();
+	}
+
+	AttNumber Database::getLatestAttachmentId() const
+	{
+		if (!dbb_tip_cache || !dbb_tip_cache->isInitialized())
 			return 0;
 		return dbb_tip_cache->getLatestAttachmentId();
 	}
 
 	StmtNumber Database::getLatestStatementId() const
 	{
-		if (!dbb_tip_cache)
+		if (!dbb_tip_cache || !dbb_tip_cache->isInitialized())
 			return 0;
 		return dbb_tip_cache->getLatestStatementId();
 	}
@@ -424,7 +431,9 @@ namespace Jrd
 
 	bool Database::isReplicating(thread_db* tdbb)
 	{
-		if (!replConfig())
+		const auto config = replConfig();
+
+		if (!config || (!config->isMaster() && config->pluginName.isEmpty()))
 			return false;
 
 		Sync sync(&dbb_repl_sync, FB_FUNCTION);
@@ -496,11 +505,42 @@ namespace Jrd
 
 	void Database::checkReplSetLock(thread_db* tdbb)
 	{
-		if (dbb_ast_flags & DBB_repl_reset)
+		while (dbb_ast_flags & DBB_repl_reset)
 		{
-			fb_assert(dbb_repl_set_lock->lck_logical == LCK_none);
-			LCK_lock(tdbb, dbb_repl_set_lock, LCK_SR, LCK_WAIT);
-			dbb_ast_flags &= ~DBB_repl_reset;
+			{	// scope
+				SyncLockGuard guard(&dbb_repl_sync, SYNC_EXCLUSIVE, FB_FUNCTION);
+
+				if (!(dbb_ast_flags & DBB_repl_reset))
+					break;
+
+				fb_assert(dbb_repl_set_lock->lck_logical == LCK_none);
+
+				// Never wait with dbb_repl_set_lock itself. If its request is granted while
+				// this thread sleeps inside the lock manager, the lock ID is not stored yet
+				// and DBB_repl_reset is still set. A blocking AST that comes at that time
+				// cannot release the lock, and the lock manager does not send it again.
+				// This process then keeps LCK_SR and blocks every invalidateReplSet(broadcast).
+				// So take the lock without a wait. The lock ID and the flag are changed
+				// under dbb_repl_sync, and the blocking AST waits for dbb_repl_sync.
+
+				ThreadStatusGuard temp_status(tdbb);
+
+				if (LCK_lock(tdbb, dbb_repl_set_lock, LCK_SR, LCK_NO_WAIT))
+				{
+					dbb_ast_flags &= ~DBB_repl_reset;
+					break;
+				}
+			}
+
+			// Wait with a temporary lock that has no AST, then try again.
+			// dbb_repl_sync is free during the wait, so the ASTs of this process are not delayed.
+
+			Lock tempLock(tdbb, 0, LCK_repl_tables);
+
+			if (!LCK_lock(tdbb, &tempLock, LCK_SR, LCK_WAIT))
+				status_exception::raise(tdbb->tdbb_status_vector);
+
+			LCK_release(tdbb, &tempLock);
 		}
 	}
 
@@ -540,7 +580,10 @@ namespace Jrd
 
 		try
 		{
-			AsyncContextHolder tdbb(dbb, FB_FUNCTION, dbb->dbb_repl_set_lock);
+			// The lock is not passed here: a check of its ID without dbb_repl_sync
+			// can skip the AST of a lock that is already granted.
+			// invalidateReplSet() checks the state of the lock under dbb_repl_sync.
+			AsyncContextHolder tdbb(dbb, FB_FUNCTION);
 
 			dbb->invalidateReplSet(tdbb, false);
 		}
@@ -852,6 +895,7 @@ namespace Jrd
 	:	dbb_permanent(p),
 		dbb_guid(Firebird::Guid::empty()),
 		dbb_page_manager(this, *p),
+		dbb_tablespaces(*p),
 		dbb_file_id(*p),
 		dbb_modules(*p),
 		dbb_internal(*p),
@@ -904,6 +948,11 @@ namespace Jrd
 		}
 
 		return true;
+	}
+
+	void Database::GlobalObjectHolder::reserveTempCache(FB_SIZE_T size)
+	{
+		m_tempCacheUsage.fetch_add(size);
 	}
 
 	void Database::GlobalObjectHolder::decTempCacheUsage(FB_SIZE_T size)
@@ -963,7 +1012,7 @@ namespace Jrd
 		bool rc = dbb_del_pages.findEx(
 			[relation](const DelPagesMarker& item) -> int
 			{
-				return std::greater{}(item.relation, relation);
+				return item.relation == relation ? 0 : 1;
 			},
 			dummy);
 		fb_assert(!rc);
@@ -980,10 +1029,9 @@ namespace Jrd
 		bool found = dbb_del_pages.findEx(
 			[relation](const DelPagesMarker& item) -> int
 			{
-				return std::greater{}(item.relation, relation);
+				return item.relation == relation ? 0 : 1;
 			},
 			pos);
-		fb_assert(found);
 
 		if (found)
 			dbb_del_pages.remove(pos);
