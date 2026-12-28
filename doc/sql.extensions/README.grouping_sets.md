@@ -103,8 +103,9 @@ Composite grouping items are also supported. `CUBE((a, b), c)` expands to:
 ()
 ```
 
-Because `CUBE` grows exponentially, Firebird rejects statements producing more
-than 4096 grouping sets.
+Firebird limits expansion to 4096 grouping sets. Each grouping set generates
+a separate `UNION ALL` branch, so the limit of 256 BLR contexts may be reached
+much earlier, depending on query complexity.
 
 ## GROUPING SETS
 
