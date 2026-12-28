@@ -2085,25 +2085,6 @@ namespace
 {
 	constexpr FB_SIZE_T MAX_GROUPING_ARGS = 63;
 
-	bool pass1_find_grouping_dimension_match(DsqlCompilerScratch* dsqlScratch, GroupingSpec* spec,
-		ValueListNode* selectList, ValueExprNode* node, const SortedArray<unsigned>* set,
-		unsigned& index, bool& present, bool resolveDsql, bool resolveNodePosition,
-		bool resolveDimensionPosition);
-
-	bool pass1_find_raw_grouping_dimension(DsqlCompilerScratch* dsqlScratch, GroupingSpec* spec,
-		ValueListNode* selectList, ValueExprNode* node, unsigned& index, bool resolveDsql = true);
-
-	ValueExprNode* pass1_make_grouping_function_value(DsqlCompilerScratch* dsqlScratch,
-		GroupingSpec* spec, const SortedArray<unsigned>* groupingSet, ValueListNode* selectList,
-		GroupingNode* groupingNode, bool resolveDsql);
-
-	void postGroupingValidationError(const char* message)
-	{
-		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-				  Arg::Gds(isc_dsql_command_err) <<
-				  Arg::Gds(isc_random) << Arg::Str(message));
-	}
-
 	void postGroupingValidationError(const string& message)
 	{
 		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
@@ -2111,109 +2092,6 @@ namespace
 				  Arg::Gds(isc_random) << Arg::Str(message));
 	}
 
-	class GroupingExpressionValidator
-	{
-	public:
-		GroupingExpressionValidator(DsqlCompilerScratch* aDsqlScratch, GroupingSpec* aSpec,
-				const SortedArray<unsigned>* aGroupingSet, ValueListNode* aSelectList,
-				const char* aMissingContextMessage)
-			: dsqlScratch(aDsqlScratch),
-			  spec(aSpec),
-			  groupingSet(aGroupingSet),
-			  selectList(aSelectList),
-			  missingContextMessage(aMissingContextMessage)
-		{
-		}
-
-		void visit(ExprNode* node)
-		{
-			visit(&node);
-		}
-
-	private:
-		void visit(ExprNode** nodePtr)
-		{
-			if (!nodePtr || !*nodePtr)
-				return;
-
-			ExprNode* node = *nodePtr;
-
-			if (GroupingNode* groupingNode = nodeAs<GroupingNode>(node))
-			{
-				validateGrouping(groupingNode);
-
-				if (groupingSet)
-				{
-					*nodePtr = pass1_make_grouping_function_value(dsqlScratch, spec,
-						groupingSet, selectList, groupingNode, true);
-					return;
-				}
-			}
-
-			if (nodeIs<SubQueryNode>(node))
-				return;
-
-			NodeRefsHolder holder(dsqlScratch->getPool());
-			node->getChildren(holder, true);
-
-			for (auto child : holder.refs)
-				visit(child);
-		}
-
-		void validateGrouping(GroupingNode* groupingNode)
-		{
-			const char* functionName = groupingNode->getDsqlFunctionName();
-
-			if (!spec)
-			{
-				postGroupingValidationError(missingContextMessage);
-				return;
-			}
-
-			if (!groupingNode->args || groupingNode->args->items.isEmpty())
-				postGroupingValidationError(string(functionName) +
-					" requires at least one argument");
-
-			if (groupingNode->args->items.getCount() > MAX_GROUPING_ARGS)
-				postGroupingValidationError(string(functionName) +
-					" supports at most 63 arguments");
-
-			for (auto arg = groupingNode->args->items.begin();
-				 arg != groupingNode->args->items.end();
-				 ++arg)
-			{
-				unsigned dimension = 0;
-
-				if (!pass1_find_raw_grouping_dimension(dsqlScratch, spec, selectList, *arg,
-						dimension))
-				{
-					postGroupingValidationError(string(functionName) +
-						" argument must match a grouping expression");
-				}
-			}
-		}
-
-	private:
-		DsqlCompilerScratch* dsqlScratch;
-		GroupingSpec* spec;
-		const SortedArray<unsigned>* groupingSet;
-		ValueListNode* selectList;
-		const char* missingContextMessage;
-	};
-}
-
-
-static void pass1_validate_grouping_expressions(DsqlCompilerScratch* dsqlScratch,
-	GroupingSpec* groupingSpec, const SortedArray<unsigned>* groupingSet, ValueListNode* selectList,
-	ExprNode* node, const char* missingContextMessage)
-{
-	GroupingExpressionValidator(dsqlScratch, groupingSpec, groupingSet, selectList,
-		missingContextMessage).visit(node);
-}
-
-
-namespace
-{
 	bool pass1_grouping_set_contains(const GroupingSpec::Set& set, unsigned dimension)
 	{
 		return set.dimensions.exist(dimension);
@@ -2384,15 +2262,6 @@ namespace
 		}
 
 		return found;
-	}
-
-	bool pass1_find_raw_grouping_dimension(DsqlCompilerScratch* dsqlScratch, GroupingSpec* spec,
-		ValueListNode* selectList, ValueExprNode* node, unsigned& index, bool resolveDsql)
-	{
-		bool present = false;
-
-		return pass1_find_grouping_dimension_match(dsqlScratch, spec, selectList, node, NULL,
-			index, present, resolveDsql, true, true);
 	}
 
 	ValueExprNode* pass1_make_grouping_function_value(DsqlCompilerScratch* dsqlScratch,
@@ -3228,45 +3097,23 @@ ValueExprNode* DsqlCompilerScratch::makeGroupingValue(ValueExprNode* node)
 		return NULL;
 	}
 
-	auto groupingNode = nodeAs<GroupingNode>(node);
+	// Leave disallowed calls to GroupingNode::dsqlPass for clause-specific diagnostics.
+	if (inWhereClause || inGroupByClause || inAggregateFunction)
+		return nullptr;
 
-	unsigned dimension = 0;
-	bool present = false;
-
-	if (groupingNode)
+	if (auto groupingNode = nodeAs<GroupingNode>(node))
 	{
-		const char* functionName = groupingNode->getDsqlFunctionName();
-
-		if (inWhereClause)
-		{
-			ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-					  Arg::Gds(isc_dsql_command_err) <<
-					  Arg::Gds(isc_random) <<
-					  Arg::Str(string(functionName) + " is not allowed in the WHERE clause"));
-		}
-
-		if (inGroupByClause)
-		{
-			ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-					  Arg::Gds(isc_dsql_command_err) <<
-					  Arg::Gds(isc_random) <<
-					  Arg::Str(string(functionName) + " is not allowed in the GROUP BY clause"));
-		}
-
-		if (inAggregateFunction)
-		{
-			ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-					  Arg::Gds(isc_dsql_command_err) <<
-					  Arg::Gds(isc_random) <<
-					  Arg::Str(string(functionName) + " is not allowed in aggregate function arguments"));
-		}
-
 		return pass1_make_grouping_function_value(this, activeGroupingSpec, activeGroupingSet,
 			activeGroupingSelectList, groupingNode, true);
 	}
 
-	if (inWhereClause || inGroupByClause || inAggregateFunction)
-		return NULL;
+	// Matching a grouping key temporarily disables the grouping context. Let the
+	// normal DSQL pass process nested GROUPING calls with the context still active.
+	if (pass1_node_contains_grouping(node))
+		return nullptr;
+
+	unsigned dimension = 0;
+	bool present = false;
 
 	if (pass1_find_grouping_dimension_match(this, activeGroupingSpec,
 			activeGroupingSelectList, node, activeGroupingSet, dimension, present, true, false,
@@ -4504,17 +4351,6 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		}
 	}
 
-	GroupingSpec* groupingSpec = inputRse->dsqlGroupingSpec.getObject();
-	const char* missingGroupingContext =
-		"GROUPING is only allowed with ROLLUP, CUBE or GROUPING SETS";
-
-	pass1_validate_grouping_expressions(dsqlScratch, groupingSpec, inputRse->dsqlGroupingSet,
-		groupingSelectList,
-		rse->dsqlSelectList,
-		missingGroupingContext);
-	pass1_validate_grouping_expressions(dsqlScratch, groupingSpec, inputRse->dsqlGroupingSet,
-		groupingSelectList, rse->dsqlOrder, missingGroupingContext);
-
 	// Parse a user-specified access PLAN
 	if (inputRse->rse_plan)
 	{
@@ -4605,10 +4441,6 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 			++dsqlScratch->inHavingClause;
 			parentRse->dsqlWhere = Node::doDsqlPass(dsqlScratch, inputRse->dsqlHaving, false);
 			--dsqlScratch->inHavingClause;
-
-			pass1_validate_grouping_expressions(dsqlScratch, groupingSpec,
-				inputRse->dsqlGroupingSet, groupingSelectList, parentRse->dsqlWhere,
-				missingGroupingContext);
 
 			ExprNode::doDsqlFieldRemapper(remapper, parentRse->dsqlWhere);
 

@@ -7923,39 +7923,21 @@ string GroupingNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* GroupingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
-	const char* functionName = getDsqlFunctionName();
-
-	if (dsqlScratch->inWhereClause)
-	{
-		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-				  Arg::Gds(isc_dsql_command_err) <<
-				  Arg::Gds(isc_random) <<
-				  Arg::Str(string(functionName) + " is not allowed in the WHERE clause"));
-	}
-
-	if (dsqlScratch->inGroupByClause)
-	{
-		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-				  Arg::Gds(isc_dsql_command_err) <<
-				  Arg::Gds(isc_random) <<
-				  Arg::Str(string(functionName) + " is not allowed in the GROUP BY clause"));
-	}
-
-	if (dsqlScratch->inAggregateFunction)
-	{
-		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-				  Arg::Gds(isc_dsql_command_err) <<
-				  Arg::Gds(isc_random) <<
-				  Arg::Str(string(functionName) + " is not allowed in aggregate function arguments"));
-	}
-
 	if (ValueExprNode* value = dsqlScratch->makeGroupingValue(this))
 		return value;
 
-	GroupingNode* node = FB_NEW_POOL(dsqlScratch->getPool()) GroupingNode(dsqlScratch->getPool(),
-		doDsqlPass(dsqlScratch, args), dsqlGroupingIdFunction);
-	node->setDsqlDesc();
-	return node;
+	const char* reason = " is only allowed with ROLLUP, CUBE or GROUPING SETS";
+
+	if (dsqlScratch->inWhereClause)
+		reason = " is not allowed in the WHERE clause";
+	else if (dsqlScratch->inGroupByClause)
+		reason = " is not allowed in the GROUP BY clause";
+	else if (dsqlScratch->inAggregateFunction)
+		reason = " is not allowed in aggregate function arguments";
+
+	ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+			  Arg::Gds(isc_dsql_command_err) <<
+			  Arg::Gds(isc_random) << Arg::Str(string(getDsqlFunctionName()) + reason));
 }
 
 void GroupingNode::setParameterName(dsql_par* parameter) const
