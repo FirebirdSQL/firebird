@@ -503,9 +503,11 @@ void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, Ar
 	}
 	else if (const auto binaryNode = nodeAs<BinaryBoolNode>(boolean))
 	{
+		appendFilterValue("(", conjunctSql);
 		decomposeBoolean(tdbb, conjunctSql, params, binaryNode->arg1, isNotBoolNode);
 		processOperation(tdbb, conjunctSql, binaryNode->blrOp, isNotBoolNode);
 		decomposeBoolean(tdbb, conjunctSql, params, binaryNode->arg2, isNotBoolNode);
+		appendFilterValue(")", conjunctSql);
 	}
 	else if (const auto comparativeNode = nodeAs<ComparativeBoolNode>(boolean))
 	{
@@ -525,6 +527,7 @@ void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, Ar
 	}
 	else if (const auto missingBoolNode = nodeAs<MissingBoolNode>(boolean))
 	{
+		appendFilterValue("(", conjunctSql);
 		processArgument(tdbb, conjunctSql, params, missingBoolNode->arg, isNotBoolNode);
 		appendFilterValue(" is ", conjunctSql);
 
@@ -535,6 +538,7 @@ void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, Ar
 		// and the truth value UNKNOWN that is the result of an SQL predicate, search condition,
 		// or Boolean value expression: they may be used interchangeably to mean exactly the same thing.
 		appendFilterValue(" null ", conjunctSql);
+		appendFilterValue(")", conjunctSql);
 	}
 }
 
@@ -551,14 +555,18 @@ void ForeignTableScan::processArgument(thread_db* tdbb, string& conjunctSql, Arr
 	}
 	else if (const auto concatenateNode = nodeAs<ConcatenateNode>(node))
 	{
+		appendFilterValue("(", conjunctSql);
 		processArgument(tdbb, conjunctSql, params, concatenateNode->arg1, isNotBoolNode, true);
 		appendFilterValue(" || ", conjunctSql);
 		processArgument(tdbb, conjunctSql, params, concatenateNode->arg2, isNotBoolNode, true);
+		appendFilterValue(")", conjunctSql);
 	}
 	else if (const auto negateNode = nodeAs<NegateNode>(node))
 	{
+		appendFilterValue("(", conjunctSql);
 		processOperation(tdbb, conjunctSql, blr_negate, isNotBoolNode);
 		processArgument(tdbb, conjunctSql, params, negateNode->arg, isNotBoolNode, true);
+		appendFilterValue(")", conjunctSql);
 	}
 	else if (const auto strCaseNode = nodeAs<StrCaseNode>(node))
 	{
