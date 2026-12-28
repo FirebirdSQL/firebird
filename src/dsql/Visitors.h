@@ -179,9 +179,6 @@ public:
 	const bool window;
 	WindowClause* windowNode;
 	USHORT currentLevel;
-
-private:
-	ValueListNode* groupingKeys = nullptr;
 };
 
 // Search if a sub select is buried inside a select list from a query expression.

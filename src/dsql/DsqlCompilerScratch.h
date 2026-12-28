@@ -42,7 +42,7 @@ class LocalDeclarationsNode;
 class DeclareCursorNode;
 class DeclareLocalTableNode;
 class DeclareVariableNode;
-class GroupingSpec;
+class GroupingNode;
 class ParameterClause;
 class RseNode;
 class SelectExprNode;
@@ -308,7 +308,7 @@ public:
 
 	DeclareSubProcNode* getSubProcedure(const MetaName& name);
 	void putSubProcedure(DeclareSubProcNode* subProc, bool replace = false);
-	ValueExprNode* makeGroupingValue(ValueExprNode* node);
+	ValueExprNode* makeGroupingValue(GroupingNode* node);
 
 private:
 	SelectExprNode* pass1RecursiveCte(SelectExprNode* input);
@@ -353,7 +353,7 @@ public:
 	USHORT inHavingClause = 0;				// processing "having clause"
 	USHORT inOrderByClause = 0;				// processing "order by clause"
 	USHORT inAggregateFunction = 0;			// processing aggregate function arguments
-	GroupingSpec* activeGroupingSpec = nullptr;	// grouping set being lowered
+	ValueListNode* activeGroupingKeys = nullptr;	// resolved dimensions of the current grouping branch
 	const Firebird::SortedArray<unsigned>* activeGroupingSet = nullptr;
 	ValueListNode* activeGroupingSelectList = nullptr;
 	USHORT activeGroupingScopeLevel = 0;

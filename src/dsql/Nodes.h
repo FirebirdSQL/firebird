@@ -32,7 +32,6 @@
 #include "../common/utils_proto.h"
 #include <functional>
 #include <initializer_list>
-#include <type_traits>
 
 namespace Jrd {
 
@@ -132,12 +131,6 @@ public:
 
 		fb_utils::checkThreadStackDepth();
 
-		if constexpr (std::is_same<T, ValueExprNode>::value)
-		{
-			if (ValueExprNode* value = dsqlScratch->makeGroupingValue(node.getObject()))
-				return value;
-		}
-
 		return node->dsqlPass(dsqlScratch);
 	}
 
@@ -145,21 +138,7 @@ public:
 	template <typename T1, typename T2>
 	static void doDsqlPass(DsqlCompilerScratch* dsqlScratch, NestConst<T1>& target, NestConst<T2>& node)
 	{
-		if (!node)
-			target = NULL;
-		else
-		{
-			if constexpr (std::is_same<T1, ValueExprNode>::value)
-			{
-				if (ValueExprNode* value = dsqlScratch->makeGroupingValue(node.getObject()))
-				{
-					target = value;
-					return;
-				}
-			}
-
-			target = node->dsqlPass(dsqlScratch);
-		}
+		target = node ? node->dsqlPass(dsqlScratch) : NULL;
 	}
 
 	// Changes dsqlScratch->isPsql() value, calls doDsqlPass and restore dsqlScratch->isPsql().

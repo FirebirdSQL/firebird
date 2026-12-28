@@ -1671,24 +1671,6 @@ namespace
 {
 	constexpr unsigned MAX_GROUPING_SETS = 4096;
 
-	class ActiveGroupingContextDisabler
-	{
-	public:
-		explicit ActiveGroupingContextDisabler(DsqlCompilerScratch* dsqlScratch)
-			: autoGroupingSpec(&dsqlScratch->activeGroupingSpec, NULL),
-			  autoGroupingSet(&dsqlScratch->activeGroupingSet, NULL),
-			  autoGroupingSelectList(&dsqlScratch->activeGroupingSelectList, NULL),
-			  autoGroupingScopeLevel(&dsqlScratch->activeGroupingScopeLevel, 0)
-		{
-		}
-
-	private:
-		AutoSetRestore<GroupingSpec*> autoGroupingSpec;
-		AutoSetRestore<const SortedArray<unsigned>*> autoGroupingSet;
-		AutoSetRestore<ValueListNode*> autoGroupingSelectList;
-		AutoSetRestore<USHORT> autoGroupingScopeLevel;
-	};
-
 	ValueExprNode* pass1_effective_grouping_item(ValueExprNode* node)
 	{
 		if (auto aliasNode = nodeAs<DsqlAliasNode>(node))
@@ -2091,16 +2073,6 @@ namespace
 				  Arg::Gds(isc_random) << Arg::Str(message));
 	}
 
-	bool pass1_grouping_set_contains(const GroupingSpec::Set& set, unsigned dimension)
-	{
-		return set.dimensions.exist(dimension);
-	}
-
-	bool pass1_grouping_set_contains(const SortedArray<unsigned>& set, unsigned dimension)
-	{
-		return set.exist(dimension);
-	}
-
 	void pass1_copy_desc_to_field(dsql_fld* field, const dsc& desc)
 	{
 		field->dtype = desc.dsc_dtype;
@@ -2185,172 +2157,27 @@ namespace
 		return true;
 	}
 
-	ValueExprNode* pass1_resolve_grouping_dimension(GroupingSpec* spec, ValueListNode* selectList,
-		unsigned index, bool resolvePositions = true)
+	// Different spellings (e.g. a position and a qualified field) may resolve
+	// to the same key. Any occurrence in the current set takes precedence.
+	enum class GroupingKeyMatch { NONE, PRESENT, OMITTED };
+
+	GroupingKeyMatch pass1_match_grouping_key(DsqlCompilerScratch* dsqlScratch, const ExprNode* node)
 	{
-		return pass1_resolve_raw_grouping_item(
-			pass1_effective_grouping_item(spec->dimensions[index].expr), selectList,
-			resolvePositions);
-	}
+		const auto& keys = dsqlScratch->activeGroupingKeys->items;
+		GroupingKeyMatch match = GroupingKeyMatch::NONE;
 
-	ValueExprNode* pass1_dsql_pass_grouping_match_item(DsqlCompilerScratch* dsqlScratch,
-		ValueExprNode* node)
-	{
-		ActiveGroupingContextDisabler disableGrouping(dsqlScratch);
-		NestConst<ValueExprNode> nestNode = node;
-		return Node::doDsqlPass(dsqlScratch, nestNode, false);
-	}
-
-	bool pass1_dsql_grouping_items_match(DsqlCompilerScratch* dsqlScratch,
-		ValueExprNode* left, ValueExprNode* right)
-	{
-		ValueExprNode* dsqlLeft = pass1_dsql_pass_grouping_match_item(dsqlScratch, left);
-		ValueExprNode* dsqlRight = pass1_dsql_pass_grouping_match_item(dsqlScratch, right);
-
-		return PASS1_node_match(dsqlScratch, dsqlLeft, dsqlRight, true);
-	}
-
-	bool pass1_grouping_dimension_matches(DsqlCompilerScratch* dsqlScratch, GroupingSpec* spec,
-		ValueListNode* selectList, const GroupingSpec::Dimension& dimension,
-		ValueExprNode* resolvedNode, bool resolveDsql, bool resolveDimensionPosition)
-	{
-		ValueExprNode* dimensionExpr = pass1_resolve_grouping_dimension(spec, selectList,
-			dimension.index, resolveDimensionPosition);
-
-		if (PASS1_node_match(dsqlScratch, dimensionExpr, resolvedNode, true))
-			return true;
-
-		if (pass1_raw_field_matches_resolved_field(dsqlScratch, nodeAs<FieldNode>(dimensionExpr),
-				nodeAs<FieldNode>(resolvedNode)))
+		for (unsigned i = 0; i < keys.getCount(); ++i)
 		{
-			return true;
-		}
-
-		return resolveDsql &&
-			pass1_dsql_grouping_items_match(dsqlScratch, dimensionExpr, resolvedNode);
-	}
-
-	bool pass1_find_grouping_dimension_match(DsqlCompilerScratch* dsqlScratch, GroupingSpec* spec,
-		ValueListNode* selectList, ValueExprNode* node, const SortedArray<unsigned>* set,
-		unsigned& index, bool& present, bool resolveDsql, bool resolveNodePosition,
-		bool resolveDimensionPosition)
-	{
-		ValueExprNode* resolvedNode = pass1_resolve_raw_grouping_item(
-			pass1_effective_grouping_item(node), selectList, resolveNodePosition);
-
-		bool found = false;
-		present = false;
-
-		for (auto& dimension : spec->dimensions)
-		{
-			if (pass1_grouping_dimension_matches(dsqlScratch, spec, selectList, dimension,
-					resolvedNode, resolveDsql, resolveDimensionPosition))
+			if (PASS1_node_match(dsqlScratch, node, keys[i], true))
 			{
-				if (!found)
-				{
-					index = dimension.index;
-					found = true;
-				}
+				if (dsqlScratch->activeGroupingSet->exist(i))
+					return GroupingKeyMatch::PRESENT;
 
-				if (set && pass1_grouping_set_contains(*set, dimension.index))
-				{
-					index = dimension.index;
-					present = true;
-				}
+				match = GroupingKeyMatch::OMITTED;
 			}
 		}
 
-		return found;
-	}
-
-	ValueExprNode* pass1_make_grouping_function_value(DsqlCompilerScratch* dsqlScratch,
-		GroupingSpec* spec, const SortedArray<unsigned>* groupingSet, ValueListNode* selectList,
-		GroupingNode* groupingNode, bool resolveDsql)
-	{
-		fb_assert(spec);
-		fb_assert(groupingSet);
-
-		const char* functionName = groupingNode->getDsqlFunctionName();
-
-		if (!groupingNode->args || groupingNode->args->items.isEmpty())
-			postGroupingValidationError(string(functionName) +
-				" requires at least one argument");
-
-		if (groupingNode->args->items.getCount() > MAX_GROUPING_ARGS)
-			postGroupingValidationError(string(functionName) +
-				" supports at most 63 arguments");
-
-		SINT64 value = 0;
-		const FB_SIZE_T count = groupingNode->args->items.getCount();
-
-		for (FB_SIZE_T i = 0; i < count; ++i)
-		{
-			unsigned dimension = 0;
-			bool present = false;
-
-			if (!pass1_find_grouping_dimension_match(dsqlScratch, spec, selectList,
-					groupingNode->args->items[i], groupingSet, dimension, present, resolveDsql,
-					true, true))
-			{
-				postGroupingValidationError(string(functionName) +
-					" argument must match a grouping expression");
-			}
-
-			if (!present)
-				value |= SINT64(1) << (count - i - 1);
-		}
-
-		return count == 1 ? MAKE_const_slong(static_cast<SLONG>(value)) :
-			MAKE_const_sint64(value, 0);
-	}
-
-	ValueExprNode* pass1_make_grouping_value(DsqlCompilerScratch* dsqlScratch, MemoryPool& pool,
-		GroupingSpec* spec, const GroupingSpec::Set& set, ValueListNode* selectList, ValueExprNode* node)
-	{
-		if (auto aliasNode = nodeAs<DsqlAliasNode>(node))
-			return node;
-
-		unsigned dimension = 0;
-		bool present = false;
-
-		if (auto groupingNode = nodeAs<GroupingNode>(node))
-		{
-			DsqlAliasNode* aliasNode = FB_NEW_POOL(pool) DsqlAliasNode(pool,
-				MetaName(groupingNode->getDsqlFunctionName()),
-				pass1_make_grouping_function_value(dsqlScratch, spec, &set.dimensions, selectList,
-					groupingNode, false));
-			aliasNode->dsqlGroupingExpression = groupingNode;
-			return aliasNode;
-		}
-
-		if (pass1_find_grouping_dimension_match(dsqlScratch, spec, selectList, node,
-				&set.dimensions, dimension, present, false, false, false) && !present)
-		{
-			if (auto fieldNode = nodeAs<FieldNode>(node))
-			{
-				if (fieldNode->dsqlName.hasData())
-					return FB_NEW_POOL(pool) DsqlAliasNode(pool, fieldNode->dsqlName, node);
-			}
-		}
-
-		return node;
-	}
-
-	ValueListNode* pass1_make_grouping_select_list(DsqlCompilerScratch* dsqlScratch, MemoryPool& pool,
-		GroupingSpec* spec, const GroupingSpec::Set& set, ValueListNode* selectList)
-	{
-		if (!selectList)
-			return NULL;
-
-		ValueListNode* branchList = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
-
-		for (auto item = selectList->items.begin(); item != selectList->items.end(); ++item)
-		{
-			branchList->add(pass1_make_grouping_value(dsqlScratch, pool, spec, set,
-				selectList, *item));
-		}
-
-		return branchList;
+		return match;
 	}
 
 	ValueListNode* pass1_copy_grouping_select_list(MemoryPool& pool, ValueListNode* selectList)
@@ -2661,8 +2488,7 @@ namespace
 		if (PASS1_node_match(dsqlScratch, left, right, true) ||
 			PASS1_node_match(dsqlScratch, right, left, true) ||
 			pass1_resolved_group_fields_match(dsqlScratch, nodeAs<FieldNode>(left),
-				nodeAs<FieldNode>(right)) ||
-			pass1_dsql_grouping_items_match(dsqlScratch, leftNode, rightNode))
+				nodeAs<FieldNode>(right)))
 		{
 			return true;
 		}
@@ -2788,17 +2614,6 @@ namespace
 		}
 
 		return deduplicated;
-	}
-
-	ValueListNode* pass1_make_grouping_group_list(MemoryPool& pool, GroupingSpec* spec,
-		const GroupingSpec::Set& set)
-	{
-		ValueListNode* groupList = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
-
-		for (auto dimension = set.dimensions.begin(); dimension != set.dimensions.end(); ++dimension)
-			groupList->add(spec->dimensions[*dimension].expr);
-
-		return groupList;
 	}
 
 	ValueExprNode* pass1_unmap_grouping_order_item(ValueExprNode* node)
@@ -3074,51 +2889,39 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 	if (!node)
 		return nullptr;
 
-	// A subquery is compiled in its own grouping context. Only when remapping
-	// its outer references do we know which grouping set supplies their values.
-	const auto set = dsqlScratch->activeGroupingSet;
-	const auto spec = dsqlScratch->activeGroupingSpec;
-	if (set && !window && currentLevel > context->ctx_scope_level &&
-		set->getCount() < spec->dimensions.getCount() &&
+	// Match the resolved expression before remapping its children. In a
+	// subquery only expressions referencing this outer scope are candidates.
+	const auto keys = dsqlScratch->activeGroupingKeys;
+	if (keys && !window && dsqlScratch->activeGroupingSet->getCount() < keys->items.getCount() &&
 		node->getKind() == DmlNode::KIND_VALUE && !nodeIs<SubQueryNode>(node) &&
 		!nodeIs<DsqlMapNode>(node) && !nodeIs<AggNode>(node) && !nodeIs<DsqlAliasNode>(node) &&
-		FieldFinder::find(getPool(), context->ctx_scope_level, FIELD_MATCH_TYPE_EQUAL, node))
+		(currentLevel == context->ctx_scope_level ||
+			(currentLevel > context->ctx_scope_level &&
+				FieldFinder::find(getPool(), context->ctx_scope_level, FIELD_MATCH_TYPE_EQUAL, node))))
 	{
-		// Resolve the keys in the outer scope once per branch. Comparing raw
-		// names could also match a local field inside a correlated expression.
-		if (!groupingKeys)
+		const auto match = pass1_match_grouping_key(dsqlScratch, node);
+		if (match == GroupingKeyMatch::PRESENT)
 		{
-			ValueListNode keys(getPool(), 0u);
-			for (auto& dimension : spec->dimensions)
-				keys.add(dimension.expr);
-
-			AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause,
-				dsqlScratch->inGroupByClause + 1);
-			groupingKeys = pass1_group_by_list(dsqlScratch, &keys, dsqlScratch->activeGroupingSelectList);
+			// A present key such as UPPER(region) needs its whole argument
+			// even when the bare region is omitted from this set.
+			AutoSetRestore<ValueListNode*> disableGrouping(&dsqlScratch->activeGroupingKeys, nullptr);
+			return node->dsqlFieldRemapper(*this);
 		}
 
-		bool omitted = false;
-		for (auto& dimension : spec->dimensions)
-		{
-			if (PASS1_node_match(dsqlScratch, node, groupingKeys->items[dimension.index], true))
-			{
-				// A present key takes precedence over any omitted key inside
-				// it, e.g. UPPER(region) in GROUPING SETS (UPPER(region), region).
-				if (set->exist(dimension.index))
-				{
-					ActiveGroupingContextDisabler disableGrouping(dsqlScratch);
-					return node->dsqlFieldRemapper(*this);
-				}
-
-				omitted = true;
-			}
-		}
-
-		if (omitted)
+		if (match == GroupingKeyMatch::OMITTED)
 		{
 			dsc desc;
 			DsqlDescMaker::fromNode(dsqlScratch, &desc, static_cast<ValueExprNode*>(node), true);
-			return pass1_make_typed_null(desc);
+			auto nullValue = pass1_make_typed_null(desc);
+
+			// Keep the column name when the first UNION branch omits this key.
+			if (const auto field = nodeAs<FieldNode>(node))
+				return FB_NEW_POOL(getPool()) DsqlAliasNode(getPool(), field->dsqlField->fld_name, nullValue);
+
+			if (const auto field = nodeAs<DerivedFieldNode>(node))
+				return FB_NEW_POOL(getPool()) DsqlAliasNode(getPool(), field->name, nullValue);
+
+			return nullValue;
 		}
 	}
 
@@ -3126,89 +2929,39 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 }
 
 
-ValueExprNode* DsqlCompilerScratch::makeGroupingValue(ValueExprNode* node)
+ValueExprNode* DsqlCompilerScratch::makeGroupingValue(GroupingNode* node)
 {
-	if (!activeGroupingSpec || !activeGroupingSet)
-		return NULL;
-
-	if (scopeLevel != activeGroupingScopeLevel)
-		return NULL;
-
-	if (auto aliasNode = nodeAs<DsqlAliasNode>(node))
-	{
-		if (ValueExprNode* value = makeGroupingValue(aliasNode->value))
-		{
-			thread_db* tdbb = JRD_get_thread_data();
-			MemoryPool& pool = *tdbb->getDefaultPool();
-			DsqlAliasNode* newAlias = FB_NEW_POOL(pool) DsqlAliasNode(pool, aliasNode->name, value);
-
-			if (nodeIs<GroupingNode>(aliasNode->value))
-				newAlias->dsqlGroupingExpression = aliasNode->value;
-			else if (auto valueAlias = nodeAs<DsqlAliasNode>(value))
-				newAlias->dsqlGroupingExpression = valueAlias->dsqlGroupingExpression;
-
-			return newAlias;
-		}
-
-		return NULL;
-	}
-
 	// Leave disallowed calls to GroupingNode::dsqlPass for clause-specific diagnostics.
-	if (inWhereClause || inGroupByClause || inAggregateFunction)
-		return nullptr;
-
-	if (auto groupingNode = nodeAs<GroupingNode>(node))
+	if (!activeGroupingKeys || scopeLevel != activeGroupingScopeLevel ||
+		inWhereClause || inGroupByClause || inAggregateFunction)
 	{
-		return pass1_make_grouping_function_value(this, activeGroupingSpec, activeGroupingSet,
-			activeGroupingSelectList, groupingNode, true);
+		return nullptr;
 	}
 
-	// Matching a grouping key temporarily disables the grouping context. Let the
-	// normal DSQL pass process nested GROUPING calls with the context still active.
-	if (pass1_node_contains_grouping(node))
-		return nullptr;
+	const char* functionName = node->getDsqlFunctionName();
 
-	unsigned dimension = 0;
-	bool present = false;
+	if (!node->args || node->args->items.isEmpty())
+		postGroupingValidationError(string(functionName) + " requires at least one argument");
 
-	if (pass1_find_grouping_dimension_match(this, activeGroupingSpec,
-			activeGroupingSelectList, node, activeGroupingSet, dimension, present, true, false,
-			true))
+	const FB_SIZE_T count = node->args->items.getCount();
+	if (count > MAX_GROUPING_ARGS)
+		postGroupingValidationError(string(functionName) + " supports at most 63 arguments");
+
+	// Resolve arguments once, with the same alias and position rules as GROUP BY.
+	AutoSetRestore<USHORT> inGroupBy(&inGroupByClause, inGroupByClause + 1);
+	const auto args = pass1_group_by_list(this, node->args, activeGroupingSelectList);
+	SINT64 value = 0;
+	for (FB_SIZE_T i = 0; i < count; ++i)
 	{
-		if (present)
-		{
-			// Compile the whole key without substituting its arguments.
-			if (activeGroupingSet->getCount() == activeGroupingSpec->dimensions.getCount())
-				return nullptr;
+		const auto match = pass1_match_grouping_key(this, args->items[i]);
+		if (match == GroupingKeyMatch::NONE)
+			postGroupingValidationError(string(functionName) + " argument must match a grouping expression");
 
-			ActiveGroupingContextDisabler disableGrouping(this);
-			return node->dsqlPass(this);
-		}
-
-		NestConst<ValueExprNode> dimensionNode = pass1_resolve_grouping_dimension(activeGroupingSpec,
-			activeGroupingSelectList, dimension);
-		ActiveGroupingContextDisabler disableGrouping(this);
-		ValueExprNode* value = Node::doDsqlPass(this, dimensionNode, false);
-		dsc desc;
-		DsqlDescMaker::fromNode(this, &desc, value, true);
-
-		ValueExprNode* nullValue = pass1_make_typed_null(desc);
-
-		if (auto fieldNode = nodeAs<FieldNode>(node))
-		{
-			if (fieldNode->dsqlField && fieldNode->dsqlField->fld_name.hasData())
-			{
-				thread_db* tdbb = JRD_get_thread_data();
-				MemoryPool& pool = *tdbb->getDefaultPool();
-				return FB_NEW_POOL(pool) DsqlAliasNode(pool, fieldNode->dsqlField->fld_name,
-					nullValue);
-			}
-		}
-
-		return nullValue;
+		if (match == GroupingKeyMatch::OMITTED)
+			value |= SINT64(1) << (count - i - 1);
 	}
 
-	return NULL;
+	return count == 1 ? MAKE_const_slong(static_cast<SLONG>(value)) : MAKE_const_sint64(value, 0);
 }
 
 static bool pass1_contains_window_function(DsqlCompilerScratch* dsqlScratch, ExprNode* node)
@@ -3787,6 +3540,11 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 	unionNode->dsqlDistinctGroupingSets = spec->distinct;
 	unionNode->dsqlClauses = FB_NEW_POOL(pool) RecSourceListNode(pool, spec->sets.getCount());
 
+	// Each branch resolves these dimensions in its own FROM context.
+	auto keys = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
+	for (auto& dimension : spec->dimensions)
+		keys->add(dimension.expr);
+
 	for (FB_SIZE_T i = 0; i < spec->sets.getCount(); ++i)
 	{
 		const auto& set = spec->sets[i];
@@ -3795,12 +3553,11 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		branch->line = inputRse->line;
 		branch->column = inputRse->column;
 		branch->dsqlDistinct = NULL;
-		branch->dsqlSelectList = pass1_make_grouping_select_list(dsqlScratch, pool, spec, set,
-			branchSelectList);
+		branch->dsqlSelectList = pass1_copy_grouping_select_list(pool, branchSelectList);
 		branch->dsqlFrom = inputRse->dsqlFrom;
 		branch->dsqlWhere = inputRse->dsqlWhere;
 		branch->dsqlJoinUsing = inputRse->dsqlJoinUsing;
-		branch->dsqlGroup = pass1_make_grouping_group_list(pool, spec, set);
+		branch->dsqlGroup = keys;
 		branch->dsqlGroupingSpec = spec;
 		branch->dsqlGroupingSet = &set.dimensions;
 		branch->dsqlGroupingSelectList = inputRse->dsqlSelectList;
@@ -3906,7 +3663,7 @@ void PASS1_limit(DsqlCompilerScratch* dsqlScratch, NestConst<ValueExprNode> firs
 		descNode.makeInt64(0);
 
 	{
-		ActiveGroupingContextDisabler disableGrouping(dsqlScratch);
+		AutoSetRestore<ValueListNode*> disableGrouping(&dsqlScratch->activeGroupingKeys, nullptr);
 
 		rse->dsqlFirst = Node::doDsqlPass(dsqlScratch, firstNode, false);
 		rse->dsqlSkip = Node::doDsqlPass(dsqlScratch, skipNode, false);
@@ -4210,8 +3967,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	if (inputRse->dsqlGrouping && inputRse->dsqlGrouping->hasAdvancedGrouping())
 		return pass1_lower_grouping_sets(dsqlScratch, inputRse, order, rows, updateLock, skipLocked, flags);
 
-	AutoSetRestore<GroupingSpec*> autoGroupingSpec(&dsqlScratch->activeGroupingSpec,
-		inputRse->dsqlGroupingSpec.getObject());
+	AutoSetRestore<ValueListNode*> autoGroupingKeys(&dsqlScratch->activeGroupingKeys, nullptr);
 	AutoSetRestore<const SortedArray<unsigned>*> autoGroupingSet(&dsqlScratch->activeGroupingSet,
 		inputRse->dsqlGroupingSet);
 	AutoSetRestore<ValueListNode*> autoGroupingSelectList(&dsqlScratch->activeGroupingSelectList,
@@ -4230,11 +3986,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	if (skipLocked)
 		rse->flags |= RseNode::FLAG_SKIP_LOCKED;
 
-	{
-		ActiveGroupingContextDisabler disableGrouping(dsqlScratch);
-
-		rse->dsqlStreams = Node::doDsqlPass(dsqlScratch, inputRse->dsqlFrom, false);
-	}
+	rse->dsqlStreams = Node::doDsqlPass(dsqlScratch, inputRse->dsqlFrom, false);
 
 	RecSourceListNode* streamList = rse->dsqlStreams;
 
@@ -4341,7 +4093,15 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	}
 
 	if (inputRse->dsqlGroupingSpec)
+	{
+		// SELECT * has been expanded. Resolve all dimensions once so that
+		// GROUPING, field remapping and the actual GROUP BY use the same keys.
 		dsqlScratch->activeGroupingSelectList = groupingSelectList;
+		AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause,
+			dsqlScratch->inGroupByClause + 1);
+		dsqlScratch->activeGroupingKeys = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup,
+			groupingSelectList);
+	}
 
 	if ((flags & RecordSourceNode::DFLAG_VALUE) &&
 		(!selectList || (visibleSelectItems ? visibleSelectItems : selectList->items.getCount()) > 1))
@@ -4457,12 +4217,19 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	// Process GROUP BY clause, if any
 	if (inputRse->dsqlGroup)
 	{
-		// if there are positions in the group by clause then replace them
-		// by the (newly pass) items from the select_list
-		++dsqlScratch->inGroupByClause;
-		aggregate->dsqlGroup = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup,
-			groupingSelectList);
-		--dsqlScratch->inGroupByClause;
+		if (const auto set = inputRse->dsqlGroupingSet)
+		{
+			aggregate->dsqlGroup = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
+			for (auto i = set->begin(); i != set->end(); ++i)
+				aggregate->dsqlGroup->add(dsqlScratch->activeGroupingKeys->items[*i]);
+		}
+		else
+		{
+			AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause,
+				dsqlScratch->inGroupByClause + 1);
+			aggregate->dsqlGroup = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup,
+				groupingSelectList);
+		}
 
 		// GROUP BY () still forces aggregation, but has no grouping keys.
 		if (!aggregate->dsqlGroup->items.hasData())

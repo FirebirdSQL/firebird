@@ -6360,9 +6360,6 @@ string FieldNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* FieldNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
-	if (ValueExprNode* value = dsqlScratch->makeGroupingValue(this))
-		return value;
-
 	if (dsqlContext)
 	{
 		// AB: This is an already processed node. This could be done in expand_select_list.
@@ -8942,7 +8939,7 @@ ValueExprNode* DsqlAliasNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
 	DsqlAliasNode* node = FB_NEW_POOL(dsqlScratch->getPool()) DsqlAliasNode(dsqlScratch->getPool(), name,
 		doDsqlPass(dsqlScratch, value));
-	node->dsqlGroupingExpression = dsqlGroupingExpression;
+	node->dsqlGroupingExpression = nodeIs<GroupingNode>(value) ? value : dsqlGroupingExpression;
 	DsqlDescMaker::fromNode(dsqlScratch, node->value);
 	return node;
 }
