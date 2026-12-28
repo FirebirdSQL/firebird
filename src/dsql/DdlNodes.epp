@@ -2073,7 +2073,9 @@ void CreateAlterFunctionNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsql
 		return;
 
 	fb_assert(id);
-	auto* permanent = MetadataCache::newVersion<Cached::Function>(tdbb, id);
+	// A version of this statement's own, so that a failure undoes only what this statement did
+	auto* permanent = MetadataCache::newVersion<Cached::Function>(tdbb, id, true);
+	const auto* statementMark = permanent ? permanent->statementMark() : nullptr;
 
 	try
 	{
@@ -2099,7 +2101,7 @@ void CreateAlterFunctionNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsql
 	}
 	catch (const Exception&)
 	{
-		permanent->rollback(tdbb);
+		permanent->rollbackStatement(tdbb, statementMark);
 		throw;
 	}
 
@@ -3188,7 +3190,9 @@ void CreateAlterProcedureNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsq
 		return;
 
 	fb_assert(id);
-	auto* permanent = MetadataCache::newVersion<Cached::Procedure>(tdbb, id);
+	// A version of this statement's own, so that a failure undoes only what this statement did
+	auto* permanent = MetadataCache::newVersion<Cached::Procedure>(tdbb, id, true);
+	const auto* statementMark = permanent ? permanent->statementMark() : nullptr;
 
 	try
 	{
@@ -3214,7 +3218,7 @@ void CreateAlterProcedureNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsq
 	}
 	catch (const Exception&)
 	{
-		permanent->rollback(tdbb);
+		permanent->rollbackStatement(tdbb, statementMark);
 		throw;
 	}
 

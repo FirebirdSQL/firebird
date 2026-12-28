@@ -391,6 +391,36 @@ public:
 		return flags;
 	}
 
+	// The undo of one failed statement: remove the current transaction's uncommitted entries down
+	// to and including the one the statement made (mark). Versions made by its earlier statements stay.
+	static void rollbackTo(thread_db* tdbb, std::atomic<ListEntry*>& list, const TraNumber currentTran,
+		const ListEntry* mark)
+	{
+		HazardPtr<ListEntry> entry(list);
+		while (entry && mark)
+		{
+			if ((entry->getFlags() & CacheFlag::COMMITTED) || entry->traNumber != currentTran)
+				break;
+
+			const bool last = (entry.getPointer() == mark);
+
+			if (entry.replace(list, entry->next))
+			{
+				entry->next = nullptr;
+				auto* obj = entry->object;
+				if (obj)
+					Versioned::destroy(tdbb, obj);
+				entry->object = nullptr;
+				entry->retire();
+
+				if (last)
+					break;
+
+				entry = list;
+			}
+		}
+	}
+
 	// created earlier object is bad and should be destroyed
 	static void rollback(thread_db* tdbb, std::atomic<ListEntry*>& list, const TraNumber currentTran)
 	{
@@ -911,6 +941,24 @@ public:
 		}
 	}
 
+	// The newest version, taken right after newVersion(tdbb, true): what rollbackStatement() undoes
+	const ListEntry<Versioned>* statementMark() const
+	{
+		return list.load(atomics::memory_order_acquire);
+	}
+
+	// Undo the version a failed DDL statement made with newVersion(tdbb, true), and any version of
+	// this object stacked on it since (a DDL trigger of the statement can make one)
+	void rollbackStatement(thread_db* tdbb, const ListEntry<Versioned>* mark)
+	{
+		ListEntry<Versioned>::rollbackTo(tdbb, list, TransactionNumber::current(tdbb), mark);
+		if (!list)
+		{
+			releaseLocks(tdbb);
+			cleanup(tdbb);
+		}
+	}
+
 /*
 	void gc()
 	{
@@ -964,7 +1012,9 @@ public:
 		return Versioned::objectType();
 	}
 
-	void newVersion(thread_db* tdbb)
+	// ownStatement: the caller is a DDL statement that undoes its version with rollbackStatement()
+	// if it fails, so it needs a version of its own even when its transaction already made one
+	void newVersion(thread_db* tdbb, [[maybe_unused]] bool ownStatement = false)
 	{
 		TraNumber traNum;
 
@@ -979,11 +1029,12 @@ public:
 			// The current transaction's own version. A routine's DDL asks for a new version once
 			// per statement; if the version already had its mini scan, what that scan read
 			// (parameters, external engine) may be stale, and a routine's reload rereads only
-			// its BLR: start a new version, as for a ready one.
+			// its BLR: start a new version, as for a ready one. So does a statement that undoes
+			// its own version on failure, so that it leaves the earlier statements' version alone.
 			if constexpr (std::is_same_v<P, RoutinePermanent>)
 			{
 				HazardPtr<ListEntry<Versioned>> entry(list);
-				if (entry && entry->reloadPending())
+				if (entry && (ownStatement || entry->reloadPending()))
 					storeObject(tdbb, nullptr, CacheFlag::TAG_FOR_UPDATE);
 			}
 			break;
@@ -1221,7 +1272,7 @@ public:
 		return data->makeObject(tdbb, fl);
 	}
 
-	StoredElement* newVersion(thread_db* tdbb, MetaId id)
+	StoredElement* newVersion(thread_db* tdbb, MetaId id, bool ownStatement = false)
 	{
 		if (id < getCount())
 		{
@@ -1231,14 +1282,14 @@ public:
 				StoredElement* data = ptr->load(atomics::memory_order_acquire);
 				if (data)
 				{
-					data->newVersion(tdbb);
+					data->newVersion(tdbb, ownStatement);
 					return data;
 				}
 			}
 		}
 
 		StoredElement* data = ensurePermanent(tdbb, id);
-		data->newVersion(tdbb);
+		data->newVersion(tdbb, ownStatement);
 		return data;
 	}
 
