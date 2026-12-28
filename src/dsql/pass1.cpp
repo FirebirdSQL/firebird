@@ -3205,10 +3205,10 @@ static ValueExprNode* pass1_make_grouping_window_placeholder(MemoryPool& pool, V
 static ValueListNode* pass1_make_grouping_window_select_list(DsqlCompilerScratch* dsqlScratch,
 	MemoryPool& pool, ValueListNode* selectList)
 {
-	if (!selectList)
-		return NULL;
-
 	ValueListNode* copy = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
+
+	if (!selectList)
+		return copy;
 
 	for (auto item = selectList->items.begin(); item != selectList->items.end(); ++item)
 	{
@@ -3244,6 +3244,9 @@ static void pass1_append_grouping_window_dependency(DsqlCompilerScratch* dsqlScr
 	}
 }
 
+static void pass1_append_grouping_window_dependencies(DsqlCompilerScratch*, MemoryPool&,
+	ValueListNode*, ExprNode*);
+
 static void pass1_append_grouping_window_order_dependencies(DsqlCompilerScratch* dsqlScratch,
 	MemoryPool& pool, ValueListNode* selectList, ValueListNode* order)
 {
@@ -3257,7 +3260,13 @@ static void pass1_append_grouping_window_order_dependencies(DsqlCompilerScratch*
 		if (const auto orderNode = nodeAs<OrderNode>(value))
 			value = orderNode->value;
 
-		pass1_append_grouping_window_dependency(dsqlScratch, pool, selectList, value);
+		if (nodeIs<LiteralNode>(value))
+			continue;
+
+		if (pass1_contains_window_function(dsqlScratch, value))
+			pass1_append_grouping_window_dependencies(dsqlScratch, pool, selectList, value);
+		else
+			pass1_append_grouping_window_dependency(dsqlScratch, pool, selectList, value);
 	}
 }
 
@@ -3338,7 +3347,11 @@ static void pass1_append_grouping_window_dependencies(DsqlCompilerScratch* dsqlS
 		return;
 
 	for (auto item = list->items.begin(); item != list->items.end(); ++item)
-		pass1_append_grouping_window_dependencies(dsqlScratch, pool, selectList, *item);
+	{
+		// Non-window items are already projected in full by each grouping branch.
+		if (pass1_contains_window_function(dsqlScratch, *item))
+			pass1_append_grouping_window_dependencies(dsqlScratch, pool, selectList, *item);
+	}
 }
 
 static void pass1_append_grouping_window_dependencies(DsqlCompilerScratch* dsqlScratch,
@@ -3387,11 +3400,13 @@ class GroupingWindowExpressionRemapper
 {
 public:
 	GroupingWindowExpressionRemapper(DsqlCompilerScratch* aDsqlScratch, ValueListNode* aSourceList,
-			ValueListNode* aTargetList, ValueListNode* aOuterSelectList)
+			ValueListNode* aTargetList, ValueListNode* aOuterSelectList,
+			const Array<FB_SIZE_T>& aOffsets)
 		: dsqlScratch(aDsqlScratch),
 		  sourceList(aSourceList),
 		  targetList(aTargetList),
-		  outerSelectList(aOuterSelectList)
+		  outerSelectList(aOuterSelectList),
+		  offsets(aOffsets)
 	{
 	}
 
@@ -3401,14 +3416,50 @@ public:
 			*restore->ref = restore->node;
 	}
 
-	void remapSelectList(ValueListNode* list)
+	ValueListNode* remapSelectList(MemoryPool& pool)
 	{
-		remapList(list, false);
+		if (!outerSelectList)
+			return pass1_trim_grouping_select_list(pool, targetList, offsets[0]);
+
+		// An asterisk can span multiple UNION columns. Keep their order even
+		// when there are other expressions between two asterisks.
+		auto expanded = offsets.isEmpty() ? nullptr : FB_NEW_POOL(pool) ValueListNode(pool, 0u);
+
+		for (FB_SIZE_T i = 0; i < outerSelectList->items.getCount(); ++i)
+		{
+			auto& item = outerSelectList->items[i];
+			const auto field = nodeAs<FieldNode>(item);
+
+			if (field && field->dsqlName.isEmpty())
+			{
+				for (FB_SIZE_T j = offsets[i]; j < offsets[i + 1]; ++j)
+					expanded->add(targetList->items[j]);
+			}
+			else
+			{
+				remapRef(reinterpret_cast<ExprNode**>(item.getAddress()));
+				if (expanded)
+					expanded->add(item);
+			}
+		}
+
+		return expanded ? expanded : outerSelectList;
 	}
 
 	void remapOrderList(ValueListNode* list)
 	{
-		remapList(list, true);
+		if (!list)
+			return;
+
+		for (auto& item : list->items)
+		{
+			auto order = nodeAs<OrderNode>(item);
+			fb_assert(order);
+
+			// Leave ordinal positions for PASS1_sort to resolve after expansion.
+			if (!nodeIs<LiteralNode>(order->value))
+				remapRef(reinterpret_cast<ExprNode**>(order->value.getAddress()));
+		}
 	}
 
 	void remapNamedWindows(NamedWindowsClause* namedWindows)
@@ -3421,27 +3472,6 @@ public:
 	}
 
 private:
-	void remapList(ValueListNode* list, bool preserveWindowAliases)
-	{
-		if (!list)
-			return;
-
-		for (auto item = list->items.begin(); item != list->items.end(); ++item)
-		{
-			if (preserveWindowAliases)
-			{
-				if (auto orderNode = nodeAs<OrderNode>(*item))
-				{
-					remapRef(reinterpret_cast<ExprNode**>(orderNode->value.getAddress()), true,
-						preserveWindowAliases);
-					continue;
-				}
-			}
-
-			remapRef(reinterpret_cast<ExprNode**>(item->getAddress()), true, preserveWindowAliases);
-		}
-	}
-
 	void remapChildren(ExprNode* node)
 	{
 		if (!node)
@@ -3451,47 +3481,42 @@ private:
 		node->getChildren(holder, true);
 
 		for (auto child : holder.refs)
-			remapRef(child, false, false);
+			remapRef(child);
 	}
 
-	void remapRef(ExprNode** ref, bool /*root*/, bool preserveWindowAliases)
+	void remapRef(ExprNode** ref)
 	{
 		if (!ref || !*ref || nodeIs<SubQueryNode>(*ref))
 			return;
 
 		if (auto aliasNode = nodeAs<DsqlAliasNode>(*ref))
 		{
-			remapRef(reinterpret_cast<ExprNode**>(aliasNode->value.getAddress()), false,
-				preserveWindowAliases);
+			remapRef(reinterpret_cast<ExprNode**>(aliasNode->value.getAddress()));
 			return;
 		}
 
-		if (!nodeIs<OverNode>(*ref))
+		if (auto over = nodeAs<OverNode>(*ref))
 		{
-			if (auto value = pass1_as_value_expr(*ref))
+			// The aggregate itself belongs to OVER even if an identical
+			// aggregate appears in the grouping branch (e.g. COUNT(*)).
+			remapChildren(over->aggExpr);
+			remapChildren(over->window);
+			return;
+		}
+
+		if (auto value = pass1_as_value_expr(*ref))
+		{
+			SLONG position = 0;
+			if (!pass1_is_grouping_window_alias(dsqlScratch, value, outerSelectList) &&
+				(pass1_find_grouping_dependency_position(dsqlScratch, value, sourceList, position) ||
+				 pass1_find_raw_order_position(dsqlScratch, value, sourceList,
+					 sourceList->items.getCount(), position)))
 			{
-				const bool isWindowAlias = pass1_is_grouping_window_alias(dsqlScratch, value,
-					outerSelectList);
-
-				if (sourceList && targetList && !isWindowAlias)
-				{
-					SLONG position = 0;
-
-					if ((pass1_find_grouping_dependency_position(dsqlScratch, value, sourceList,
-								position) ||
-						 pass1_find_raw_order_position(dsqlScratch, value, sourceList,
-							 sourceList->items.getCount(), position)) &&
-						position >= 1 && ULONG(position) <= targetList->items.getCount())
-					{
-						GroupingWindowExpressionRestore restore;
-						restore.ref = ref;
-						restore.node = *ref;
-						restores.add(restore);
-
-						*ref = targetList->items[position - 1];
-						return;
-					}
-				}
+				const auto index = offsets.isEmpty() ? position - 1 : offsets[position - 1];
+				fb_assert(index < targetList->items.getCount());
+				restores.add({ref, *ref});
+				*ref = targetList->items[index];
+				return;
 			}
 		}
 
@@ -3503,6 +3528,7 @@ private:
 	ValueListNode* sourceList;
 	ValueListNode* targetList;
 	ValueListNode* outerSelectList;
+	const Array<FB_SIZE_T>& offsets;
 	HalfStaticArray<GroupingWindowExpressionRestore, 16> restores;
 };
 
@@ -3665,7 +3691,7 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 	ValueListNode* branchSelectList = hasWindow ?
 		pass1_make_grouping_window_select_list(dsqlScratch, pool, inputRse->dsqlSelectList) :
 		pass1_copy_grouping_select_list(pool, inputRse->dsqlSelectList);
-	const bool selectListExpands = pass1_select_list_has_asterisk(branchSelectList);
+	const bool selectListExpands = pass1_select_list_has_asterisk(inputRse->dsqlSelectList);
 
 	if (hasWindow)
 	{
@@ -3724,6 +3750,9 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		unionNode->dsqlClauses->items[i] = branch;
 	}
 
+	if (hasWindow && selectListExpands)
+		spec->windowColumnOffsets.resize(branchSelectList->items.getCount() + 1);
+
 	RseNode* unionRse = pass1_union(dsqlScratch, unionNode, unionOrder, hasWindow ? NULL : unionRows, updateLock,
 		skipLocked, flags);
 
@@ -3734,9 +3763,9 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		ValueListNode* outerOrder = pass1_copy_grouping_select_list(pool, order);
 
 		GroupingWindowExpressionRemapper remapper(dsqlScratch, branchSelectList,
-			unionRse->dsqlSelectList, outerSelectList);
+			unionRse->dsqlSelectList, outerSelectList, spec->windowColumnOffsets);
 
-		remapper.remapSelectList(outerSelectList);
+		outerSelectList = remapper.remapSelectList(pool);
 		remapper.remapOrderList(outerOrder);
 		remapper.remapNamedWindows(inputRse->dsqlNamedWindows);
 
@@ -4203,10 +4232,34 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	ValueListNode* selectList = inputRse->dsqlSelectList;
 	// First expand select list, this will expand nodes with asterisk.
 	++dsqlScratch->inSelectList;
-	selectList = PASS1_expand_select_list(dsqlScratch, selectList, rse->dsqlStreams);
-
-	ValueListNode* groupingSelectList = selectList;
+	ValueListNode* groupingSelectList;
 	FB_SIZE_T visibleSelectItems = 0;
+
+	if (inputRse->dsqlGroupingSpec && inputRse->dsqlGroupingSpec->windowColumnOffsets.hasData())
+	{
+		auto& offsets = inputRse->dsqlGroupingSpec->windowColumnOffsets;
+		const auto original = inputRse->dsqlGroupingSelectList.getObject();
+
+		// SELECT * has no explicit items, but a window in ORDER BY may still
+		// need extra inputs after the columns of the streams.
+		auto expanded = original ? FB_NEW_POOL(pool) ValueListNode(pool, 0u) :
+			PASS1_expand_select_list(dsqlScratch, nullptr, rse->dsqlStreams);
+
+		offsets[0] = expanded->items.getCount();
+		for (FB_SIZE_T i = 0; i < selectList->items.getCount(); ++i)
+		{
+			PASS1_expand_select_node(dsqlScratch, selectList->items[i], expanded, true);
+			offsets[i + 1] = expanded->items.getCount();
+		}
+		selectList = expanded;
+
+		// Hidden window inputs must not compete with columns expanded from '*'
+		// when resolving a grouping key by name or by position.
+		groupingSelectList = pass1_trim_grouping_select_list(pool, selectList,
+			offsets[original ? original->items.getCount() : 0]);
+	}
+	else
+		groupingSelectList = selectList = PASS1_expand_select_list(dsqlScratch, selectList, rse->dsqlStreams);
 
 	if (inputRse->dsqlGroupingOrder)
 	{

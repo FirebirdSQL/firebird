@@ -343,7 +343,8 @@ public:
 	explicit GroupingSpec(MemoryPool& pool)
 		: PermanentStorage(pool),
 		  dimensions(pool),
-		  sets(pool)
+		  sets(pool),
+		  windowColumnOffsets(pool)
 	{
 	}
 
@@ -358,6 +359,9 @@ public:
 
 	Firebird::ObjectsArray<Dimension> dimensions;
 	Firebird::ObjectsArray<Set> sets;
+	// Boundaries of the expanded select items shared by the grouping branches
+	// when a window query contains an asterisk.
+	Firebird::Array<FB_SIZE_T> windowColumnOffsets;
 	bool distinct = false;
 };
 
