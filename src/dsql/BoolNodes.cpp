@@ -1545,10 +1545,22 @@ void InListBoolNode::pass2Boolean(thread_db* tdbb, CompilerScratch* csb, std::fu
 	// add an extra cast to make things working properly
 	if (!BTR_types_comparable(listDesc, argDesc))
 	{
+		// Casting strings to an exact numeric type (e.g. INTEGER) would round
+		// fractional values and could overflow, unlike the generic comparison
+		// rules. Use DECFLOAT instead, which preserves the numeric value.
+		dsc castDesc = argDesc;
+
+		if (argDesc.isExact() && listDesc.isText())
+		{
+			castDesc.clear();
+			castDesc.dsc_dtype = dtype_dec128;
+			castDesc.dsc_length = sizeof(Decimal128);
+		}
+
 		for (auto& item : list->items)
 		{
 			const auto castNode = FB_NEW_POOL(csb->csb_pool) CastNode(csb->csb_pool);
-			castNode->castDesc = argDesc;
+			castNode->castDesc = castDesc;
 			castNode->source = item;
 			castNode->impureOffset = csb->allocImpure<impure_value>();
 			item = castNode;
