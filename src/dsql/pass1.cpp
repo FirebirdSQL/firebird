@@ -1671,6 +1671,36 @@ namespace
 {
 	constexpr unsigned MAX_GROUPING_SETS = 4096;
 
+	// Keep the full GROUP BY clause on the parsed RSE for checks performed
+	// before pass1_rse (e.g. recursive CTEs). Only flatten ordinary groups here.
+	ValueListNode* pass1_simple_group_by(MemoryPool& pool, GroupingClause* clause)
+	{
+		using Type = GroupingClause::Element::Type;
+
+		// A standalone GROUP BY () forces aggregation without grouping keys.
+		// An empty set mixed with other elements needs grouping set expansion.
+		if (clause->elements.getCount() == 1 && clause->elements[0].type == Type::EMPTY)
+			return FB_NEW_POOL(pool) ValueListNode(pool);
+
+		for (const auto& element : clause->elements)
+		{
+			if (element.type != Type::SIMPLE)
+				return nullptr;
+		}
+
+		if (clause->elements.getCount() == 1)
+			return clause->elements[0].items;
+
+		auto group = FB_NEW_POOL(pool) ValueListNode(pool);
+		for (auto& element : clause->elements)
+		{
+			for (auto& item : element.items->items)
+				group->add(item);
+		}
+
+		return group;
+	}
+
 	ValueExprNode* pass1_effective_grouping_item(ValueExprNode* node)
 	{
 		if (auto aliasNode = nodeAs<DsqlAliasNode>(node))
@@ -1842,7 +1872,7 @@ namespace
 
 		GroupingSpec* build(GroupingClause* clause)
 		{
-			fb_assert(clause && clause->hasAdvancedGrouping());
+			fb_assert(clause);
 
 			spec = FB_NEW_POOL(pool) GroupingSpec(pool);
 			spec->distinct = clause->distinct;
@@ -1859,24 +1889,22 @@ namespace
 	private:
 		unsigned addDimension(ValueExprNode* expr)
 		{
-			for (const auto& dimension : spec->dimensions)
+			auto& keys = spec->keys->items;
+			for (unsigned i = 0; i < keys.getCount(); ++i)
 			{
-				if (PASS1_node_match(dsqlScratch, dimension.expr, expr, true))
-					return dimension.index;
+				if (PASS1_node_match(dsqlScratch, keys[i], expr, true))
+					return i;
 			}
 
-			if (spec->dimensions.getCount() >= MAX_SORT_ITEMS)
+			if (keys.getCount() >= MAX_SORT_ITEMS)
 			{
 				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
 						  Arg::Gds(isc_dsql_command_err) <<
 						  Arg::Gds(isc_dsql_max_group_items));
 			}
 
-			auto& dimension = spec->dimensions.add();
-			dimension.index = spec->dimensions.getCount() - 1;
-			dimension.expr = expr;
-
-			return dimension.index;
+			spec->keys->add(expr);
+			return keys.getCount() - 1;
 		}
 
 		void addItems(GroupingSpec::Set& set, ValueListNode* items)
@@ -3483,7 +3511,7 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 	thread_db* tdbb = JRD_get_thread_data();
 	MemoryPool& pool = *tdbb->getDefaultPool();
 
-	fb_assert(inputRse->dsqlGrouping && inputRse->dsqlGrouping->hasAdvancedGrouping());
+	fb_assert(inputRse->dsqlGroup);
 
 	RowsClause* unionRows = rows;
 
@@ -3499,7 +3527,7 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		unionRows->skip = inputRse->dsqlSkip;
 	}
 
-	GroupingSpec* spec = pass1_grouping_spec_raw(dsqlScratch, inputRse->dsqlGrouping,
+	GroupingSpec* spec = pass1_grouping_spec_raw(dsqlScratch, inputRse->dsqlGroup,
 		inputRse->dsqlSelectList);
 
 	const bool hasWindow = pass1_contains_window_function(dsqlScratch, inputRse->dsqlSelectList) ||
@@ -3540,11 +3568,6 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 	unionNode->dsqlDistinctGroupingSets = spec->distinct;
 	unionNode->dsqlClauses = FB_NEW_POOL(pool) RecSourceListNode(pool, spec->sets.getCount());
 
-	// Each branch resolves these dimensions in its own FROM context.
-	auto keys = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
-	for (auto& dimension : spec->dimensions)
-		keys->add(dimension.expr);
-
 	for (FB_SIZE_T i = 0; i < spec->sets.getCount(); ++i)
 	{
 		const auto& set = spec->sets[i];
@@ -3557,7 +3580,6 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		branch->dsqlFrom = inputRse->dsqlFrom;
 		branch->dsqlWhere = inputRse->dsqlWhere;
 		branch->dsqlJoinUsing = inputRse->dsqlJoinUsing;
-		branch->dsqlGroup = keys;
 		branch->dsqlGroupingSpec = spec;
 		branch->dsqlGroupingSet = &set.dimensions;
 		branch->dsqlGroupingSelectList = inputRse->dsqlSelectList;
@@ -3964,8 +3986,15 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	RseNode* inputRse = nodeAs<RseNode>(input);
 	fb_assert(inputRse);
 
-	if (inputRse->dsqlGrouping && inputRse->dsqlGrouping->hasAdvancedGrouping())
-		return pass1_lower_grouping_sets(dsqlScratch, inputRse, order, rows, updateLock, skipLocked, flags);
+	ValueListNode* group = nullptr;
+	if (inputRse->dsqlGroup)
+	{
+		group = pass1_simple_group_by(pool, inputRse->dsqlGroup);
+		if (!group)
+			return pass1_lower_grouping_sets(dsqlScratch, inputRse, order, rows, updateLock, skipLocked, flags);
+	}
+	else if (inputRse->dsqlGroupingSpec)
+		group = inputRse->dsqlGroupingSpec->keys;
 
 	AutoSetRestore<ValueListNode*> autoGroupingKeys(&dsqlScratch->activeGroupingKeys, nullptr);
 	AutoSetRestore<const SortedArray<unsigned>*> autoGroupingSet(&dsqlScratch->activeGroupingSet,
@@ -4099,8 +4128,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		dsqlScratch->activeGroupingSelectList = groupingSelectList;
 		AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause,
 			dsqlScratch->inGroupByClause + 1);
-		dsqlScratch->activeGroupingKeys = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup,
-			groupingSelectList);
+		dsqlScratch->activeGroupingKeys = pass1_group_by_list(dsqlScratch, group, groupingSelectList);
 	}
 
 	if ((flags & RecordSourceNode::DFLAG_VALUE) &&
@@ -4170,7 +4198,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	RseNode* parentRse = NULL;
 	AggregateSourceNode* aggregate = NULL;
 
-	if (inputRse->dsqlGroup ||
+	if (group ||
 		inputRse->dsqlHaving ||
 		(rse->dsqlSelectList && AggregateFinder::find(dsqlScratch->getPool(), dsqlScratch, false, rse->dsqlSelectList)) ||
 		(rse->dsqlOrder && AggregateFinder::find(dsqlScratch->getPool(), dsqlScratch, false, rse->dsqlOrder)))
@@ -4215,7 +4243,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	}
 
 	// Process GROUP BY clause, if any
-	if (inputRse->dsqlGroup)
+	if (group)
 	{
 		if (const auto set = inputRse->dsqlGroupingSet)
 		{
@@ -4227,8 +4255,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		{
 			AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause,
 				dsqlScratch->inGroupByClause + 1);
-			aggregate->dsqlGroup = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup,
-				groupingSelectList);
+			aggregate->dsqlGroup = pass1_group_by_list(dsqlScratch, group, groupingSelectList);
 		}
 
 		// GROUP BY () still forces aggregation, but has no grouping keys.

@@ -174,24 +174,7 @@ public:
 		for (const auto& element : clause->elements)
 			elements.add(element);
 
-		if (legacyGroup && clause->legacyGroup && legacyGroup->items.hasData() &&
-				clause->legacyGroup->items.hasData())
-		{
-			for (auto item = clause->legacyGroup->items.begin();
-				 item != clause->legacyGroup->items.end(); ++item)
-			{
-				legacyGroup->add(*item);
-			}
-		}
-		else
-			legacyGroup = nullptr;
-
 		return this;
-	}
-
-	bool hasAdvancedGrouping() const
-	{
-		return !legacyGroup;
 	}
 
 	void getChildren(NodeRefsHolder& holder, bool dsql) const override
@@ -209,7 +192,6 @@ public:
 	{
 		ValueExprNode::internalPrint(printer);
 
-		NODE_PRINT(printer, legacyGroup);
 		NODE_PRINT(printer, distinct);
 
 		printer.begin("elements");
@@ -244,7 +226,6 @@ public:
 				Node::doDsqlPass(dsqlScratch, element.groupingSets));
 		}
 
-		node->legacyGroup = Node::doDsqlPass(dsqlScratch, legacyGroup);
 		node->distinct = distinct;
 
 		return node;
@@ -270,7 +251,6 @@ public:
 
 public:
 	Firebird::Array<Element> elements;
-	NestConst<ValueListNode> legacyGroup;
 	bool distinct = false;
 };
 
@@ -278,30 +258,6 @@ public:
 class GroupingSpec final : public Firebird::PermanentStorage, public Printable
 {
 public:
-	struct Dimension final : public Printable
-	{
-		explicit Dimension(MemoryPool&)
-		{
-		}
-
-		Dimension(MemoryPool&, const Dimension& other)
-			: expr(other.expr),
-			  index(other.index)
-		{
-		}
-
-		Firebird::string internalPrint(NodePrinter& printer) const override
-		{
-			NODE_PRINT(printer, expr);
-			NODE_PRINT(printer, index);
-
-			return "GroupingSpec::Dimension";
-		}
-
-		NestConst<ValueExprNode> expr;
-		unsigned index = 0;
-	};
-
 	struct Set final : public Printable
 	{
 		explicit Set(MemoryPool& pool)
@@ -342,7 +298,7 @@ public:
 
 	explicit GroupingSpec(MemoryPool& pool)
 		: PermanentStorage(pool),
-		  dimensions(pool),
+		  keys(FB_NEW_POOL(pool) ValueListNode(pool)),
 		  sets(pool),
 		  windowColumnOffsets(pool)
 	{
@@ -350,14 +306,15 @@ public:
 
 	Firebird::string internalPrint(NodePrinter& printer) const override
 	{
-		NODE_PRINT(printer, dimensions);
+		NODE_PRINT(printer, keys);
 		NODE_PRINT(printer, sets);
 		NODE_PRINT(printer, distinct);
 
 		return "GroupingSpec";
 	}
 
-	Firebird::ObjectsArray<Dimension> dimensions;
+	// Each set indexes this list of keys, resolved in the FROM context of its branch.
+	NestConst<ValueListNode> keys;
 	Firebird::ObjectsArray<Set> sets;
 	// Boundaries of the expanded select items shared by the grouping branches
 	// when a window query contains an asterisk.
@@ -1066,7 +1023,6 @@ public:
 		obj->dsqlWhere = dsqlWhere;
 		obj->dsqlJoinUsing = dsqlJoinUsing;
 		obj->dsqlGroup = dsqlGroup;
-		obj->dsqlGrouping = dsqlGrouping;
 		obj->dsqlGroupingSpec = dsqlGroupingSpec;
 		obj->dsqlGroupingSet = dsqlGroupingSet;
 		obj->dsqlGroupingSelectList = dsqlGroupingSelectList;
@@ -1159,8 +1115,7 @@ public:
 	NestConst<RecSourceListNode> dsqlFrom;
 	NestConst<BoolExprNode> dsqlWhere;
 	NestConst<ValueListNode> dsqlJoinUsing;
-	NestConst<ValueListNode> dsqlGroup;
-	NestConst<GroupingClause> dsqlGrouping;
+	NestConst<GroupingClause> dsqlGroup;
 	NestConst<GroupingSpec> dsqlGroupingSpec;
 	const Firebird::SortedArray<unsigned>* dsqlGroupingSet = nullptr;
 	NestConst<ValueListNode> dsqlGroupingSelectList;

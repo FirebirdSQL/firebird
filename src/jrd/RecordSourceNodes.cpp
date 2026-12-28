@@ -3248,7 +3248,6 @@ string RseNode::internalPrint(NodePrinter& printer) const
 	NODE_PRINT(printer, dsqlWhere);
 	NODE_PRINT(printer, dsqlJoinUsing);
 	NODE_PRINT(printer, dsqlGroup);
-	NODE_PRINT(printer, dsqlGrouping);
 	NODE_PRINT(printer, dsqlGroupingSpec);
 	NODE_PRINT(printer, dsqlGroupingSelectList);
 	NODE_PRINT(printer, dsqlGroupingOrder);

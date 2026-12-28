@@ -7066,8 +7066,7 @@ query_spec
 			rse->dsqlSelectList = $4->items.hasData() ? $4 : nullptr;
 			rse->dsqlFrom = $5;
 			rse->dsqlWhere = $6;
-			rse->dsqlGroup = $7 ? $7->legacyGroup.getObject() : nullptr;
-			rse->dsqlGrouping = $7;
+			rse->dsqlGroup = $7;
 			rse->dsqlHaving = $8;
 			rse->dsqlNamedWindows = $9;
 			rse->rse_plan = $10;
@@ -7453,38 +7452,26 @@ group_by_list
 
 %type <groupingClause> group_by_element
 group_by_element
-	: group_by_item
-		{
-			$$ = newNode<GroupingClause>();
-			$$->legacyGroup = newNode<ValueListNode>($1);
-			$$->addElement(GroupingClause::Element::Type::SIMPLE, $$->legacyGroup);
-		}
+	: grouping_item
 	| '(' ')'
 		{
 			$$ = newNode<GroupingClause>();
-			$$->legacyGroup = newNode<ValueListNode>(0u);
-			$$->addElement(GroupingClause::Element::Type::EMPTY, $$->legacyGroup);
-		}
-	| '(' grouping_value_list ')'
-		{
-			$$ = newNode<GroupingClause>();
-			$$->legacyGroup = $2;
-			$$->addElement(GroupingClause::Element::Type::SIMPLE, $2);
+			$$->addElement(GroupingClause::Element::Type::EMPTY);
 		}
 	| ROLLUP '(' grouping_item_list ')'
 		{
 			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::ROLLUP, NULL, $3);
+			$$->addElement(GroupingClause::Element::Type::ROLLUP, nullptr, $3);
 		}
 	| CUBE '(' grouping_item_list ')'
 		{
 			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::CUBE, NULL, $3);
+			$$->addElement(GroupingClause::Element::Type::CUBE, nullptr, $3);
 		}
-	| GROUPING SETS '(' grouping_sets_list ')'
+	| GROUPING SETS '(' group_by_list ')'
 		{
 			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::GROUPING_SETS, NULL, $4);
+			$$->addElement(GroupingClause::Element::Type::GROUPING_SETS, nullptr, $4);
 		}
 	;
 
@@ -7512,46 +7499,6 @@ grouping_item
 grouping_value_list
 	: group_by_item							{ $$ = newNode<ValueListNode>($1); }
 	| grouping_value_list ',' group_by_item	{ $$ = $1->add($3); }
-	;
-
-%type <groupingClause> grouping_sets_list
-grouping_sets_list
-	: grouping_set							{ $$ = $1; }
-	| grouping_sets_list ',' grouping_set	{ $$ = $1->append($3); }
-	;
-
-%type <groupingClause> grouping_set
-grouping_set
-	: group_by_item
-		{
-			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::SIMPLE, newNode<ValueListNode>($1));
-		}
-	| '(' ')'
-		{
-			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::EMPTY, newNode<ValueListNode>(0u));
-		}
-	| '(' grouping_value_list ')'
-		{
-			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::SIMPLE, $2);
-		}
-	| ROLLUP '(' grouping_item_list ')'
-		{
-			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::ROLLUP, NULL, $3);
-		}
-	| CUBE '(' grouping_item_list ')'
-		{
-			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::CUBE, NULL, $3);
-		}
-	| GROUPING SETS '(' grouping_sets_list ')'
-		{
-			$$ = newNode<GroupingClause>();
-			$$->addElement(GroupingClause::Element::Type::GROUPING_SETS, NULL, $4);
-		}
 	;
 
 // Except aggregate-functions are all expressions supported in group_by_item,
