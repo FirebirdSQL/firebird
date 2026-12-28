@@ -75,7 +75,7 @@ public:
 	ULONG mapUser(Firebird::string& name, Firebird::string& trustedRole);
 	// Get option map for connecting to an foreign server for user.
 	bool getForeignUserMap(Jrd::Attachment* att, const Firebird::string& name, const Firebird::string& server,
-		Firebird::GenericMap<Jrd::MetaStringOptionPair>*& options);
+		Firebird::GenericMap<Jrd::MetaStringOptionPair>& options);
 
 	// Do not keep mainHandle opened longer than needed
 	void clearMainHandle();

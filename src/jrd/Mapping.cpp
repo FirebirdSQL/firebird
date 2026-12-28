@@ -1041,8 +1041,10 @@ public:
 	}
 
 	bool getForeignUserOptions(Jrd::Attachment* att, const string& name, const string& server,
-		GenericMap<MetaStringOptionPair>*& options)
+		GenericMap<MetaStringOptionPair>& options)
 	{
+		options.clear();
+
 		AutoPtr<DbCache>* c = databases.get(att->att_database->dbb_filename);
 		return c && (*c)->getForeignUserOptions(name, server, options);
 	}
@@ -1122,16 +1124,19 @@ private:
 		}
 
 		bool getForeignUserOptions(const string& name, const string& server,
-			GenericMap<MetaStringOptionPair>*& options)
+			GenericMap<MetaStringOptionPair>& options)
 		{
 			string key = getUniqueName(name, server);
 
 			UserOptions* userOptions;
 			if (users.get(key, userOptions))
 			{
-				options = userOptions->getOptions();
-				if (options && !options->isEmpty())
+				auto* const cachedOptions = userOptions->getOptions();
+				if (cachedOptions && !cachedOptions->isEmpty())
+				{
+					options.assign(*cachedOptions);
 					return true;
+				}
 			}
 			return false;
 		}
@@ -1809,7 +1814,7 @@ ULONG Mapping::mapUser(string& name, string& trustedRole)
 }
 
 bool Mapping::getForeignUserMap(Jrd::Attachment* att, const string& name, const string& server,
-	GenericMap<MetaStringOptionPair>*& options)
+	GenericMap<MetaStringOptionPair>& options)
 {
 	Sync sync(spCache().getSync(), FB_FUNCTION);
 	sync.lock(SYNC_SHARED);

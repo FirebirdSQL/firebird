@@ -236,7 +236,7 @@ ForeignTableConnection* ForeignTableProvider::createForeignConnection(thread_db*
 	// If there is mapping for user and foreign server,
 	// get a map of the connection parameters.
 	Mapping mapping(Mapping::MAP_NO_FLAGS, NULL);
-	GenericMap<MetaStringOptionPair>* foreignMap = nullptr;
+	GenericMap<MetaStringOptionPair> foreignMap(*tdbb->getAttachment()->att_pool);
 	mapping.getForeignUserMap(attachment, currentUser, fServer, foreignMap);
 
 	// If there was no mapping for user and server,
@@ -246,7 +246,7 @@ ForeignTableConnection* ForeignTableProvider::createForeignConnection(thread_db*
 	auto getOption = [&](const char* optionName) -> string
 	{
 		ForeignOption option(*tdbb->getAttachment()->att_pool);
-		if (foreignMap && foreignMap->get(optionName, option))
+		if (foreignMap.get(optionName, option))
 			return option.getActualValue();
 		if (options.get(optionName, option))
 			return option.getActualValue();

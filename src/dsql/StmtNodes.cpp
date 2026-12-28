@@ -5845,7 +5845,7 @@ const StmtNode* ExecStatementNode::execute(thread_db* tdbb, Request* request, Ex
 
 			// If there is mapping for user and foreign server,
 			// get a map of the connection parameters, skipping the explicitly specified properties earlier.
-			GenericMap<MetaStringOptionPair>* foreignMap;
+			GenericMap<MetaStringOptionPair> foreignMap(*attachment->att_pool);
 			mapping.getForeignUserMap(attachment, currentUser, fServer, foreignMap);
 
 			// The connection properties specified in foreign server options have the lowest priority.
@@ -5854,7 +5854,7 @@ const StmtNode* ExecStatementNode::execute(thread_db* tdbb, Request* request, Ex
 			auto getOption = [&](const char* optionName) -> string
 			{
 				ForeignOption option(*tdbb->getAttachment()->att_pool);
-				if (foreignMap && foreignMap->get(optionName, option))
+				if (foreignMap.get(optionName, option))
 					return option.getActualValue();
 				if (options.get(optionName, option))
 					return option.getActualValue();
