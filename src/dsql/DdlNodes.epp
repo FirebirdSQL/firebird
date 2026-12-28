@@ -4448,6 +4448,7 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 
 	const USHORT origLen = DTYPE_IS_TEXT(origFld.dyn_dsc.dsc_dtype) ?
 		origFld.dyn_charlen : DSC_string_length(&origFld.dyn_dsc);
+	USHORT minLen = origLen;
 
 	// Check to make sure that the old and new types are compatible
 	switch (origFld.dyn_dtype)
@@ -4492,6 +4493,20 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 			{
 				// msg 208: New size specified for column %s must be at least %d characters.
 				errorCode = isc_dyn_char_fld_too_small;
+			}
+			else
+			{
+				// NONE and OCTETS take the old bytes as they are, one character per byte, so
+				// they need room for the old length in bytes - #5036 (CORE-4730).
+				const auto newCharSet = newFld.dyn_dsc.getCharSet();
+
+				if ((newCharSet == CS_NONE || newCharSet == CS_BINARY) &&
+					newCharSet != origFld.dyn_dsc.getCharSet() &&
+					newFld.dyn_charbytelen < origFld.dyn_charbytelen)
+				{
+					minLen = origFld.dyn_charbytelen;
+					errorCode = isc_dyn_char_fld_too_small;
+				}
 			}
 			break;
 
@@ -4824,7 +4839,7 @@ void AlterDomainNode::checkUpdate(const dyn_fld& origFld, const dyn_fld& newFld)
 	case isc_dyn_char_fld_too_small:
 		// msg 208: New size specified for column %s must be at least %d characters.
 		status_exception::raise(
-			Arg::Gds(errorCode) << origFld.dyn_fld_name.c_str() << Arg::Num(origLen));
+			Arg::Gds(errorCode) << origFld.dyn_fld_name.c_str() << Arg::Num(minLen));
 		break;
 
 	case isc_dyn_scale_too_big:
@@ -8223,7 +8238,20 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 							field->subType = desc.dsc_sub_type;
 					}
 
-					field->resolve(dsqlScratch, true);
+					// Another clause of this statement may have renamed the column or left an
+					// unresolved copy of it in relation->rel_fields, so use what is stored.
+					dsql_fld storedField(dsqlScratch->getPool());
+					storedField.charSetId = CS_NONE;
+
+					if (!FLD.RDB$CHARACTER_SET_ID.NULL)
+						storedField.charSetId = FLD.RDB$CHARACTER_SET_ID;
+
+					if (!RFR.RDB$COLLATION_ID.NULL)
+						storedField.collationId = RFR.RDB$COLLATION_ID;
+					else if (!FLD.RDB$COLLATION_ID.NULL)
+						storedField.collationId = FLD.RDB$COLLATION_ID;
+
+					field->resolve(dsqlScratch, &storedField);
 
 					if (wasInternalDomain)	// Case b1: Internal domain -> internal domain.
 					{
@@ -8238,6 +8266,18 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 								FLD.RDB$FIELD_PRECISION.NULL, FLD.RDB$FIELD_PRECISION,
 								FLD.RDB$COLLATION_ID.NULL, FLD.RDB$COLLATION_ID,
 								FLD.RDB$SEGMENT_LENGTH.NULL, FLD.RDB$SEGMENT_LENGTH);
+						END_MODIFY
+
+						MODIFY RFR USING
+							if (field->explicitCollation)
+							{
+								RFR.RDB$COLLATION_ID.NULL = FALSE;
+								RFR.RDB$COLLATION_ID = field->collationId;
+							}
+							else
+							{
+								RFR.RDB$COLLATION_ID.NULL = TRUE;	// CORE-2426 and Issue #7924
+							}
 						END_MODIFY
 
 						newDom.dyn_fld_source = origDom.dyn_fld_source;
@@ -8300,6 +8340,10 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 				END_MODIFY
 			}
 
+			const bool charSetChanged = DTYPE_IS_TEXT(origDom.dyn_dsc.dsc_dtype) &&
+				DTYPE_IS_TEXT(field->dtype) && field->charSetId.specified &&
+				field->charSetId.value != origDom.dyn_dsc.getCharSet();
+
 			AutoRequest request2;
 
 			FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
@@ -8341,6 +8385,10 @@ void AlterRelationNode::modifyField(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 				MODIFY RFR2
 				{
 					strcpy(RFR2.RDB$FIELD_SOURCE, RFR.RDB$FIELD_SOURCE);
+
+					// The id of a collation is only valid for its own charset
+					if (charSetChanged)
+						RFR2.RDB$COLLATION_ID.NULL = TRUE;
 				}
 				END_MODIFY
 			}

@@ -279,9 +279,9 @@ public:
 	}
 
 public:
-	void resolve(DsqlCompilerScratch* dsqlScratch, bool modifying = false)
+	void resolve(DsqlCompilerScratch* dsqlScratch, const dsql_fld* storedField = nullptr)
 	{
-		DDL_resolve_intl_type(dsqlScratch, this, collate, modifying);
+		DDL_resolve_intl_type(dsqlScratch, this, collate, storedField);
 	}
 
 public:

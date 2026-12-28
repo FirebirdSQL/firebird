@@ -125,7 +125,7 @@ bool DDL_ids(const DsqlCompilerScratch* scratch)
 
 
 void DDL_resolve_intl_type(DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
-	const MetaName& collation_name, bool modifying)
+	const MetaName& collation_name, const dsql_fld* storedField)
 {
 /**************************************
  *
@@ -142,9 +142,8 @@ void DDL_resolve_intl_type(DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
  *
  *  If the field is being created, it will pick the db-wide charset
  *  and collation if not specified. If the field is being modified,
- *  since we don't allow changes to those attributes, we'll go and
- *  calculate the correct old length from the field itself so DYN
- *  can validate the change properly.
+ *  storedField has the charset and collation of the existing column,
+ *  used for what the new type doesn't specify.
  *
  *	For International text fields, this is a good time to calculate
  *	their actual size - when declared they were declared in
@@ -276,44 +275,24 @@ void DDL_resolve_intl_type(DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
 		return;
 	}
 
-	if (modifying)
+	if (storedField && field->charSet.isEmpty() && !(field->flags & FLD_national))
 	{
-		const dsql_fld* afield = field->fld_next;
-		USHORT bpc = 0;
+		// No charset in the new type: keep the one of the stored column
+		field->charSetId = storedField->charSetId;
 
-		while (afield)
+		if (field->collate.isEmpty())
 		{
-			// The first test is redundant.
-			if (afield != field && afield->fld_relation && afield->fld_name == field->fld_name)
-			{
-				fb_assert(afield->fld_relation == dsqlScratch->relation || !dsqlScratch->relation);
-				break;
-			}
-
-			afield = afield->fld_next;
-		}
-
-		if (afield)
-		{
-			field->charSetId = afield->charSetId;
-			bpc = METD_get_charset_bpc(dsqlScratch->getTransaction(), field->charSetId.value);
-			field->collationId = afield->collationId;
-			field->textType = afield->textType;
-
-			if (afield->flags & FLD_national)
-				field->flags |= FLD_national;
-			else
-				field->flags &= ~FLD_national;
-
-			assign_field_length(field, bpc);
+			field->collationId = storedField->collationId;
+			assign_field_length(field,
+				METD_get_charset_bpc(dsqlScratch->getTransaction(), field->charSetId.value));
 			return;
 		}
 	}
 
-	if (!(field->charSet.hasData() || field->charSetId.specified ||	// set if a domain
+	if (!storedField && !(field->charSet.hasData() || field->charSetId.specified ||	// set if a domain
 		(field->flags & FLD_national)))
 	{
-		// Attach the database default character set, if not otherwise specified
+		// Attach the database default character set to the new field, if not otherwise specified
 
 		MetaName defaultCharSet;
 
