@@ -2028,6 +2028,139 @@ void ProcedureSourceNode::collectStreams(SortedStreamList& streamList) const
 //--------------------
 
 
+// v1: version, key expressions, a fixed-width bitmap per occurrence,
+// key output bindings and grouping indicator bindings. The aggregate map
+// follows the descriptor and shares its output field ID space.
+GroupingSetsDesc* GroupingSetsDesc::parse(thread_db* tdbb, CompilerScratch* csb)
+{
+	auto& reader = csb->csb_blr_reader;
+	if (reader.getByte() != blr_grouping_sets)
+		PAR_syntax_error(csb, "blr_grouping_sets");
+
+	if (reader.getByte() != blr_grouping_sets_version1)
+		PAR_syntax_error(csb, "blr_grouping_sets version 1");
+
+	auto desc = FB_NEW_POOL(csb->csb_pool) GroupingSetsDesc(csb->csb_pool);
+	const unsigned keyCount = reader.getByte();
+
+	for (unsigned i = 0; i < keyCount; ++i)
+	{
+		auto key = PAR_parse_value(tdbb, csb);
+		if (nodeIs<AggNode>(key))
+			PAR_syntax_error(csb, "grouping key");
+
+		desc->keys.add(key);
+	}
+
+	desc->setCount = reader.getWord();
+	if (!desc->setCount || desc->setCount > MAX_GROUPING_SETS)
+		PAR_syntax_error(csb, "grouping set count");
+
+	// Empty sets with no keys occupy no bytes. Retain their multiplicity.
+	const unsigned width = (keyCount + 7) / 8;
+	const unsigned maskBytes = width * desc->setCount;
+	if (maskBytes > reader.getLength() - reader.getOffset())
+		PAR_error(csb, Arg::Gds(isc_random) << "Truncated grouping set masks");
+
+	desc->masks.resize(maskBytes);
+	for (unsigned i = 0; i < desc->setCount; ++i)
+	{
+		for (unsigned j = 0; j < width; ++j)
+			desc->masks[i * width + j] = reader.getByte();
+
+		if (keyCount % 8 && (desc->masks[(i + 1) * width - 1] >> (keyCount % 8)))
+			PAR_syntax_error(csb, "grouping set mask");
+	}
+
+	const auto readKeyId = [&]() -> UCHAR
+	{
+		const UCHAR keyId = reader.getByte();
+		if (keyId >= keyCount)
+			PAR_syntax_error(csb, "grouping key index");
+
+		return keyId;
+	};
+
+	const unsigned outputCount = reader.getWord();
+	for (unsigned i = 0; i < outputCount; ++i)
+	{
+		const USHORT fieldId = reader.getWord();
+		desc->keyOutputs.add(KeyOutput{fieldId, readKeyId()});
+	}
+
+	const unsigned indicatorCount = reader.getWord();
+	if (outputCount + indicatorCount > MAX_USHORT)
+		PAR_syntax_error(csb, "grouping output count");
+
+	for (unsigned i = 0; i < indicatorCount; ++i)
+	{
+		auto& indicator = desc->indicators.add();
+		indicator.fieldId = reader.getWord();
+
+		const unsigned count = reader.getByte();
+		if (!count || count > MAX_GROUPING_ARGS)
+			PAR_syntax_error(csb, "grouping argument count");
+
+		for (unsigned j = 0; j < count; ++j)
+			indicator.keys.add(readKeyId());
+	}
+
+	return desc;
+}
+
+void GroupingSetsDesc::validateOutputs(CompilerScratch* csb, const MapNode& map) const
+{
+	const auto count = keyOutputs.getCount() + indicators.getCount() + map.sourceList.getCount();
+	if (count > MAX_USHORT)
+		PAR_error(csb, Arg::Gds(isc_random) << "Too many grouping output fields");
+
+	// Exactly 'count' unique IDs in [0, count) also rules out gaps.
+	Array<UCHAR> used(csb->csb_pool);
+	used.resize(count, 0);
+
+	const auto checkField = [&](USHORT id)
+	{
+		if (id >= count || used[id])
+			PAR_error(csb, Arg::Gds(isc_random) << "Invalid or duplicate grouping output field");
+
+		used[id] = 1;
+	};
+
+	for (const auto& output : keyOutputs)
+		checkField(output.fieldId);
+
+	for (const auto& output : indicators)
+		checkField(output.fieldId);
+
+	for (FB_SIZE_T i = 0; i < map.sourceList.getCount(); ++i)
+	{
+		const auto agg = nodeAs<AggNode>(map.sourceList[i]);
+		if (!agg || agg->isWindowOnly())
+			PAR_error(csb, Arg::Gds(isc_random) << "Expected aggregate in grouping sets map");
+
+		checkField(nodeAs<FieldNode>(map.targetList[i])->fieldId);
+	}
+}
+
+bool GroupingSetsDesc::contains(unsigned occurrence, unsigned keyId) const
+{
+	fb_assert(occurrence < setCount && keyId < keys.getCount());
+	const auto width = (keys.getCount() + 7) / 8;
+	return (masks[occurrence * width + keyId / 8] & (1u << (keyId % 8))) != 0;
+}
+
+SINT64 GroupingSetsDesc::indicator(unsigned occurrence, unsigned indicatorId) const
+{
+	// Argument order is independent of the bitmap order. A set bit in the
+	// SQL result denotes an omitted key, even when the input value is NULL.
+	FB_UINT64 result = 0;
+	for (const auto keyId : indicators[indicatorId].keys)
+		result = (result << 1) | !contains(occurrence, keyId);
+
+	return static_cast<SINT64>(result);
+}
+
+
 // Parse an aggregate reference.
 AggregateSourceNode* AggregateSourceNode::parse(thread_db* tdbb, CompilerScratch* csb)
 {
@@ -2038,6 +2171,18 @@ AggregateSourceNode* AggregateSourceNode::parse(thread_db* tdbb, CompilerScratch
 
 	node->stream = PAR_context(csb, NULL);
 	node->rse = PAR_rse(tdbb, csb);
+
+	if (csb->csb_blr_reader.peekByte() == blr_grouping_sets)
+	{
+		const auto desc = GroupingSetsDesc::parse(tdbb, csb);
+		node->map = parseMap(tdbb, csb, node->stream, true);
+		desc->validateOutputs(csb, *node->map);
+
+		// Never let a multi-set aggregate reach the scalar aggregate path.
+		PAR_error(csb, Arg::Gds(isc_wish_list) <<
+			Arg::Gds(isc_random) << "Native grouping sets execution", false);
+	}
+
 	node->group = PAR_sort(tdbb, csb, blr_group_by, true);
 	node->map = parseMap(tdbb, csb, node->stream, true);
 

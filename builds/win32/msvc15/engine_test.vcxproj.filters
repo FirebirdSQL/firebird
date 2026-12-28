@@ -27,6 +27,9 @@
     <ClCompile Include="..\..\..\src\jrd\tests\EngineTest.cpp">
       <Filter>source</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\jrd\tests\GroupingSetsBlrTest.cpp">
+      <Filter>source</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\jrd\tests\RecordNumberTest.cpp">
       <Filter>source</Filter>
     </ClCompile>

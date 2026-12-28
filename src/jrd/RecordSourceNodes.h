@@ -530,6 +530,49 @@ private:
 	SSHORT context = 0;
 };
 
+// Logical grouping sets. Key indices, output field IDs and set occurrences
+// are separate namespaces. Physical sort order does not affect any of them.
+class GroupingSetsDesc final : public Firebird::PermanentStorage
+{
+public:
+	struct KeyOutput
+	{
+		USHORT fieldId;
+		UCHAR keyId;
+	};
+
+	struct Indicator
+	{
+		explicit Indicator(MemoryPool& pool)
+			: keys(pool)
+		{}
+
+		USHORT fieldId = 0;
+		Firebird::Array<UCHAR> keys;
+	};
+
+	explicit GroupingSetsDesc(MemoryPool& pool)
+		: PermanentStorage(pool),
+		  keys(pool),
+		  masks(pool),
+		  keyOutputs(pool),
+		  indicators(pool)
+	{}
+
+	static GroupingSetsDesc* parse(thread_db* tdbb, CompilerScratch* csb);
+	void validateOutputs(CompilerScratch* csb, const MapNode& map) const;
+
+	bool contains(unsigned occurrence, unsigned keyId) const;
+	SINT64 indicator(unsigned occurrence, unsigned indicatorId) const;
+
+	NestValueArray keys;
+	USHORT setCount = 0;
+	Firebird::Array<UCHAR> masks;
+	Firebird::Array<KeyOutput> keyOutputs;
+	Firebird::ObjectsArray<Indicator> indicators;
+};
+
+
 class AggregateSourceNode final : public TypedNode<RecordSourceNode, RecordSourceNode::TYPE_AGGREGATE_SOURCE>
 {
 public:

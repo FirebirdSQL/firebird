@@ -123,9 +123,6 @@ Firebird::string GroupingSpec::internalPrint(NodePrinter& printer) const
 
 namespace
 {
-	constexpr unsigned MAX_GROUPING_SETS = 4096;
-	constexpr FB_SIZE_T MAX_GROUPING_ARGS = 63;
-
 	ValueExprNode* effectiveGroupingItem(ValueExprNode* node)
 	{
 		if (auto aliasNode = nodeAs<DsqlAliasNode>(node))

@@ -243,6 +243,8 @@ inline constexpr size_t DEFAULT_BINARY_LENGTH = 1;
 inline constexpr size_t MAX_ARRAY_DIMENSIONS = 16;
 
 inline constexpr size_t MAX_SORT_ITEMS = 255; // ORDER BY f1,...,f255
+inline constexpr size_t MAX_GROUPING_SETS = 4096;
+inline constexpr size_t MAX_GROUPING_ARGS = 63; // bits in a positive BIGINT
 
 inline constexpr size_t MAX_DB_PER_TRANS = 256; // A multi-db txn can span up to 256 dbs
 

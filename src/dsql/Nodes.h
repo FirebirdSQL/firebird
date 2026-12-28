@@ -1178,6 +1178,11 @@ public:
 
 	virtual void makeSortDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc);
 
+	virtual bool isWindowOnly() const
+	{
+		return false;
+	}
+
 	virtual bool isVariadicArgs() const
 	{
 		return false;
@@ -1252,6 +1257,11 @@ public:
 	explicit WinFuncNode(MemoryPool& pool, const AggInfo& aAggInfo, ValueExprNode* aArg = NULL);
 
 public:
+	bool isWindowOnly() const override
+	{
+		return true;
+	}
+
 	virtual void aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 	{
 	}

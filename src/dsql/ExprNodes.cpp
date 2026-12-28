@@ -8036,31 +8036,51 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 
 	PAR_desc(tdbb, csb, &node->litDesc);
 
+	auto& reader = csb->csb_blr_reader;
 	USHORT l = node->litDesc.dsc_length;
-	USHORT dataLen = l;
+
+	// Zoned values omit padding in BLR. Numeric strings carry their own length.
+	switch (node->litDesc.dsc_dtype)
+	{
+		case dtype_sql_time_tz:
+			l = 6;
+			break;
+		case dtype_timestamp_tz:
+			l = 10;
+			break;
+		case dtype_double:
+		case dtype_dec128:
+		case dtype_int128:
+			l = reader.getWord();
+			break;
+	}
+
+	// Check before reading the literal. At least the next BLR verb (possibly
+	// blr_eoc) must remain after the payload.
+	if (l >= reader.getLength() - reader.getOffset())
+		(Arg::Gds(isc_invalid_blr) << Arg::Num(reader.getOffset())).raise();
+
+	USHORT dataLen = node->litDesc.dsc_length;
 	if (dataLen < sizeof(Decimal128))
 		dataLen = sizeof(Decimal128);	// we anyway have min.allocation size == 16
 	UCHAR* p = FB_NEW_POOL(csb->csb_pool) UCHAR[dataLen];
 	node->litDesc.dsc_address = p;
 	node->litDesc.dsc_flags = 0;
-	const UCHAR* q = csb->csb_blr_reader.getPos();
+	const UCHAR* q = reader.getPos();
 
 	switch (node->litDesc.dsc_dtype)
 	{
 		case dtype_short:
-			l = 2;
 			*(SSHORT*) p = (SSHORT) gds__vax_integer(q, l);
 			break;
 
 		case dtype_long:
 		case dtype_sql_date:
 		case dtype_sql_time:
-			l = 4;
 			*(SLONG*) p = gds__vax_integer(q, l);
 			break;
 
 		case dtype_sql_time_tz:
-			l = 6;
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
@@ -8069,7 +8089,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			break;
 
 		case dtype_timestamp:
-			l = 8;
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
@@ -8077,7 +8096,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			break;
 
 		case dtype_timestamp_tz:
-			l = 10;
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
@@ -8089,7 +8107,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			break;
 
 		case dtype_int64:
-			l = sizeof(SINT64);
 			*(SINT64*) p = isc_portable_integer(q, l);
 			break;
 
@@ -8100,13 +8117,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			// The double literal could potentially be used for any numeric literal - the value is
 			// passed as if it were a text string. Convert the numeric string to its binary value
 			// (int64, long or double as appropriate).
-
-			l = csb->csb_blr_reader.getWord();
-			q = csb->csb_blr_reader.getPos();
-
-			unsigned int offset = csb->csb_blr_reader.getOffset();
-			if (offset + l > csb->csb_blr_reader.getLength())
-				(Arg::Gds(isc_invalid_blr) << Arg::Num(offset)).raise();
 
 			SSHORT scale = 0;
 			UCHAR dtype = CVT_get_numeric(q, l, &scale, p);
@@ -8139,7 +8149,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			break;
 
 		case dtype_boolean:
-			l = 1;
 			*p = *q;
 			break;
 
@@ -8147,7 +8156,7 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			fb_assert(FALSE);
 	}
 
-	csb->csb_blr_reader.seekForward(l);
+	reader.seekForward(l);
 
 	return node;
 }
