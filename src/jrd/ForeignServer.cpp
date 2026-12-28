@@ -236,7 +236,7 @@ ForeignTableConnection* ForeignTableProvider::createForeignConnection(thread_db*
 	// If there is mapping for user and foreign server,
 	// get a map of the connection parameters.
 	Mapping mapping(Mapping::MAP_NO_FLAGS, NULL);
-	GenericMap<MetaStringOptionPair>* foreignMap;
+	GenericMap<MetaStringOptionPair>* foreignMap = nullptr;
 	mapping.getForeignUserMap(attachment, currentUser, fServer, foreignMap);
 
 	// If there was no mapping for user and server,
