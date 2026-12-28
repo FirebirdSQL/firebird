@@ -3019,6 +3019,7 @@ static bool find_depend_in_dfw(thread_db*	tdbb,
 
 	switch (dep_type)
 	{
+	case obj_relation:
 	case obj_view:
 		dfw_type = dfw_delete_relation;
 		break;

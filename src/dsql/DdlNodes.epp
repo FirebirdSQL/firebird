@@ -12554,7 +12554,12 @@ void DropRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch
 		// if this is a view (or even if we don't know), delete dependency lists
 
 		if (relPerm->isView() || !relPerm->isReady(tdbb))
-			MET_delete_dependencies(tdbb, name, obj_view);
+		{
+			MET_delete_dependencies(tdbb, name, relPerm->isView() ? obj_view : obj_relation);
+
+			if (!relPerm->isView())
+				MET_delete_dependencies(tdbb, name, obj_view);
+		}
 
 		// Now that the data, pointer, and index pages are gone,
 		// get rid of the relation itself
