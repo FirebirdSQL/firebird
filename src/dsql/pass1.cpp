@@ -3666,7 +3666,6 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		pass1_make_grouping_window_select_list(dsqlScratch, pool, inputRse->dsqlSelectList) :
 		pass1_copy_grouping_select_list(pool, inputRse->dsqlSelectList);
 	const bool selectListExpands = pass1_select_list_has_asterisk(branchSelectList);
-	const FB_SIZE_T visibleSelectItems = branchSelectList ? branchSelectList->items.getCount() : 0;
 
 	if (hasWindow)
 	{
@@ -3674,12 +3673,23 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 			inputRse->dsqlSelectList);
 		pass1_append_grouping_window_dependencies(dsqlScratch, pool, branchSelectList,
 			inputRse->dsqlNamedWindows);
-		pass1_append_grouping_window_order_dependencies(dsqlScratch, pool, branchSelectList, order);
 	}
 
-	ValueListNode* unionOrder = hasWindow ? NULL :
-		pass1_make_grouping_union_order(dsqlScratch, pool, order, branchSelectList,
+	// Window dependencies belong to the projection. Only items appended for the
+	// final ORDER BY should be diagnosed as part of that clause.
+	const FB_SIZE_T visibleSelectItems = branchSelectList ? branchSelectList->items.getCount() : 0;
+	ValueListNode* unionOrder = nullptr;
+
+	if (hasWindow)
+		pass1_append_grouping_window_order_dependencies(dsqlScratch, pool, branchSelectList, order);
+	else
+	{
+		unionOrder = pass1_make_grouping_union_order(dsqlScratch, pool, order, branchSelectList,
 			visibleSelectItems, selectListExpands);
+	}
+
+	const bool hasHiddenOrderItems =
+		branchSelectList && branchSelectList->items.getCount() > visibleSelectItems;
 
 	UnionSourceNode* unionNode = FB_NEW_POOL(pool) UnionSourceNode(pool);
 	unionNode->dsqlAll = true;
@@ -3705,6 +3715,7 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 		branch->dsqlGroupingSet = &set.dimensions;
 		branch->dsqlGroupingSelectList = inputRse->dsqlSelectList;
 		branch->dsqlGroupingOrder = (!hasWindow && selectListExpands) ? order : NULL;
+		branch->dsqlVisibleSelectItems = hasHiddenOrderItems ? visibleSelectItems : 0;
 		branch->dsqlHaving = inputRse->dsqlHaving;
 		branch->dsqlNamedWindows = hasWindow ? NULL : inputRse->dsqlNamedWindows;
 		branch->rse_plan = inputRse->rse_plan;
@@ -3715,12 +3726,6 @@ static RseNode* pass1_lower_grouping_sets(DsqlCompilerScratch* dsqlScratch, RseN
 
 	RseNode* unionRse = pass1_union(dsqlScratch, unionNode, unionOrder, hasWindow ? NULL : unionRows, updateLock,
 		skipLocked, flags);
-
-	if (!hasWindow && branchSelectList && !selectListExpands)
-	{
-		unionRse->dsqlSelectList = pass1_trim_grouping_select_list(pool, unionRse->dsqlSelectList,
-			visibleSelectItems);
-	}
 
 	if (hasWindow)
 	{
@@ -4210,6 +4215,13 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		pass1_append_grouping_order_select_items(dsqlScratch, pool, selectList,
 			inputRse->dsqlGroupingOrder);
 	}
+	else if (inputRse->dsqlVisibleSelectItems)
+	{
+		// The trailing ORDER BY items were added before expanding any asterisks.
+		const FB_SIZE_T hiddenItems =
+			inputRse->dsqlSelectList->items.getCount() - inputRse->dsqlVisibleSelectItems;
+		visibleSelectItems = selectList->items.getCount() - hiddenItems;
+	}
 
 	if (inputRse->dsqlGroupingSpec)
 		dsqlScratch->activeGroupingSelectList = groupingSelectList;
@@ -4394,19 +4406,17 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		// AB: Check for invalid constructions inside selected-items list
 		ValueListNode* valueList = parentRse->dsqlSelectList;
 
-		{ // scope block
-			NestConst<ValueExprNode>* ptr = valueList->items.begin();
-			for (const NestConst<ValueExprNode>* const end = valueList->items.end(); ptr != end; ++ptr)
+		for (FB_SIZE_T i = 0; i < valueList->items.getCount(); ++i)
+		{
+			if (InvalidReferenceFinder::find(dsqlScratch, parent_context, aggregate->dsqlGroup,
+					valueList->items[i]))
 			{
-				if (InvalidReferenceFinder::find(dsqlScratch, parent_context, aggregate->dsqlGroup, *ptr))
-				{
-					// Invalid expression in the select list
-					// (not contained in either an aggregate or the GROUP BY clause)
-					ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-							  Arg::Gds(isc_dsql_agg_column_err) << Arg::Str("select list"));
-				}
+				const bool orderItem = visibleSelectItems && i >= visibleSelectItems;
+				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+						  Arg::Gds(isc_dsql_agg_column_err) <<
+						  Arg::Str(orderItem ? "ORDER BY clause" : "select list"));
 			}
-		} // end scope block
+		}
 
 		// Reset context of order items to point to the parent stream
 
@@ -5022,9 +5032,9 @@ static RseNode* pass1_union(DsqlCompilerScratch* dsqlScratch, UnionSourceNode* i
 	if (skipLocked)
 		unionRse->flags |= RseNode::FLAG_SKIP_LOCKED;
 
-	if (visibleSelectItems && visibleSelectItems < unionRse->dsqlSelectList->items.getCount())
-		unionRse->dsqlSelectList = pass1_trim_grouping_select_list(pool,
-			unionRse->dsqlSelectList, visibleSelectItems);
+	// With windows the outer query still needs the sort expressions.
+	if (orderList && visibleSelectItems && visibleSelectItems < union_items->items.getCount())
+		unionRse->dsqlSelectList = pass1_trim_grouping_select_list(pool, union_items, visibleSelectItems);
 
 	unionRse->dsqlFlags = flags;
 
