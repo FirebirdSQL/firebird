@@ -1316,7 +1316,8 @@ namespace
 
 		const auto flag = nodeAs<ParameterNode>(to->argFlag);
 
-		if (!flag || flag->message != to->message || to->getParamRequest(request) != request)
+		if (!flag || flag->message != to->message || to->getParamRequest(request) != request ||
+			flag->getParamRequest(request) != request)
 			return nullptr;
 
 		const auto relation = request->req_rpb[from->fieldStream].rpb_relation;
@@ -1493,7 +1494,7 @@ CompoundStmtNode* CompoundStmtNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 	for (NestConst<StmtNode>* i = statements.begin(); i != statements.end(); ++i)
 		doPass2(tdbb, csb, i->getAddress(), this);
 
-	onlyAssignments = true;
+	onlyAssignments = statements.hasData();
 
 	for (NestConst<StmtNode>* i = statements.begin(); i != statements.end(); ++i)
 	{
