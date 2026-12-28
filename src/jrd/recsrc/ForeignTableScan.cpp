@@ -497,7 +497,9 @@ void ForeignTableScan::decomposeBoolean(thread_db* tdbb, string& conjunctSql, Ar
 {
 	if (const auto notNode = nodeAs<NotBoolNode>(boolean))
 	{
-		decomposeBoolean(tdbb, conjunctSql, params, notNode->arg, true);
+		appendFilterValue("not (", conjunctSql);
+		decomposeBoolean(tdbb, conjunctSql, params, notNode->arg, false);
+		appendFilterValue(")", conjunctSql);
 	}
 	else if (const auto binaryNode = nodeAs<BinaryBoolNode>(boolean))
 	{
