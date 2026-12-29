@@ -175,6 +175,7 @@ namespace Jrd
 		static const ULONG irsb_joined = 4;
 		static const ULONG irsb_mustread = 8;
 		static const ULONG irsb_singular_processed = 16;
+		static const ULONG irsb_inner_empty = 32;
 
 		RecordSource(CompilerScratch* csb);
 
