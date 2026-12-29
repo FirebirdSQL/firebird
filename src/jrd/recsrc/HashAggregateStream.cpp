@@ -12,6 +12,7 @@
  */
 
 #include "firebird.h"
+#include <bit>
 #include "../common/classes/Hash.h"
 #include "../jrd/jrd.h"
 #include "../dsql/AggNodes.h"
@@ -132,33 +133,28 @@ bool HashAggregateStream::equalKeys(thread_db* tdbb, const Record& row, const UC
 	return true;
 }
 
-// A partition can be emptied independently. Its next run may contain the
-// same keys again. The existing sort and merge combine all such runs before
-// any group is returned. Only serialized states reach RecordBuffer/TempSpace.
+// All partitions draw entries from the same pool. A full table can release
+// one partition without moving live states or rereading the input. The sort
+// and merge combine partials for keys that recur after a flush.
 class HashAggregateStream::Table
 {
 	static constexpr unsigned PARTITIONS = 16;
-	static constexpr unsigned BUCKETS = 1021;
-
-	struct Partition
-	{
-		USHORT heads[BUCKETS];		// one-based indexes within the partition
-		unsigned count;
-	};
+	static constexpr unsigned BLOCK_SIZE = sizeof(USHORT) * 8;	// One bit per slot.
 
 	struct Entry
 	{
 		unsigned hash;
-		USHORT next;
+		unsigned next;	// One-based index in a bucket chain or the free list.
 	};
 
-	struct Slot
+	struct Block
 	{
-		Entry entries[PARTITIONS];
+		Entry entries[BLOCK_SIZE];
+		USHORT used[PARTITIONS] = {};
 		UCHAR* keys = nullptr;
 		AggregateState* states = nullptr;
 
-		~Slot()
+		~Block()
 		{
 			delete[] states;
 			delete[] keys;
@@ -166,43 +162,53 @@ class HashAggregateStream::Table
 	};
 
 public:
-	// Include the slot directory (up to twice its used length while growing).
-	static FB_UINT64 slotSize(unsigned keyLength, unsigned aggregates)
+	// Use the same layout for costing and reservations. Include room for
+	// the block directory to double, and keep the bucket heads small when
+	// only a few groups fit. Blocks themselves are allocated on demand.
+	struct Layout
 	{
-		return sizeof(Slot) + 2 * sizeof(Slot*) + PARTITIONS *
-			(FB_ALIGN(keyLength, FB_ALIGNMENT) + sizeof(AggregateState) * aggregates);
-	}
+		Layout(unsigned budget, unsigned keyLength, unsigned aggregates)
+		{
+			blockSize = sizeof(Block) + 2 * sizeof(Block*) + BLOCK_SIZE *
+				(FB_ALIGN(keyLength, FB_ALIGNMENT) + sizeof(AggregateState) * aggregates);
 
-	static unsigned capacityFor(unsigned budget, unsigned keyLength, unsigned aggregates)
-	{
-		const auto fixed = PARTITIONS * sizeof(Partition);
-		if (budget <= fixed)
-			return 0;
+			// Aim for one bucket per group up to the directory limit.
+			const auto n = budget / (blockSize + PARTITIONS * sizeof(unsigned));
+			buckets = static_cast<unsigned>(MAX(1u, MIN(n, 1021u)));
+			const auto fixed = headSize();
+			if (budget > fixed)
+				capacity = static_cast<unsigned>((budget - fixed) / blockSize) * BLOCK_SIZE;
+		}
 
-		const auto count = (budget - fixed) / slotSize(keyLength, aggregates);
-		return PARTITIONS * static_cast<unsigned>(MIN(count, MAX_USHORT));
-	}
+		unsigned headSize() const
+		{
+			return PARTITIONS * buckets * sizeof(unsigned);
+		}
+
+		FB_UINT64 blockSize;
+		unsigned buckets;
+		unsigned capacity = 0;
+	};
 
 	Table(thread_db* tdbb, RecordBuffer* buffer, const MapNode& map, unsigned budget)
 		: pool(*tdbb->getDefaultPool()), dbb(tdbb->getDatabase()),
-		  limit(budget), output(buffer), sources(map.sourceList),
-		  aggregates(sources.getCount()),
+		  output(buffer), sources(map.sourceList), aggregates(sources.getCount()),
 		  keyLength(output->getTempRecord()->getLength() - aggregates * sizeof(AggregateState::Partial)),
-		  stride(FB_ALIGN(keyLength, FB_ALIGNMENT)), slots(pool)
+		  stride(FB_ALIGN(keyLength, FB_ALIGNMENT)), layout(budget, keyLength, aggregates), blocks(pool)
 	{}
 
 	~Table()
 	{
-		for (unsigned i = 0; i < capacity; ++i)
-			delete slots[i];
-		delete[] partitions;
+		for (auto block : blocks)
+			delete block;
+		delete[] heads;
 		if (reserved)
 			dbb->decTempCacheUsage(reserved);
 	}
 
 	void add(thread_db* tdbb, Request* request, Record& row, unsigned hash)
 	{
-		if (!capacity && !grow())
+		if (!heads && !grow())
 		{
 			// No cache available, even for the smallest table. Pass one
 			// partial per row without reopening the input or reevaluating it.
@@ -218,72 +224,118 @@ public:
 			return;
 		}
 
-		const unsigned id = hash % PARTITIONS;
-		auto& part = partitions[id];
-		auto& head = part.heads[(hash / PARTITIONS) % BUCKETS];
-		unsigned slot = head;
-		while (slot)
-		{
-			const auto current = slots[slot - 1];
-			const auto& entry = current->entries[id];
-			if (entry.hash == hash && equalKeys(tdbb, row, current->keys + id * stride))
-				break;
-			slot = entry.next;
-		}
-
-		if (!slot)
-		{
-			if (part.count == capacity && !grow())
-				flush(tdbb, id);
-
-			slot = ++part.count;
-			const auto current = slots[slot - 1];
-			current->entries[id] = {hash, head};
-			head = static_cast<USHORT>(slot);
-			memcpy(current->keys + id * stride, row.getData(), keyLength);
-			for (unsigned i = 0; i < aggregates; ++i)
-				init(current->states[id * aggregates + i], i);
-		}
-
-		const auto states = slots[slot - 1]->states;
+		const auto [block, pos] = findOrCreate(tdbb, row, hash);
 		for (unsigned i = 0; i < aggregates; ++i)
-			states[id * aggregates + i].pass(tdbb, request);
+			block->states[pos * aggregates + i].pass(tdbb, request);
 	}
 
 	void finish(thread_db* tdbb)
 	{
-		if (capacity)
+		// No more insertions. Read the remaining groups in physical order.
+		unsigned base = 0;
+		for (auto block : blocks)
 		{
-			for (unsigned i = 0; i < PARTITIONS; ++i)
-				flush(tdbb, i);
+			if ((base & 1023) == 0)
+				JRD_reschedule(tdbb);
+			base += BLOCK_SIZE;
+
+			unsigned used = 0;
+			for (const auto mask : block->used)
+				used |= mask;
+			while (used)
+			{
+				store(tdbb, block, std::countr_zero(used));
+				used &= used - 1;
+			}
 		}
 	}
 
 private:
-	// Grow all partitions by one slot at a time. Small inputs and repeated
-	// correlated opens should not pay for thousands of unused states.
+	struct Location
+	{
+		Block* block;
+		unsigned pos;
+	};
+
+	Location locate(unsigned slot) const
+	{
+		fb_assert(slot && slot <= blocks.getCount() * BLOCK_SIZE);
+		--slot;
+		return {blocks[slot / BLOCK_SIZE], slot % BLOCK_SIZE};
+	}
+
+	Location findOrCreate(thread_db* tdbb, const Record& row, unsigned hash)
+	{
+		const unsigned id = hash % PARTITIONS;
+		auto& head = heads[id * layout.buckets + (hash / PARTITIONS) % layout.buckets];
+		for (unsigned slot = head; slot;)
+		{
+			const auto [block, pos] = locate(slot);
+			const auto& entry = block->entries[pos];
+			if (entry.hash == hash && equalKeys(tdbb, row, block->keys + pos * stride))
+				return {block, pos};
+			slot = entry.next;
+		}
+
+		if (!freeSlot && !grow())
+		{
+			// Reclaim at least one partition's average share, even if
+			// the incoming key belongs to a nearly empty partition.
+			unsigned victim = id;
+			for (unsigned i = 0; i < PARTITIONS; ++i)
+			{
+				if (counts[i] > counts[victim])
+					victim = i;
+			}
+			flush(tdbb, victim);
+		}
+
+		fb_assert(freeSlot);
+		const unsigned slot = freeSlot;
+		const auto [block, pos] = locate(slot);
+		auto& entry = block->entries[pos];
+		freeSlot = entry.next;
+		entry = {hash, head};
+		head = slot;
+		++counts[id];
+		block->used[id] |= static_cast<USHORT>(1u << pos);
+		memcpy(block->keys + pos * stride, row.getData(), keyLength);
+		for (unsigned i = 0; i < aggregates; ++i)
+			init(block->states[pos * aggregates + i], i);
+
+		return {block, pos};
+	}
+
 	bool grow()
 	{
-		if (capacity == MAX_USHORT || full)
+		fb_assert(!freeSlot);
+		const unsigned base = static_cast<unsigned>(blocks.getCount()) * BLOCK_SIZE;
+		if (base >= layout.capacity)
 			return false;
 
-		const auto size = slotSize(keyLength, aggregates) + (capacity ? 0 : PARTITIONS * sizeof(Partition));
-		if (reserved + size > limit || !dbb->incTempCacheUsage(static_cast<FB_SIZE_T>(size)))
+		const auto size = static_cast<FB_SIZE_T>(layout.blockSize) + (heads ? 0 : layout.headSize());
+		if (!dbb->incTempCacheUsage(size))
 		{
-			full = true;
+			layout.capacity = base;
 			return false;
 		}
 
-		reserved += static_cast<FB_SIZE_T>(size);
-		if (!capacity)
-			partitions = FB_NEW_POOL(pool) Partition[PARTITIONS]();
+		reserved += size;
+		if (!heads)
+			heads = FB_NEW_POOL(pool) unsigned[PARTITIONS * layout.buckets]();
 
-		slots.add(nullptr);
-		auto slot = FB_NEW_POOL(pool) Slot();
-		slots[capacity++] = slot;
-		slot->keys = FB_NEW_POOL(pool) UCHAR[PARTITIONS * stride];
+		blocks.add(nullptr);
+		auto block = FB_NEW_POOL(pool) Block();
+		blocks.back() = block;
+		block->keys = FB_NEW_POOL(pool) UCHAR[BLOCK_SIZE * stride];
 		if (aggregates)
-			slot->states = FB_NEW_POOL(pool) AggregateState[PARTITIONS * aggregates];
+			block->states = FB_NEW_POOL(pool) AggregateState[BLOCK_SIZE * aggregates];
+
+		// Hand out consecutive slots in key and state storage order.
+		for (unsigned i = 0; i < BLOCK_SIZE - 1; ++i)
+			block->entries[i].next = base + i + 2;
+		block->entries[BLOCK_SIZE - 1].next = 0;
+		freeSlot = base + 1;
 		return true;
 	}
 
@@ -293,40 +345,59 @@ private:
 		fb_assert(initialized);
 	}
 
+	void store(thread_db* tdbb, Block* block, unsigned pos)
+	{
+		auto row = output->getTempRecord();
+		memcpy(row->getData(), block->keys + pos * stride, keyLength);
+		for (unsigned i = 0; i < aggregates; ++i)
+		{
+			auto& state = block->states[pos * aggregates + i];
+			state.storePartial(row->getData() + keyLength + i * sizeof(AggregateState::Partial));
+			state.finish();
+		}
+		output->store(tdbb, row);
+	}
+
 	void flush(thread_db* tdbb, unsigned id)
 	{
-		JRD_reschedule(tdbb);
-		auto& part = partitions[id];
-		auto row = output->getTempRecord();
-		for (unsigned j = 0; j < part.count; ++j)
+		// The largest partition owns at least an average share of the
+		// slots. Scan one mask per block, independent of the bucket order.
+		unsigned base = 0;
+		for (auto block : blocks)
 		{
-			const auto current = slots[j];
-			memcpy(row->getData(), current->keys + id * stride, keyLength);
-			for (unsigned i = 0; i < aggregates; ++i)
-			{
-				auto& state = current->states[id * aggregates + i];
-				state.storePartial(row->getData() + keyLength + i * sizeof(AggregateState::Partial));
-				state.finish();
-			}
-			output->store(tdbb, row);
-		}
+			if ((base & 1023) == 0)
+				JRD_reschedule(tdbb);
 
-		part = {};
+			unsigned used = block->used[id];
+			while (used)
+			{
+				const unsigned pos = std::countr_zero(used);
+				store(tdbb, block, pos);
+				block->entries[pos].next = freeSlot;
+				freeSlot = base + pos + 1;
+				used &= used - 1;
+				--counts[id];
+			}
+			block->used[id] = 0;
+			base += BLOCK_SIZE;
+		}
+		fb_assert(!counts[id]);
+		memset(heads + id * layout.buckets, 0, layout.buckets * sizeof(unsigned));
 	}
 
 	MemoryPool& pool;
 	Database* const dbb;
-	const FB_SIZE_T limit;
 	RecordBuffer* const output;
 	const NestValueArray& sources;
 	const unsigned aggregates;
 	const unsigned keyLength;
 	const unsigned stride;
+	Layout layout;
 	FB_SIZE_T reserved = 0;
-	unsigned capacity = 0;
-	Partition* partitions = nullptr;
-	Array<Slot*> slots;
-	bool full = false;
+	unsigned counts[PARTITIONS] = {};
+	unsigned freeSlot = 0;
+	unsigned* heads = nullptr;
+	Array<Block*> blocks;
 };
 
 unsigned HashAggregateStream::getBudget(FB_UINT64 cache)
@@ -338,7 +409,7 @@ unsigned HashAggregateStream::getBudget(FB_UINT64 cache)
 
 unsigned HashAggregateStream::getCapacity(unsigned budget, unsigned keyLength, unsigned aggregates)
 {
-	return Table::capacityFor(budget, keyLength, aggregates);
+	return Table::Layout(budget, keyLength, aggregates).capacity;
 }
 
 void HashAggregateStream::build(thread_db* tdbb, Request* request, RecordBuffer* buffer) const

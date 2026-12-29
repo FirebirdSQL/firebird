@@ -1570,6 +1570,31 @@ BOOST_AUTO_TEST_CASE(GroupingPlanCosts)
 	BOOST_CHECK(!graph.estimate(100000, false).useHash());
 }
 
+BOOST_AUTO_TEST_CASE(HashGroupingCapacity)
+{
+	// A small table must not pay for the maximum bucket directory.
+	const auto capacity = [](unsigned budget)
+	{
+		return HashAggregateStream::getCapacity(budget, 16, 2);
+	};
+	BOOST_CHECK_EQUAL(capacity(1), 0u);
+	BOOST_CHECK_GT(capacity(32 * 1024), 0u);
+
+	// Raising the budget must never lose slots as the directory grows.
+	unsigned previous = 0;
+	for (unsigned budget = 0; budget <= 4 * 1024 * 1024; budget += 1024)
+	{
+		const auto groups = capacity(budget);
+		BOOST_REQUIRE(groups >= previous);
+		BOOST_REQUIRE(groups * (16 + 2 * sizeof(AggregateState)) <= budget);
+		previous = groups;
+	}
+
+	// A single partition may now address more than 65535 entries.
+	const auto large = HashAggregateStream::getBudget(128 * 1024 * 1024);
+	BOOST_CHECK_GT(HashAggregateStream::getCapacity(large, 16, 1), MAX_USHORT);
+}
+
 BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
 {
 	const auto blr = aggregate(rollup);
