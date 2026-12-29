@@ -625,6 +625,7 @@ private:
 
 public:
 	NestConst<ValueListNode> dsqlGroup;
+	NestConst<GroupingSpec> dsqlGroupingSets;
 	NestConst<RseNode> dsqlRse;
 	NestConst<SortNode> group;
 	NestConst<MapNode> map;

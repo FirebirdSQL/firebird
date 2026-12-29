@@ -43,6 +43,7 @@ class DeclareCursorNode;
 class DeclareLocalTableNode;
 class DeclareVariableNode;
 class GroupingNode;
+class GroupingSpec;
 class ParameterClause;
 class RseNode;
 class SelectExprNode;
@@ -85,6 +86,8 @@ public:
 	static const unsigned FLAG_BULK_INSERT			= 0x100000;
 	static const unsigned FLAG_POSITIONAL_PARAMS	= 0x200000;
 	static const unsigned FLAG_NAMED_PARAMS			= 0x400000;
+	// Opt in per compiler scratch for BLR tests until native execution is available.
+	static const unsigned FLAG_NATIVE_GROUPING_SETS	= 0x800000;
 
 	static const unsigned MAX_NESTING = 512;
 
@@ -354,6 +357,7 @@ public:
 	USHORT inOrderByClause = 0;				// processing "order by clause"
 	USHORT inAggregateFunction = 0;			// processing aggregate function arguments
 	ValueListNode* activeGroupingKeys = nullptr;	// resolved dimensions of the current grouping branch
+	GroupingSpec* activeGroupingSpec = nullptr;	// bound once for all native grouping sets
 	const Firebird::SortedArray<unsigned>* activeGroupingSet = nullptr;
 	ValueListNode* activeGroupingSelectList = nullptr;
 	USHORT activeGroupingScopeLevel = 0;

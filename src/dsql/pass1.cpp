@@ -1577,6 +1577,35 @@ void PASS1_expand_select_node(DsqlCompilerScratch* dsqlScratch, ExprNode* node, 
 }
 
 
+// A select item used as a native grouping key is bound at the first reference
+// by position or alias. Recompiling a scalar subquery here would allocate new
+// contexts and prevent it from matching the key during field remapping.
+static ValueExprNode* pass1_select_item(DsqlCompilerScratch* dsqlScratch, NestConst<ValueExprNode>& item)
+{
+	const auto spec = dsqlScratch->activeGroupingSpec;
+	if (spec)
+	{
+		if (const auto bound = spec->boundSelectItems.get(item))
+		{
+			// Remapping changes the alias wrapper in place. Share only its value.
+			if (auto alias = nodeAs<DsqlAliasNode>(*bound))
+			{
+				auto& pool = dsqlScratch->getPool();
+				return FB_NEW_POOL(pool) DsqlAliasNode(pool, alias->name, alias->value);
+			}
+
+			return *bound;
+		}
+	}
+
+	auto value = Node::doDsqlPass(dsqlScratch, item, false);
+	if (spec && dsqlScratch->inGroupByClause)
+		spec->boundSelectItems.put(item, value);
+
+	return value;
+}
+
+
 /**
 
 	PASS1_group_by_list
@@ -1641,7 +1670,7 @@ ValueListNode* PASS1_group_by_list(DsqlCompilerScratch* dsqlScratch, ValueListNo
 						  Arg::Gds(isc_dsql_column_pos_err) << Arg::Str("GROUP BY"));
 			}
 
-			frnode = Node::doDsqlPass(dsqlScratch, selectList->items[position - 1], false);
+			frnode = pass1_select_item(dsqlScratch, selectList->items[position - 1]);
 		}
 		else
 			frnode = Node::doDsqlPass(dsqlScratch, *ptr, false);
@@ -1721,7 +1750,7 @@ ValueExprNode* PASS1_lookup_alias(DsqlCompilerScratch* dsqlScratch, const MetaNa
 		if (matchingNode)
 		{
 			if (process)
-				matchingNode = Node::doDsqlPass(dsqlScratch, matchingNode, false);
+				matchingNode = pass1_select_item(dsqlScratch, matchingNode);
 
 			if (returnNode)
 			{
@@ -1973,16 +2002,19 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	fb_assert(inputRse);
 
 	ValueListNode* group = nullptr;
+	bool nativeGrouping = false;
 	if (inputRse->dsqlGroup)
 	{
 		group = GroupingSets::getSimpleGroup(pool, inputRse->dsqlGroup);
-		if (!group)
+		nativeGrouping = !group && (dsqlScratch->flags & DsqlCompilerScratch::FLAG_NATIVE_GROUPING_SETS);
+		if (!group && !nativeGrouping)
 			return GroupingSets::lower(dsqlScratch, inputRse, order, rows, updateLock, skipLocked, flags);
 	}
 	else if (inputRse->dsqlGroupingSpec)
 		group = inputRse->dsqlGroupingSpec->keys;
 
 	AutoSetRestore<ValueListNode*> autoGroupingKeys(&dsqlScratch->activeGroupingKeys, nullptr);
+	AutoSetRestore<GroupingSpec*> autoGroupingSpec(&dsqlScratch->activeGroupingSpec, nullptr);
 	AutoSetRestore<const SortedArray<unsigned>*> autoGroupingSet(&dsqlScratch->activeGroupingSet,
 		inputRse->dsqlGroupingSet);
 	AutoSetRestore<ValueListNode*> autoGroupingSelectList(&dsqlScratch->activeGroupingSelectList,
@@ -2065,6 +2097,14 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	ValueListNode* selectList = inputRse->dsqlGroupingSpec ?
 		GroupingSets::expandSelectList(dsqlScratch, inputRse, rse->dsqlStreams, visibleSelectItems) :
 		PASS1_expand_select_list(dsqlScratch, inputRse->dsqlSelectList, rse->dsqlStreams);
+
+	if (nativeGrouping)
+	{
+		auto spec = GroupingSets::bind(dsqlScratch, inputRse->dsqlGroup, selectList);
+		dsqlScratch->activeGroupingSpec = spec;
+		dsqlScratch->activeGroupingSelectList = selectList;
+		dsqlScratch->activeGroupingKeys = group = spec->keys;
+	}
 
 	if ((flags & RecordSourceNode::DFLAG_VALUE) &&
 		(!selectList || (visibleSelectItems ? visibleSelectItems : selectList->items.getCount()) > 1))
@@ -2180,7 +2220,12 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	// Process GROUP BY clause, if any
 	if (group)
 	{
-		if (const auto set = inputRse->dsqlGroupingSet)
+		if (nativeGrouping)
+		{
+			aggregate->dsqlGroupingSets = dsqlScratch->activeGroupingSpec;
+			aggregate->dsqlGroup = group;
+		}
+		else if (const auto set = inputRse->dsqlGroupingSet)
 		{
 			aggregate->dsqlGroup = FB_NEW_POOL(pool) ValueListNode(pool, 0u);
 			for (auto i = set->begin(); i != set->end(); ++i)
@@ -2479,7 +2524,7 @@ ValueListNode* PASS1_sel_list(DsqlCompilerScratch* dsqlScratch, ValueListNode* i
 	NestConst<ValueExprNode>* ptr = input->items.begin();
 	for (const NestConst<ValueExprNode>* const end = input->items.end(); ptr != end; ++ptr)
 	{
-		ValueExprNode* value = Node::doDsqlPass(dsqlScratch, *ptr, false);
+		ValueExprNode* value = pass1_select_item(dsqlScratch, *ptr);
 
 		if (auto groupingNode = nodeAs<GroupingNode>(*ptr))
 		{
@@ -2584,7 +2629,7 @@ ValueListNode* PASS1_sort(DsqlCompilerScratch* dsqlScratch, ValueListNode* input
 			}
 
 			// substitute ordinal with appropriate field
-			orderValue = Node::doDsqlPass(dsqlScratch, selectList->items[position - 1], false);
+			orderValue = pass1_select_item(dsqlScratch, selectList->items[position - 1]);
 		}
 		else
 			orderValue = Node::doDsqlPass(dsqlScratch, orderValue, false);

@@ -1,5 +1,11 @@
 #include "firebird.h"
 #include "boost/test/unit_test.hpp"
+#include "../dsql/AggNodes.h"
+#include "../dsql/DsqlCompilerScratch.h"
+#include "../dsql/ExprNodes.h"
+#include "../dsql/GroupingSets.h"
+#include "../dsql/make_proto.h"
+#include "../dsql/pass1_proto.h"
 #include "../jrd/RecordSourceNodes.h"
 #include "../jrd/par_proto.h"
 #include "../yvalve/gds_proto.h"
@@ -73,6 +79,71 @@ struct GroupingSetsParser
 			return ex.value()[1];
 		}
 	}
+};
+
+// Compile a SELECT with a zero-stream input. This exercises the real DSQL
+// passes and aggregate generator without requiring an attached database.
+struct GroupingSetsCompiler : GroupingSetsParser
+{
+	using Type = GroupingClause::Element::Type;
+
+	GroupingSetsCompiler()
+	{
+		context->setDatabase(Database::create(nullptr, false));
+		// There is no attachment for JRD_reschedule during expression matching.
+		context->tdbb_quantum = std::numeric_limits<SLONG>::max();
+	}
+
+	~GroupingSetsCompiler()
+	{
+		Database::destroy(context->getDatabase());
+	}
+
+	ValueListNode* list(std::initializer_list<int> values)
+	{
+		auto result = FB_NEW_POOL(*pool) ValueListNode(*pool);
+		for (int value : values)
+			result->add(MAKE_const_slong(value));
+		return result;
+	}
+
+	GroupingClause* clause()
+	{
+		return FB_NEW_POOL(*pool) GroupingClause(*pool);
+	}
+
+	SelectExprNode* selectExpr(ValueListNode* projection, GroupingClause* group = nullptr)
+	{
+		auto rse = FB_NEW_POOL(*pool) RseNode(*pool);
+		rse->dsqlFrom = FB_NEW_POOL(*pool) RecSourceListNode(*pool, 0u);
+		rse->dsqlSelectList = projection;
+		rse->dsqlGroup = group;
+		auto query = FB_NEW_POOL(*pool) SelectExprNode(*pool);
+		query->querySpec = rse;
+		return query;
+	}
+
+	Bytes compile(ValueListNode* projection, GroupingClause* group, UCHAR aggContext = 0)
+	{
+		auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+		scratch->clientDialect = SQL_DIALECT_V6;
+		scratch->flags |= DsqlCompilerScratch::FLAG_NATIVE_GROUPING_SETS;
+		auto result = PASS1_rse(scratch, selectExpr(projection, group), nullptr);
+		output = result->dsqlSelectList;
+		BOOST_REQUIRE(!scratch->activeGroupingSpec);
+		BOOST_REQUIRE_EQUAL(result->dsqlStreams->items.getCount(), 1u);
+		auto source = nodeAs<AggregateSourceNode>(result->dsqlStreams->items[0]);
+		BOOST_REQUIRE(source);
+		source->genBlr(scratch);
+
+		const auto& blr = scratch->getBlrData();
+		const Bytes header = {blr_aggregate, aggContext, blr_rse, 0, blr_end};
+		BOOST_REQUIRE(blr.getCount() > header.size());
+		BOOST_REQUIRE_EQUAL_COLLECTIONS(header.begin(), header.end(), blr.begin(), blr.begin() + header.size());
+		return Bytes(blr.begin() + header.size(), blr.end());
+	}
+
+	ValueListNode* output = nullptr;
 };
 
 int printBlr(const Bytes& blr, std::string& output)
@@ -260,6 +331,189 @@ BOOST_AUTO_TEST_CASE(InvalidMaps)
 		BOOST_CHECK_EQUAL(parse(aggregate(withMap(map))), isc_invalid_blr);
 
 	Database::destroy(context->getDatabase());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_FIXTURE_TEST_SUITE(GroupingSetsCompilerSuite, GroupingSetsCompiler)
+
+BOOST_AUTO_TEST_CASE(RollupAndExplicitSets)
+{
+	// As in rollupDesc, with an additional output for c in position 5.
+	auto projection = [&]()
+	{
+		auto items = list({1, 2});
+		items->add(FB_NEW_POOL(*pool) GroupingNode(*pool, list({2})));
+		items->add(FB_NEW_POOL(*pool) GroupingNode(*pool, list({6, 1, 2}), true));
+		items->add(FB_NEW_POOL(*pool) SumAggNode(*pool, false, false, MAKE_const_slong(4)));
+		items->add(MAKE_const_slong(3));
+		return items;
+	};
+
+	auto units = clause()->addElement(Type::SIMPLE, list({1}))->addElement(Type::SIMPLE, list({2}))
+		->addElement(Type::SIMPLE, list({6}));
+	const auto body = compile(projection(), clause()->addElement(Type::ROLLUP, nullptr, units));
+	auto sets = clause()->addElement(Type::SIMPLE, list({1, 2, 6}))->addElement(Type::SIMPLE, list({1, 2}))
+		->addElement(Type::SIMPLE, list({1}))->addElement(Type::EMPTY);
+	const auto other = compile(projection(), clause()->addElement(Type::GROUPING_SETS, nullptr, sets));
+	BOOST_CHECK_EQUAL_COLLECTIONS(body.begin(), body.end(), other.begin(), other.end());
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+	const auto desc = descriptor(body);
+	BOOST_REQUIRE_EQUAL(desc->keys.getCount(), 3u);
+	for (unsigned i = 0; i < desc->keys.getCount(); ++i)
+	{
+		const auto key = nodeAs<LiteralNode>(desc->keys[i]);
+		BOOST_REQUIRE(key);
+		BOOST_CHECK_EQUAL(key->getSlong(), i + 1);
+	}
+	BOOST_REQUIRE_EQUAL(desc->keyOutputs.getCount(), 3u);
+	BOOST_CHECK_EQUAL(desc->keyOutputs[2].fieldId, 5);
+	BOOST_CHECK_EQUAL(desc->keyOutputs[2].keyId, 2);
+	BOOST_REQUIRE_EQUAL(desc->indicators.getCount(), 2u);
+	BOOST_REQUIRE_EQUAL(desc->setCount, 4);
+	const auto expected = descriptor(rollup);
+	for (unsigned i = 0; i < desc->setCount; ++i)
+	{
+		BOOST_CHECK_EQUAL(desc->indicator(i, 0), expected->indicator(i, 0));
+		BOOST_CHECK_EQUAL(desc->indicator(i, 1), expected->indicator(i, 1));
+	}
+}
+
+BOOST_AUTO_TEST_CASE(CubeAndExplicitSets)
+{
+	auto units = clause()->addElement(Type::SIMPLE, list({1}))->addElement(Type::SIMPLE, list({2}));
+	const auto body = compile(list({10, 20}), clause()->addElement(Type::CUBE, nullptr, units));
+	auto sets = clause()->addElement(Type::SIMPLE, list({1, 2}))->addElement(Type::SIMPLE, list({1}))
+		->addElement(Type::SIMPLE, list({2}))->addElement(Type::EMPTY);
+	const auto other = compile(list({10, 20}), clause()->addElement(Type::GROUPING_SETS, nullptr, sets));
+	BOOST_CHECK_EQUAL_COLLECTIONS(body.begin(), body.end(), other.begin(), other.end());
+	const auto desc = descriptor(body);
+	const Bytes masks = {3, 1, 2, 0};
+	BOOST_CHECK_EQUAL_COLLECTIONS(desc->masks.begin(), desc->masks.end(), masks.begin(), masks.end());
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+}
+
+BOOST_AUTO_TEST_CASE(BoundAliasesAndDistinct)
+{
+	// The alias and position denote one key. Only the second key can be absent.
+	for (const bool distinct : {false, true})
+	{
+		auto projection = list({});
+		projection->add(FB_NEW_POOL(*pool) DsqlAliasNode(*pool, MetaName("A"), MAKE_const_slong(10)));
+		projection->add(MAKE_const_slong(20));
+		auto alias = list({});
+		alias->add(MAKE_field_name("A"));
+		auto sets = clause()->addElement(Type::SIMPLE, list({1, 1}))->addElement(Type::SIMPLE, alias)
+			->addElement(Type::SIMPLE, list({1, 2}));
+		auto group = clause()->addElement(Type::GROUPING_SETS, nullptr, sets);
+		group->distinct = distinct;
+		const auto body = compile(projection, group);
+		const auto desc = descriptor(body);
+		BOOST_REQUIRE_EQUAL(desc->keys.getCount(), 2u);
+		BOOST_REQUIRE_EQUAL(desc->setCount, distinct ? 2 : 3);
+		BOOST_CHECK_EQUAL(desc->masks[0], 1);
+		BOOST_CHECK_EQUAL(desc->masks[desc->setCount - 1], 3);
+		auto first = nodeAs<DsqlAliasNode>(output->items[0]);
+		BOOST_REQUIRE(first && nodeIs<DsqlMapNode>(first->value));
+		BOOST_CHECK(!nodeAs<DsqlMapNode>(first->value)->setNullable);
+		BOOST_REQUIRE(nodeIs<DsqlMapNode>(output->items[1]));
+		BOOST_CHECK(nodeAs<DsqlMapNode>(output->items[1])->setNullable);
+		BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+	}
+}
+
+BOOST_AUTO_TEST_CASE(ScalarSubqueryKey)
+{
+	// The inner COUNT and the outer grouping each consume one context.
+	auto inner = list({});
+	inner->add(FB_NEW_POOL(*pool) CountAggNode(*pool, false, false));
+	auto query = selectExpr(inner);
+	query->dsqlFlags = RecordSourceNode::DFLAG_SINGLETON | RecordSourceNode::DFLAG_VALUE;
+	auto subquery = FB_NEW_POOL(*pool) SubQueryNode(*pool, blr_via, query);
+	auto projection = list({});
+	projection->add(FB_NEW_POOL(*pool) DsqlAliasNode(*pool, MetaName("X"), subquery));
+	auto args = list({1});
+	args->add(MAKE_field_name("X"));
+	projection->add(FB_NEW_POOL(*pool) GroupingNode(*pool, args, true));
+	auto units = clause()->addElement(Type::SIMPLE, list({1}));
+	const auto body = compile(projection, clause()->addElement(Type::ROLLUP, nullptr, units), 1);
+	const auto desc = descriptor(body);
+	BOOST_REQUIRE_EQUAL(desc->keys.getCount(), 1u);
+	BOOST_REQUIRE_EQUAL(desc->keyOutputs.getCount(), 1u);
+	BOOST_REQUIRE_EQUAL(desc->indicators.getCount(), 1u);
+	BOOST_REQUIRE_EQUAL(desc->setCount, 2);
+	BOOST_CHECK_EQUAL(desc->indicator(0, 0), 0);
+	BOOST_CHECK_EQUAL(desc->indicator(1, 0), 3);
+}
+
+BOOST_AUTO_TEST_CASE(EmptySetsAndOrdinaryGroups)
+{
+	auto sets = clause()->addElement(Type::EMPTY)->addElement(Type::EMPTY);
+	const auto body = compile(list({1}), clause()->addElement(Type::GROUPING_SETS, nullptr, sets));
+	const auto desc = descriptor(body);
+	BOOST_CHECK_EQUAL(desc->setCount, 2);
+	BOOST_CHECK(desc->keys.isEmpty());
+	BOOST_CHECK(desc->keyOutputs.isEmpty());
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+
+	const auto simple = compile(list({10}), clause()->addElement(Type::SIMPLE, list({1})));
+	BOOST_CHECK_EQUAL(simple.front(), blr_group_by);
+	BOOST_CHECK_EQUAL(parse(aggregate(simple)), 0);
+}
+
+BOOST_AUTO_TEST_CASE(LargeCube)
+{
+	auto projection = list({});
+	auto units = clause();
+	for (int i = 1; i <= 12; ++i)
+	{
+		projection->add(MAKE_const_slong(i));
+		units->addElement(Type::SIMPLE, list({i}));
+	}
+	const auto body = compile(projection, clause()->addElement(Type::CUBE, nullptr, units));
+	const auto desc = descriptor(body);
+	BOOST_REQUIRE_EQUAL(desc->setCount, 4096);
+	BOOST_REQUIRE_EQUAL(desc->keys.getCount(), 12u);
+	BOOST_CHECK(desc->contains(0, 11));
+	BOOST_CHECK(!desc->contains(1, 11));
+	BOOST_CHECK(!desc->contains(4095, 0));
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+}
+
+BOOST_AUTO_TEST_CASE(WideGroupingAndRepeatedArguments)
+{
+	auto projection = list({});
+	auto positions = list({});
+	for (int i = 1; i <= 255; ++i)
+	{
+		projection->add(MAKE_const_slong(i));
+		positions->add(MAKE_const_slong(i));
+	}
+	auto args = list({});
+	for (unsigned i = 0; i < 63; ++i)
+		args->add(MAKE_const_slong(255));
+	projection->add(FB_NEW_POOL(*pool) GroupingNode(*pool, args, true));
+
+	auto sets = clause()->addElement(Type::SIMPLE, positions)->addElement(Type::EMPTY);
+	const auto body = compile(projection, clause()->addElement(Type::GROUPING_SETS, nullptr, sets));
+	const auto desc = descriptor(body);
+	BOOST_REQUIRE_EQUAL(desc->setCount, 2);
+	BOOST_REQUIRE_EQUAL(desc->keys.getCount(), 255u);
+	BOOST_REQUIRE_EQUAL(desc->indicators.getCount(), 1u);
+	BOOST_CHECK_EQUAL(desc->indicators[0].fieldId, 255);
+	BOOST_CHECK_EQUAL(desc->indicator(0, 0), 0);
+	BOOST_CHECK_EQUAL(desc->indicator(1, 0), std::numeric_limits<SINT64>::max());
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+}
+
+BOOST_AUTO_TEST_CASE(InvalidIndicatorKey)
+{
+	auto projection = list({10, 20});
+	projection->add(FB_NEW_POOL(*pool) GroupingNode(*pool, list({1, 2}), true));
+	auto units = clause()->addElement(Type::SIMPLE, list({1}));
+	auto group = clause()->addElement(Type::ROLLUP, nullptr, units);
+	BOOST_CHECK_EXCEPTION(compile(projection, group), status_exception, [](const status_exception& ex)
+		{ return fb_utils::containsErrorCode(ex.value(), isc_dsql_command_err); });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -21,12 +21,14 @@
 #ifndef DSQL_GROUPING_SETS_H
 #define DSQL_GROUPING_SETS_H
 
+#include "../common/classes/GenericMap.h"
 #include "../common/classes/objects_array.h"
 #include "../dsql/Nodes.h"
 
 namespace Jrd {
 
 class FieldNode;
+class dsql_map;
 
 
 // Parsed GROUP BY elements, including nested grouping sets.
@@ -134,26 +136,36 @@ public:
 		: PermanentStorage(pool),
 		  keys(FB_NEW_POOL(pool) ValueListNode(pool)),
 		  sets(pool),
+		  boundSelectItems(pool),
 		  windowColumnOffsets(pool)
 	{
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 
-	// Each set indexes this list of keys, resolved in the FROM context of its branch.
+	// Native grouping binds these keys in a single FROM context. The UNION
+	// expansion instead resolves the raw keys separately in each branch.
 	NestConst<ValueListNode> keys;
 	Firebird::ObjectsArray<Set> sets;
+	// References to the same select item must share the key's input contexts.
+	Firebird::NonPooledMap<const ValueExprNode*, ValueExprNode*> boundSelectItems;
 	// Boundaries of the expanded select items shared by the grouping branches
 	// when a window query contains an asterisk.
 	Firebird::Array<FB_SIZE_T> windowColumnOffsets;
 	bool distinct = false;
+
+	int findKey(DsqlCompilerScratch* dsqlScratch, const ExprNode* node) const;
+	bool canOmit(unsigned keyId) const;
+	void genBlr(DsqlCompilerScratch* dsqlScratch, dsql_map* map);
 };
 
 
 namespace GroupingSets
 {
-	// A null result means that the clause needs expansion into UNION ALL branches.
+	// A null result means that the clause needs the extended grouping path.
 	ValueListNode* getSimpleGroup(MemoryPool& pool, GroupingClause* clause);
+	GroupingSpec* bind(DsqlCompilerScratch* dsqlScratch, GroupingClause* clause,
+		ValueListNode* selectList);
 	RseNode* lower(DsqlCompilerScratch* dsqlScratch, RseNode* inputRse, ValueListNode* order,
 		RowsClause* rows, bool updateLock, bool skipLocked, USHORT flags);
 

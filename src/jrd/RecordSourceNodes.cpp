@@ -2194,6 +2194,7 @@ string AggregateSourceNode::internalPrint(NodePrinter& printer) const
 	RecordSourceNode::internalPrint(printer);
 
 	NODE_PRINT(printer, dsqlGroup);
+	NODE_PRINT(printer, dsqlGroupingSets);
 	NODE_PRINT(printer, dsqlRse);
 	NODE_PRINT(printer, dsqlWindow);
 	NODE_PRINT(printer, group);
@@ -2346,6 +2347,8 @@ void AggregateSourceNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 			}
 		}
 	}
+	else if (dsqlGroupingSets)
+		dsqlGroupingSets->genBlr(dsqlScratch, dsqlContext->ctx_map);
 	else
 	{
 		dsqlScratch->appendUChar(blr_group_by);

@@ -25,6 +25,7 @@
 #include "../dsql/NodePrinter.h"
 #include "../dsql/Visitors.h"
 #include "../dsql/errd_proto.h"
+#include "../dsql/gen_proto.h"
 #include "../dsql/make_proto.h"
 #include "../dsql/pass1_proto.h"
 #include "../jrd/RecordSourceNodes.h"
@@ -304,15 +305,19 @@ namespace
 		return sets[pos];
 	}
 
-	// Expand the parsed clause before each UNION branch resolves its own field references.
+	// The native path binds each grouping unit before expanding products. The
+	// UNION path must defer name resolution until each branch has a context.
 	class GroupingSpecBuilder
 	{
 	public:
+		enum class Mode { RAW, BOUND };
+
 		GroupingSpecBuilder(DsqlCompilerScratch* aDsqlScratch, MemoryPool& aPool,
-				ValueListNode* aSelectList)
+				ValueListNode* aSelectList, Mode aMode = Mode::RAW)
 			: dsqlScratch(aDsqlScratch),
 			  pool(aPool),
 			  selectList(aSelectList),
+			  mode(aMode),
 			  resolvePositions(!selectListHasAsterisk(aSelectList))
 		{
 		}
@@ -339,7 +344,7 @@ namespace
 			auto& keys = spec->keys->items;
 			for (unsigned i = 0; i < keys.getCount(); ++i)
 			{
-				if (PASS1_node_match(dsqlScratch, keys[i], expr, true))
+				if (PASS1_node_match(dsqlScratch, keys[i], expr, mode == Mode::RAW))
 					return i;
 			}
 
@@ -358,6 +363,15 @@ namespace
 		{
 			if (!items)
 				return;
+
+			if (mode == Mode::BOUND)
+			{
+				AutoSetRestore<GroupingSpec*> binding(&dsqlScratch->activeGroupingSpec, spec);
+				const auto resolved = PASS1_group_by_list(dsqlScratch, items, selectList);
+				for (auto& item : resolved->items)
+					set.dimensions.addUniq(addDimension(effectiveGroupingItem(item)));
+				return;
+			}
 
 			for (auto item = items->items.begin(); item != items->items.end(); ++item)
 				set.dimensions.addUniq(addDimension(
@@ -520,6 +534,7 @@ namespace
 		DsqlCompilerScratch* dsqlScratch;
 		MemoryPool& pool;
 		ValueListNode* selectList;
+		Mode mode;
 		bool resolvePositions;
 		GroupingSpec* spec = nullptr;
 	};
@@ -1694,6 +1709,102 @@ namespace
 } // namespace
 
 
+int GroupingSpec::findKey(DsqlCompilerScratch* dsqlScratch, const ExprNode* node) const
+{
+	for (unsigned i = 0; i < keys->items.getCount(); ++i)
+	{
+		if (keys->items[i].getObject() == node ||
+			PASS1_node_match(dsqlScratch, node, keys->items[i], false))
+		{
+			return i;
+		}
+	}
+
+	return -1;
+}
+
+bool GroupingSpec::canOmit(unsigned keyId) const
+{
+	for (const auto& set : sets)
+	{
+		if (!set.dimensions.exist(keyId))
+			return true;
+	}
+
+	return false;
+}
+
+void GroupingSpec::genBlr(DsqlCompilerScratch* dsqlScratch, dsql_map* map)
+{
+	dsqlScratch->appendUChar(blr_grouping_sets);
+	dsqlScratch->appendUChar(blr_grouping_sets_version1);
+	dsqlScratch->appendUChar(keys->items.getCount());
+	for (auto& key : keys->items)
+		GEN_expr(dsqlScratch, key);
+
+	dsqlScratch->appendUShort(sets.getCount());
+	const unsigned width = (keys->items.getCount() + 7) / 8;
+	for (const auto& set : sets)
+	{
+		UCHAR mask[(MAX_SORT_ITEMS + 7) / 8] = {};
+		for (const auto key : set.dimensions)
+			mask[key / 8] |= 1u << (key % 8);
+
+		dsqlScratch->appendBytes(mask, width);
+	}
+
+	// All three sections use the original map positions. A key need not be
+	// projected, and indicators may refer to it in any order.
+	Array<dsql_map*> outputs(getPool()), indicators(getPool()), aggregates(getPool());
+	for (auto item = map; item; item = item->map_next)
+	{
+		if (nodeIs<AggNode>(item->map_node))
+			aggregates.add(item);
+		else if (nodeIs<GroupingNode>(item->map_node))
+			indicators.add(item);
+		else
+			outputs.add(item);
+	}
+
+	if (outputs.getCount() + indicators.getCount() + aggregates.getCount() > MAX_USHORT)
+		postGroupingValidationError("Too many grouping output fields");
+
+	// Remapping and argument binding both retain the canonical key pointer.
+	const auto emitKey = [&](ValueExprNode* node)
+	{
+		FB_SIZE_T id;
+		if (!keys->items.find(node, id))
+			postGroupingValidationError("Unbound grouping key");
+		dsqlScratch->appendUChar(id);
+	};
+
+	dsqlScratch->appendUShort(outputs.getCount());
+	for (const auto item : outputs)
+	{
+		dsqlScratch->appendUShort(item->map_position);
+		emitKey(item->map_node);
+	}
+
+	dsqlScratch->appendUShort(indicators.getCount());
+	for (const auto item : indicators)
+	{
+		auto& args = nodeAs<GroupingNode>(item->map_node)->args->items;
+		dsqlScratch->appendUShort(item->map_position);
+		dsqlScratch->appendUChar(args.getCount());
+		for (auto& arg : args)
+			emitKey(arg);
+	}
+
+	dsqlScratch->appendUChar(blr_map);
+	dsqlScratch->appendUShort(aggregates.getCount());
+	for (const auto item : aggregates)
+	{
+		dsqlScratch->appendUShort(item->map_position);
+		GEN_expr(dsqlScratch, item->map_node);
+	}
+}
+
+
 ExprNode* FieldRemapper::visit(ExprNode* node)
 {
 	if (!node)
@@ -1702,13 +1813,30 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 	// Match the resolved expression before remapping its children. In a
 	// subquery only expressions referencing this outer scope are candidates.
 	const auto keys = dsqlScratch->activeGroupingKeys;
-	if (keys && !window && dsqlScratch->activeGroupingSet->getCount() < keys->items.getCount() &&
-		node->getKind() == DmlNode::KIND_VALUE && !nodeIs<SubQueryNode>(node) &&
+	const auto spec = dsqlScratch->activeGroupingSpec;
+	if (keys && !window && (spec || dsqlScratch->activeGroupingSet->getCount() < keys->items.getCount()) &&
+		node->getKind() == DmlNode::KIND_VALUE && (spec || !nodeIs<SubQueryNode>(node)) &&
 		!nodeIs<DsqlMapNode>(node) && !nodeIs<AggNode>(node) && !nodeIs<DsqlAliasNode>(node) &&
 		(currentLevel == context->ctx_scope_level ||
 			(currentLevel > context->ctx_scope_level &&
 				FieldFinder::find(getPool(), context->ctx_scope_level, FIELD_MATCH_TYPE_EQUAL, node))))
 	{
+		if (spec)
+		{
+			if (auto grouping = nodeAs<GroupingNode>(node))
+				return PASS1_post_map(dsqlScratch, grouping, context, nullptr);
+
+			// Map the entire expression. Its inputs still belong to the child
+			// RSE, even if a different grouping set omits one of them.
+			const int keyId = spec->findKey(dsqlScratch, node);
+			if (keyId < 0)
+				return node->dsqlFieldRemapper(*this);
+
+			auto mapped = PASS1_post_map(dsqlScratch, keys->items[keyId], context, nullptr);
+			mapped->setNullable = spec->canOmit(keyId);
+			return mapped;
+		}
+
 		const auto match = matchGroupingKey(dsqlScratch, node);
 		if (match == GroupingKeyMatch::PRESENT)
 		{
@@ -1763,19 +1891,45 @@ ValueExprNode* DsqlCompilerScratch::makeGroupingValue(GroupingNode* node)
 	SINT64 value = 0;
 	for (FB_SIZE_T i = 0; i < count; ++i)
 	{
-		const auto match = matchGroupingKey(this, args->items[i]);
-		if (match == GroupingKeyMatch::NONE)
-			postGroupingValidationError(string(functionName) + " argument must match a grouping expression");
+		if (activeGroupingSpec)
+		{
+			const int keyId = activeGroupingSpec->findKey(this, args->items[i]);
+			if (keyId >= 0)
+			{
+				args->items[i] = activeGroupingKeys->items[keyId];
+				continue;
+			}
+		}
+		else
+		{
+			const auto match = matchGroupingKey(this, args->items[i]);
+			if (match == GroupingKeyMatch::OMITTED)
+				value |= SINT64(1) << (count - i - 1);
+			if (match != GroupingKeyMatch::NONE)
+				continue;
+		}
 
-		if (match == GroupingKeyMatch::OMITTED)
-			value |= SINT64(1) << (count - i - 1);
+		postGroupingValidationError(string(functionName) + " argument must match a grouping expression");
 	}
+
+	if (activeGroupingSpec)
+		return FB_NEW_POOL(getPool()) GroupingNode(getPool(), args, node->dsqlGroupingIdFunction);
 
 	return count == 1 ? MAKE_const_slong(static_cast<SLONG>(value)) : MAKE_const_sint64(value, 0);
 }
 
 
 namespace GroupingSets {
+
+GroupingSpec* bind(DsqlCompilerScratch* dsqlScratch, GroupingClause* clause,
+	ValueListNode* selectList)
+{
+	AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause,
+		dsqlScratch->inGroupByClause + 1);
+	GroupingSpecBuilder builder(dsqlScratch, dsqlScratch->getPool(), selectList,
+		GroupingSpecBuilder::Mode::BOUND);
+	return builder.build(clause);
+}
 
 // Keep the full GROUP BY clause on the parsed RSE for checks performed
 // before pass1_rse (e.g. recursive CTEs). Only flatten ordinary groups here.
