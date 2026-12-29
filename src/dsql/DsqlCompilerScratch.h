@@ -86,8 +86,8 @@ public:
 	static const unsigned FLAG_BULK_INSERT			= 0x100000;
 	static const unsigned FLAG_POSITIONAL_PARAMS	= 0x200000;
 	static const unsigned FLAG_NAMED_PARAMS			= 0x400000;
-	// Opt in per statement until native grouping sets are enabled by default.
-	static const unsigned FLAG_NATIVE_GROUPING_SETS	= 0x800000;
+	// Keep the UNION ALL expansion available for compiler comparisons.
+	static const unsigned FLAG_EXPAND_GROUPING_SETS	= 0x800000;
 
 	static const unsigned MAX_NESTING = 512;
 
@@ -143,7 +143,7 @@ public:
 	void inheritCompilationOptions(const DsqlCompilerScratch* parent)
 	{
 		clientDialect = parent->clientDialect;
-		flags |= parent->flags & FLAG_NATIVE_GROUPING_SETS;
+		flags |= parent->flags & FLAG_EXPAND_GROUPING_SETS;
 	}
 
 #ifdef DSQL_DEBUG

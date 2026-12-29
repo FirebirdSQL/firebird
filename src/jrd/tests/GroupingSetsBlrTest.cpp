@@ -1,6 +1,7 @@
 #include "firebird.h"
 #include "boost/test/unit_test.hpp"
 #include "../dsql/AggNodes.h"
+#include "../dsql/BoolNodes.h"
 #include "../dsql/DsqlCompilerScratch.h"
 #include "../dsql/ExprNodes.h"
 #include "../dsql/GroupingSets.h"
@@ -135,7 +136,6 @@ struct GroupingSetsCompiler : GroupingSetsParser
 	{
 		auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
 		scratch->clientDialect = SQL_DIALECT_V6;
-		scratch->flags |= DsqlCompilerScratch::FLAG_NATIVE_GROUPING_SETS;
 		auto result = PASS1_rse(scratch, selectExpr(projection, group), nullptr);
 		output = result->dsqlSelectList;
 		BOOST_REQUIRE(!scratch->activeGroupingSpec);
@@ -643,22 +643,63 @@ BOOST_AUTO_TEST_CASE(BoundAliasesAndDistinct)
 	}
 }
 
+BOOST_AUTO_TEST_CASE(GroupingWithWindowAndRowLimit)
+{
+	// SELECT DISTINCT 10, COUNT(*) OVER () GROUP BY ROLLUP(1)
+	// HAVING GROUPING(1) = 0 ORDER BY 1 OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY
+	auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+	scratch->clientDialect = SQL_DIALECT_V6;
+	auto projection = list({10});
+	auto count = FB_NEW_POOL(*pool) CountAggNode(*pool, false, false);
+	projection->add(FB_NEW_POOL(*pool) OverNode(*pool, count, FB_NEW_POOL(*pool) WindowClause(*pool)));
+
+	auto units = clause()->addElement(Type::SIMPLE, list({1}));
+	auto query = selectExpr(projection, clause()->addElement(Type::ROLLUP, nullptr, units));
+	auto input = nodeAs<RseNode>(query->querySpec);
+	input->dsqlDistinct = list({});
+	auto indicator = FB_NEW_POOL(*pool) GroupingNode(*pool, list({1}), false);
+	input->dsqlHaving = FB_NEW_POOL(*pool) ComparativeBoolNode(*pool, blr_eql, indicator, MAKE_const_slong(0));
+	query->orderClause = list({});
+	query->orderClause->add(FB_NEW_POOL(*pool) OrderNode(*pool, MAKE_const_slong(1)));
+	query->rowsClause = FB_NEW_POOL(*pool) RowsClause(*pool);
+	query->rowsClause->skip = MAKE_const_slong(1);
+	query->rowsClause->length = MAKE_const_slong(2);
+
+	auto result = PASS1_rse(scratch, query, nullptr);
+	BOOST_REQUIRE(result->dsqlDistinct && result->dsqlOrder && result->dsqlFirst && result->dsqlSkip);
+	BOOST_CHECK_EQUAL(result->dsqlDistinct->items.getCount(), 2u);
+	BOOST_CHECK(!result->dsqlWhere);
+	BOOST_REQUIRE_EQUAL(result->dsqlStreams->items.getCount(), 1u);
+	auto window = nodeAs<AggregateSourceNode>(result->dsqlStreams->items[0]);
+	BOOST_REQUIRE(window && window->dsqlWindow);
+
+	// HAVING filters the grouped rows before the window is evaluated.
+	auto grouped = window->dsqlRse.getObject();
+	BOOST_REQUIRE(grouped && grouped->dsqlWhere);
+	BOOST_CHECK(!grouped->dsqlDistinct && !grouped->dsqlOrder && !grouped->dsqlFirst && !grouped->dsqlSkip);
+	BOOST_REQUIRE_EQUAL(grouped->dsqlStreams->items.getCount(), 1u);
+	auto aggregate = nodeAs<AggregateSourceNode>(grouped->dsqlStreams->items[0]);
+	BOOST_REQUIRE(aggregate && aggregate->dsqlGroupingSets);
+	BOOST_CHECK_EQUAL(aggregate->dsqlGroupingSets->sets.getCount(), 2u);
+	BOOST_CHECK(!aggregate->dsqlRse->dsqlWhere);
+}
+
 BOOST_AUTO_TEST_CASE(NestedCompilationOptions)
 {
 	auto parent = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
 	parent->clientDialect = SQL_DIALECT_V6;
 	parent->flags = DsqlCompilerScratch::FLAG_PROCEDURE;
 
-	for (const bool native : {false, true})
+	for (const bool expand : {false, true})
 	{
-		if (native)
-			parent->flags |= DsqlCompilerScratch::FLAG_NATIVE_GROUPING_SETS;
+		if (expand)
+			parent->flags |= DsqlCompilerScratch::FLAG_EXPAND_GROUPING_SETS;
 
 		auto child = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
 		child->flags = DsqlCompilerScratch::FLAG_FUNCTION;
 		child->inheritCompilationOptions(parent);
 		BOOST_CHECK_EQUAL(child->clientDialect, parent->clientDialect);
-		BOOST_CHECK_EQUAL(bool(child->flags & DsqlCompilerScratch::FLAG_NATIVE_GROUPING_SETS), native);
+		BOOST_CHECK_EQUAL(bool(child->flags & DsqlCompilerScratch::FLAG_EXPAND_GROUPING_SETS), expand);
 		BOOST_CHECK(child->flags & DsqlCompilerScratch::FLAG_FUNCTION);
 		BOOST_CHECK(!(child->flags & DsqlCompilerScratch::FLAG_PROCEDURE));
 	}

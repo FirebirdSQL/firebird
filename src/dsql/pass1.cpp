@@ -2002,12 +2002,10 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	fb_assert(inputRse);
 
 	ValueListNode* group = nullptr;
-	bool nativeGrouping = false;
 	if (inputRse->dsqlGroup)
 	{
 		group = GroupingSets::getSimpleGroup(pool, inputRse->dsqlGroup);
-		nativeGrouping = !group && (dsqlScratch->flags & DsqlCompilerScratch::FLAG_NATIVE_GROUPING_SETS);
-		if (!group && !nativeGrouping)
+		if (!group && (dsqlScratch->flags & DsqlCompilerScratch::FLAG_EXPAND_GROUPING_SETS))
 			return GroupingSets::lower(dsqlScratch, inputRse, order, rows, updateLock, skipLocked, flags);
 	}
 	else if (inputRse->dsqlGroupingSpec)
@@ -2098,7 +2096,8 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		GroupingSets::expandSelectList(dsqlScratch, inputRse, rse->dsqlStreams, visibleSelectItems) :
 		PASS1_expand_select_list(dsqlScratch, inputRse->dsqlSelectList, rse->dsqlStreams);
 
-	if (nativeGrouping)
+	// Bind extended grouping once, then use the normal aggregate and window passes.
+	if (inputRse->dsqlGroup && !group)
 	{
 		auto spec = GroupingSets::bind(dsqlScratch, inputRse->dsqlGroup, selectList);
 		dsqlScratch->activeGroupingSpec = spec;
@@ -2220,9 +2219,9 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	// Process GROUP BY clause, if any
 	if (group)
 	{
-		if (nativeGrouping)
+		if (const auto spec = dsqlScratch->activeGroupingSpec)
 		{
-			aggregate->dsqlGroupingSets = dsqlScratch->activeGroupingSpec;
+			aggregate->dsqlGroupingSets = spec;
 			aggregate->dsqlGroup = group;
 		}
 		else if (const auto set = inputRse->dsqlGroupingSet)
