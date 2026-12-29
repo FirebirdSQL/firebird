@@ -3047,6 +3047,56 @@ bool AggregateState::merge(thread_db* tdbb, const AggregateState& source)
 	return true;
 }
 
+void AggregateState::storePartial(UCHAR* dest) const
+{
+	fb_assert(m_node && m_node->supportsPartial());
+	Partial partial = {};
+	partial.count = m_value.vlux_count;
+	partial.minPrefix = m_value.minPrefix;
+	partial.maxPrefix = m_value.maxPrefix;
+
+	// COUNT stores its counter in the value even when vlux_count is zero.
+	const auto& desc = m_value.vlu_desc;
+	if (desc.dsc_dtype)
+	{
+		if (desc.dsc_length > sizeof(partial.value))
+			fatal_exception::raise("Aggregate value exceeds partial state capacity");
+
+		partial.dtype = desc.dsc_dtype;
+		partial.scale = desc.dsc_scale;
+		partial.length = desc.dsc_length;
+		partial.subType = desc.dsc_sub_type;
+		memcpy(partial.value, desc.dsc_address, partial.length);
+	}
+
+	memcpy(dest, &partial, sizeof(partial));
+}
+
+void AggregateState::mergePartial(thread_db* tdbb, const UCHAR* src)
+{
+	fb_assert(m_node && m_node->supportsPartial());
+	Partial partial;
+	memcpy(&partial, src, sizeof(partial));
+
+	// Restore the descriptor in aligned local storage, never in the record buffer.
+	Value state = {};
+	state.vlux_count = partial.count;
+	state.minPrefix = partial.minPrefix;
+	state.maxPrefix = partial.maxPrefix;
+	if (partial.dtype)
+	{
+		auto& desc = state.vlu_desc;
+		desc.dsc_dtype = partial.dtype;
+		desc.dsc_scale = partial.scale;
+		desc.dsc_length = partial.length;
+		desc.dsc_sub_type = partial.subType;
+		desc.dsc_address = reinterpret_cast<UCHAR*>(&state.vlu_misc);
+		memcpy(desc.dsc_address, partial.value, partial.length);
+	}
+
+	m_node->mergeStates(tdbb, m_value, state);
+}
+
 dsc* AggregateState::result(impure_value& temp)
 {
 	fb_assert(m_node);

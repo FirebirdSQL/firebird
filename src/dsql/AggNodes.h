@@ -152,6 +152,22 @@ public:
 	dsc* result(impure_value& temp);
 	void finish();
 
+	// Pointer-free representation for a spillable buffer owned by one aggregate map.
+	struct Partial
+	{
+		SINT64 count;
+		SINT64 minPrefix;
+		SINT64 maxPrefix;
+		UCHAR dtype;
+		SCHAR scale;
+		USHORT length;
+		SSHORT subType;
+		UCHAR value[sizeof(Firebird::Int128)];
+	};
+
+	void storePartial(UCHAR* dest) const;
+	void mergePartial(thread_db* tdbb, const UCHAR* src);
+
 	struct Value : impure_value_ex
 	{
 		// Bounds of the running total for SUM with a BIGINT accumulator.
@@ -172,6 +188,7 @@ class StatefulAggNode : public AggNode
 
 public:
 	virtual bool supportsMerge() const = 0;
+	virtual bool supportsPartial() const { return false; }
 
 protected:
 	using AggNode::AggNode;
@@ -214,6 +231,7 @@ public:
 
 	const StatefulAggNode* getIndependentAgg() const override;
 	bool supportsMerge() const override;
+	bool supportsPartial() const override { return supportsMerge(); }
 	bool supportsAggRemove(bool ignoreOrder) const override;
 	void aggRemove(thread_db* tdbb, Request* request, dsc* desc) const override;
 
@@ -439,6 +457,7 @@ public:
 
 	const StatefulAggNode* getIndependentAgg() const override;
 	bool supportsMerge() const override;
+	bool supportsPartial() const override { return supportsMerge(); }
 	bool supportsAggRemove(bool ignoreOrder) const override;
 	void aggRemove(thread_db* tdbb, Request* request, dsc* desc) const override;
 
@@ -479,6 +498,7 @@ public:
 
 	const StatefulAggNode* getIndependentAgg() const override;
 	bool supportsMerge() const override;
+	bool supportsPartial() const override { return supportsMerge(); }
 	bool supportsAggRemove(bool ignoreOrder) const override;
 	void aggRemove(thread_db* tdbb, Request* request, dsc* desc) const override;
 
@@ -523,6 +543,7 @@ public:
 
 	const StatefulAggNode* getIndependentAgg() const override;
 	bool supportsMerge() const override;
+	bool supportsPartial() const override { return supportsMerge(); }
 	bool supportsAggRemove(bool ignoreOrder) const override
 	{
 		return !ignoreOrder;

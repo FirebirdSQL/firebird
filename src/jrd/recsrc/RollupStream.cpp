@@ -48,10 +48,10 @@ bool hasSubquery(const ExprNode* node)
 // JRD's RSEs and aggregate maps are not generic expression children. When
 // moving a subquery from group replay to the input row, inspect both sides
 // of the correlation, including predicates and the input to a scalar SUM.
-class RollupSubqueryCheck
+class GroupingSubqueryCheck
 {
 public:
-	explicit RollupSubqueryCheck(thread_db* aTdbb)
+	explicit GroupingSubqueryCheck(thread_db* aTdbb)
 		: tdbb(aTdbb)
 	{}
 
@@ -165,6 +165,49 @@ dsc readValue(const SortedStream::SortMap::Item& item, UCHAR* row)
 
 } // namespace
 
+
+bool Jrd::canShareGroupInputs(thread_db* tdbb, CompilerScratch* csb,
+	const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input, bool& subqueries)
+{
+	subqueries = false;
+	for (const auto& source : map.sourceList)
+	{
+		const auto agg = nodeAs<AggNode>(source);
+		if (!agg || (agg->arg && !agg->arg->deterministic(tdbb)))
+			return false;
+
+		if (agg->arg && hasSubquery(agg->arg))
+			subqueries = true;
+	}
+
+	if (subqueries)
+	{
+		// A routine in the surrounding statement may change data visible
+		// to a later group. The input and keys must also be safe to interleave.
+		const GroupingSubqueryCheck check(tdbb);
+		if (csb->csb_resources->functions.hasData() || csb->csb_resources->procedures.hasData() ||
+			!check.checkSource(input))
+		{
+			return false;
+		}
+
+		for (const auto& key : grouping.keys)
+		{
+			if (!check.check(key))
+				return false;
+		}
+
+		for (const auto& source : map.sourceList)
+		{
+			if (!check.check(nodeAs<AggNode>(source)->arg))
+				return false;
+		}
+	}
+
+	return true;
+}
+
+
 // Only materialize arguments of DISTINCT aggregates. Each open prefix
 // denotes a contiguous range in the same spillable buffer, so a group needs
 // no live sort until it closes. Results remain valid across duplicate outputs.
@@ -250,16 +293,12 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 	auto& pool = csb->csb_pool;
 	auto plan = FB_NEW_POOL(pool) Plan(pool);
 
-	// Share only arguments whose evaluation count and order are unobservable.
+	if (!canShareGroupInputs(tdbb, csb, *grouping, *map, input, plan->subqueryArguments))
+		return nullptr;
+
 	for (unsigned i = 0; i < aggregates; ++i)
 	{
 		const auto agg = nodeAs<AggNode>(map->sourceList[i]);
-		if (!agg || (agg->arg && !agg->arg->deterministic(tdbb)))
-			return nullptr;
-
-		if (agg->arg && hasSubquery(agg->arg))
-			plan->subqueryArguments = true;
-
 		if (agg->distinct)
 		{
 			// These aggregates own a scalar result in the request after their
@@ -290,30 +329,6 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 
 	if (plan->stateCount() > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / levelCount)
 		return nullptr;
-
-	if (plan->subqueryArguments)
-	{
-		// A routine in the surrounding statement may change data visible
-		// to a later group. The input and keys must also be safe to interleave.
-		const RollupSubqueryCheck check(tdbb);
-		if (csb->csb_resources->functions.hasData() || csb->csb_resources->procedures.hasData() ||
-			!check.checkSource(input))
-		{
-			return nullptr;
-		}
-
-		for (const auto& key : grouping->keys)
-		{
-			if (!check.check(key))
-				return nullptr;
-		}
-
-		for (const auto& source : map->sourceList)
-		{
-			if (!check.check(nodeAs<AggNode>(source)->arg))
-				return nullptr;
-		}
-	}
 
 	plan->positions.add(positions, keys);
 	for (unsigned length = 0; length <= keys; ++length)

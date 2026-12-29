@@ -1142,13 +1142,43 @@ namespace Jrd
 			unsigned occurrence, const impure_value* values, const UCHAR* positions);
 	};
 
+	bool canShareGroupInputs(thread_db* tdbb, CompilerScratch* csb,
+		const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input, bool& subqueries);
+
 	class GroupingSetsStream final : public BaseAggWinStream<GroupingSetsStream, BufferedStream>
 	{
+		struct Partials;
+
 	public:
+		struct Step
+		{
+			USHORT occurrence;
+			USHORT copies;
+			USHORT parent;		// earlier step or MAX_USHORT for the input buffer
+			bool save;
+			bool lastChild;
+		};
+
+		struct Graph
+		{
+			Graph(MemoryPool& pool, const MapNode& aMap)
+				: steps(pool), map(aMap)
+			{}
+
+			Firebird::Array<Step> steps;
+			const MapNode& map;
+			unsigned roots = 0;
+			bool subqueries = false;
+		};
+
+		static const Graph* makeGraph(thread_db* tdbb, CompilerScratch* csb,
+			const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input);
+
 		struct Impure final : public BaseAggWinStream::Impure
 		{
 			NestValueArray* group;
 			Sort* sort;
+			Partials* partials;
 			ULONG positionOffset;
 			unsigned nextSet;
 			UCHAR positions[MAX_UCHAR];
@@ -1156,7 +1186,7 @@ namespace Jrd
 		};
 
 		GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
-			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next);
+			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next, const Graph* graph);
 
 		void close(thread_db* tdbb) const override;
 		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
@@ -1164,8 +1194,7 @@ namespace Jrd
 		dsc* getGroupValue(thread_db* tdbb, Request* request, const ValueExprNode* node,
 			unsigned index, dsc& temp) const;
 
-		void groupRecord(thread_db* /*tdbb*/, Request* /*request*/, bool /*first*/) const
-		{}
+		void groupRecord(thread_db* tdbb, Request* request, bool first) const;
 
 	protected:
 		void internalOpen(thread_db* tdbb) const override;
@@ -1174,8 +1203,13 @@ namespace Jrd
 
 	private:
 		void startSet(thread_db* tdbb, Request* request, Impure* impure, unsigned occurrence) const;
+		bool readInput(thread_db* tdbb, Impure* impure, FB_UINT64 position) const;
+		void saveGroup(thread_db* tdbb, Impure* impure) const;
+		void emitGroup(thread_db* tdbb, Impure* impure, Record* record) const;
 
 		const GroupingSetsDesc& m_grouping;
+		const Graph* const m_graph;
+		const Format* m_partialFormat = nullptr;
 	};
 
 	// A chain of nested sets, with one active state per distinct prefix and aggregate.

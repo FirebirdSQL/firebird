@@ -1031,6 +1031,72 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
 	BOOST_CHECK(repeated->aggregates[0].strategy == RollupStream::Strategy::ACCUMULATE);
 }
 
+BOOST_AUTO_TEST_CASE(GroupingSetDependencies)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	auto& grouping = *source->groupingSets;
+	const auto plan = [&](const Bytes& masks)
+	{
+		grouping.setCount = static_cast<USHORT>(masks.size());
+		grouping.masks.clear();
+		grouping.masks.add(masks.data(), grouping.setCount);
+		return GroupingSetsStream::makeGraph(context, csb, grouping, *source->map, source->getInputRse());
+	};
+
+	// A full cube, out of order, with duplicate detail and total rows.
+	const auto graph = plan({0, 3, 5, 6, 7, 4, 2, 1, 0, 7});
+	BOOST_REQUIRE(graph);
+	BOOST_CHECK_EQUAL(graph->roots, 1u);
+	BOOST_REQUIRE_EQUAL(graph->steps.getCount(), 8u);
+	bool live[8] = {};
+	unsigned seen = 0;
+	for (unsigned i = 0; i < graph->steps.getCount(); ++i)
+	{
+		const auto& step = graph->steps[i];
+		const auto mask = grouping.masks[step.occurrence];
+		BOOST_CHECK_EQUAL(step.copies, mask == 0 || mask == 7 ? 2u : 1u);
+		BOOST_CHECK(!(seen & (1u << mask)));
+		seen |= 1u << mask;
+		live[i] = step.save;
+		if (i == 0)
+		{
+			BOOST_CHECK_EQUAL(step.parent, MAX_USHORT);
+			BOOST_CHECK_EQUAL(mask, 7u);
+			continue;
+		}
+
+		BOOST_REQUIRE(step.parent < i);
+		BOOST_CHECK(live[step.parent]);
+		const auto parent = grouping.masks[graph->steps[step.parent].occurrence];
+		BOOST_CHECK_EQUAL(mask & parent, mask);
+		const auto delta = parent ^ mask;
+		BOOST_CHECK(delta && !(delta & (delta - 1)));
+		if (step.lastChild)
+			live[step.parent] = false;
+	}
+	for (bool saved : live)
+		BOOST_CHECK(!saved);
+
+	// Neither (a,b) nor (b,c) contains the other. The common (b) and
+	// total still have exactly one source, without an artificial (a,b,c).
+	const auto sparse = plan({3, 6, 2, 0});
+	BOOST_REQUIRE(sparse);
+	BOOST_CHECK_EQUAL(sparse->roots, 2u);
+	BOOST_CHECK_EQUAL(sparse->steps.getCount(), 4u);
+	BOOST_CHECK(!plan({3, 4}));
+
+	auto one = MAKE_const_slong(1);
+	source->map->sourceList[0] = FB_NEW_POOL(*pool) CountAggNode(*pool, true, false, one);
+	BOOST_CHECK(!plan({7, 3, 6, 0}));
+	auto gen = FB_NEW_POOL(*pool) GenIdNode(*pool, false, QualifiedName(), one, false, false);
+	source->map->sourceList[0] = FB_NEW_POOL(*pool) CountAggNode(*pool, false, false, gen);
+	BOOST_CHECK(!plan({7, 3, 6, 0}));
+}
+
 BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
 {
 	const auto blr = aggregate(rollup);
@@ -1424,8 +1490,10 @@ BOOST_AUTO_TEST_CASE(MergePartitions)
 			BOOST_REQUIRE(expected);
 			for (unsigned cuts = 0; cuts < (1u << (FB_NELEM(input) - 1)); ++cuts)
 			{
-				AggregateState total, part;
+				AggregateState total, part, buffered;
 				BOOST_REQUIRE(total.init(*node));
+				BOOST_REQUIRE(buffered.init(*node));
+				BOOST_REQUIRE(node->supportsPartial());
 				BOOST_REQUIRE(part.init(*node));
 				BOOST_REQUIRE(total.merge(context, part));
 				for (unsigned i = 0; i < FB_NELEM(input); ++i)
@@ -1434,7 +1502,10 @@ BOOST_AUTO_TEST_CASE(MergePartitions)
 					if (i + 1 == FB_NELEM(input) || (cuts & (1u << i)))
 					{
 						BOOST_REQUIRE(total.merge(context, part));
+						UCHAR row[sizeof(AggregateState::Partial) + 1];
+						part.storePartial(row + 1);
 						part.finish();
+						buffered.mergePartial(context, row + 1);
 						BOOST_REQUIRE(part.init(*node));
 					}
 				}
@@ -1446,6 +1517,10 @@ BOOST_AUTO_TEST_CASE(MergePartitions)
 				BOOST_CHECK_EQUAL(result->dsc_dtype, desc.dsc_dtype);
 				BOOST_CHECK_EQUAL(result->dsc_scale, desc.dsc_scale);
 				BOOST_CHECK_EQUAL(MOV_compare(context, result, expected), 0);
+				const auto restored = buffered.result(output);
+				BOOST_REQUIRE(restored);
+				BOOST_CHECK_EQUAL(MOV_compare(context, restored, expected), 0);
+				buffered.finish();
 				part.finish();
 				total.finish();
 			}
@@ -1660,6 +1735,9 @@ BOOST_AUTO_TEST_CASE(MergeOverflow)
 		tail.finish();
 		BOOST_CHECK_EQUAL(readInt64(part), 0);
 		BOOST_CHECK_EXCEPTION((void) total.merge(context, part), status_exception, overflow);
+		UCHAR packed[sizeof(AggregateState::Partial)];
+		part.storePartial(packed);
+		BOOST_CHECK_EXCEPTION(total.mergePartial(context, packed), status_exception, overflow);
 		BOOST_CHECK_EQUAL(readInt64(total), limit);
 		total.pass(context, nullptr);
 		BOOST_REQUIRE(total.merge(context, part));
