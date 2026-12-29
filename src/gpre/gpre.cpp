@@ -2195,16 +2195,17 @@ static tok* get_token()
 	{
 		strip_quotes(gpreGlob.token_global);
 		// If the dialect is 1 then anything that is quoted is
-		// a string. Don not lookup in the hash table to prevent
+		// a string. Do not lookup in the hash table to prevent
 		// parsing confusion.
 		if (gpreGlob.sw_sql_dialect != SQL_DIALECT_V5)
-			gpreGlob.token_global.tok_symbol = symbol = HSH_lookup(gpreGlob.token_global.tok_string);
+			gpreGlob.token_global.tok_symbol = HSH_lookup(gpreGlob.token_global.tok_string);
 		else
-			gpreGlob.token_global.tok_symbol = symbol = NULL;
-		if (symbol && symbol->sym_type == SYM_keyword)
-			gpreGlob.token_global.tok_keyword = (kwwords_t) symbol->sym_keyword;
-		else
-			gpreGlob.token_global.tok_keyword = KW_none;
+			gpreGlob.token_global.tok_symbol = NULL;
+
+		// A quoted token is never a keyword, even when its name is one (GitHub #791).
+		// The symbol stays as found - a keyword heads its homonym chain - so a relation,
+		// procedure, cursor or context with that name is still reached through the homonyms.
+		gpreGlob.token_global.tok_keyword = KW_none;
 	}
 	else if (gpreGlob.sw_case)
 	{
