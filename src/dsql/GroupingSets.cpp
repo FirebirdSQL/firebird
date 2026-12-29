@@ -19,6 +19,10 @@
  */
 
 #include "firebird.h"
+#include <algorithm>
+#include <bitset>
+#include <limits>
+#include <numeric>
 #include "../dsql/GroupingSets.h"
 #include "../dsql/AggNodes.h"
 #include "../dsql/ExprNodes.h"
@@ -91,30 +95,32 @@ GroupingClause* GroupingClause::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	return node;
 }
 
-Firebird::string GroupingSpec::Set::internalPrint(NodePrinter& printer) const
-{
-	NODE_PRINT(printer, ordinal);
-
-	printer.begin("dimensions");
-
-	unsigned n = 0;
-
-	for (auto dimension = dimensions.begin(); dimension != dimensions.end(); ++dimension)
-	{
-		Firebird::string name;
-		name.printf("%u", n++);
-		printer.print(name, *dimension);
-	}
-
-	printer.end();
-
-	return "GroupingSpec::Set";
-}
-
 Firebird::string GroupingSpec::internalPrint(NodePrinter& printer) const
 {
 	NODE_PRINT(printer, keys);
-	NODE_PRINT(printer, sets);
+	printer.begin("sets");
+	for (unsigned i = 0; i < sets.getCount(); ++i)
+	{
+		Firebird::string name;
+		name.printf("%u", i);
+		printer.begin(name);
+		printer.print("ordinal", i);
+		printer.begin("dimensions");
+
+		unsigned n = 0;
+		for (unsigned key = 0; key < keys->items.getCount(); ++key)
+		{
+			if (sets[i].contains(key))
+			{
+				name.printf("%u", n++);
+				printer.print(name, key);
+			}
+		}
+
+		printer.end();
+		printer.end();
+	}
+	printer.end();
 	NODE_PRINT(printer, distinct);
 
 	return "GroupingSpec";
@@ -138,41 +144,11 @@ namespace
 				  Arg::Gds(isc_random) << Arg::Str("Too many grouping sets"));
 	}
 
-	bool groupingSetMatches(const GroupingSpec::Set& left, const GroupingSpec::Set& right)
-	{
-		if (left.dimensions.getCount() != right.dimensions.getCount())
-			return false;
-
-		auto l = left.dimensions.begin();
-
-		for (auto r = right.dimensions.begin(); r != right.dimensions.end(); ++r, ++l)
-		{
-			if (*l != *r)
-				return false;
-		}
-
-		return true;
-	}
-
-	void mergeGroupingSet(GroupingSpec::Set& target, const GroupingSpec::Set& source)
-	{
-		for (auto dimension = source.dimensions.begin(); dimension != source.dimensions.end(); ++dimension)
-			target.dimensions.addUniq(*dimension);
-	}
-
-	GroupingSpec::Set& addScratchGroupingSet(ObjectsArray<GroupingSpec::Set>& sets,
-		const GroupingSpec::Set& set)
-	{
-		if (sets.getCount() >= MAX_GROUPING_SETS)
-			tooManyGroupingSets();
-
-		const auto pos = sets.add(set);
-		return sets[pos];
-	}
-
 	// Resolve each grouping unit once before expanding products of sets.
 	class GroupingSpecBuilder
 	{
+		using Set = GroupingSpec::Set;
+
 	public:
 		GroupingSpecBuilder(DsqlCompilerScratch* aDsqlScratch, ValueListNode* aSelectList)
 			: dsqlScratch(aDsqlScratch),
@@ -188,11 +164,9 @@ namespace
 			spec = FB_NEW_POOL(pool) GroupingSpec(pool);
 			spec->distinct = clause->distinct;
 
-			ObjectsArray<GroupingSpec::Set> sets(pool);
-			expandClause(clause, sets);
-
-			for (const auto& set : sets)
-				addResultSet(set);
+			expandClause(clause);
+			if (spec->distinct && spec->sets.getCount() > 1)
+				removeDuplicates();
 
 			return spec;
 		}
@@ -218,7 +192,7 @@ namespace
 			return keys.getCount() - 1;
 		}
 
-		void addItems(GroupingSpec::Set& set, ValueListNode* items)
+		void addItems(Set& set, ValueListNode* items)
 		{
 			if (!items)
 				return;
@@ -226,159 +200,156 @@ namespace
 			AutoSetRestore<GroupingSpec*> binding(&dsqlScratch->groupingScope.spec, spec);
 			const auto resolved = PASS1_group_by_list(dsqlScratch, items, selectList);
 			for (auto& item : resolved->items)
-				set.dimensions.addUniq(addDimension(effectiveGroupingItem(item)));
+				set.add(addDimension(effectiveGroupingItem(item)));
 		}
 
-		void addResultSet(const GroupingSpec::Set& set)
+		// Sort positions, not the output. The first occurrence of each mask
+		// must survive in its original position relative to the other sets.
+		void removeDuplicates()
 		{
-			if (spec->distinct)
+			auto& sets = spec->sets;
+			const auto width = (spec->keys->items.getCount() + 7) / 8;
+			HalfStaticArray<USHORT, 16> order(pool);
+			order.resize(sets.getCount());
+			std::iota(order.begin(), order.end(), 0);
+
+			std::sort(order.begin(), order.end(), [&](USHORT a, USHORT b)
 			{
-				for (const auto& existingSet : spec->sets)
-				{
-					if (groupingSetMatches(existingSet, set))
-						return;
-				}
+				const int cmp = memcmp(sets[a].mask, sets[b].mask, width);
+				return cmp ? cmp < 0 : a < b;
+			});
+
+			std::bitset<MAX_GROUPING_SETS> duplicates;
+			for (unsigned i = 1; i < order.getCount(); ++i)
+			{
+				if (!memcmp(sets[order[i - 1]].mask, sets[order[i]].mask, width))
+					duplicates.set(order[i]);
 			}
 
-			if (spec->sets.getCount() >= MAX_GROUPING_SETS)
-				tooManyGroupingSets();
+			unsigned count = 0;
+			for (unsigned i = 0; i < sets.getCount(); ++i)
+			{
+				if (!duplicates[i])
+					sets[count++] = sets[i];
+			}
 
-			const auto pos = spec->sets.add(set);
-			spec->sets[pos].ordinal = pos;
+			sets.shrink(count);
 		}
 
-		void expandClause(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& output)
+		// Enforce the limit on occurrences before GROUP BY DISTINCT. Check
+		// the entire expansion before allocating space or constructing masks.
+		static Set* appendSets(Array<Set>& sets, unsigned count)
 		{
-			GroupingSpec::Set empty(pool);
-			addScratchGroupingSet(output, empty);
+			const auto start = sets.getCount();
+			if (count > MAX_GROUPING_SETS - start)
+				tooManyGroupingSets();
+
+			return sets.getBuffer(start + count) + start;
+		}
+
+		void expandClause(GroupingClause* clause)
+		{
+			auto& sets = spec->sets;
+			Array<Set> alternatives(pool);
 
 			for (auto& element : clause->elements)
 			{
-				ObjectsArray<GroupingSpec::Set> elementSets(pool);
-				expandElement(element, elementSets);
-
-				ObjectsArray<GroupingSpec::Set> combined(pool);
-
-				for (const auto& currentSet : output)
+				if (sets.isEmpty())
 				{
-					for (const auto& elementSet : elementSets)
-					{
-						GroupingSpec::Set merged(pool, currentSet);
-						mergeGroupingSet(merged, elementSet);
-						addScratchGroupingSet(combined, merged);
-					}
+					expandElement(element, sets);
+					continue;
 				}
 
-				output.clear();
+				alternatives.clear();
+				expandElement(element, alternatives);
+				const auto count = sets.getCount();
+				const auto factor = alternatives.getCount();
+				fb_assert(factor);
+				if (count > MAX_GROUPING_SETS / factor)
+					tooManyGroupingSets();
 
-				for (const auto& set : combined)
-					addScratchGroupingSet(output, set);
+				// Expand backwards so unread prefixes are never overwritten.
+				sets.getBuffer(count * factor);
+				for (unsigned i = count; i-- > 0;)
+				{
+					const auto prefix = sets[i];
+					for (unsigned j = 0; j < factor; ++j)
+						sets[i * factor + j] = prefix | alternatives[j];
+				}
 			}
 		}
 
-		void expandElement(GroupingClause::Element& element,
-			ObjectsArray<GroupingSpec::Set>& output)
+		void expandElement(GroupingClause::Element& element, Array<Set>& output)
 		{
+			using Type = GroupingClause::Element::Type;
 			switch (element.type)
 			{
-				case GroupingClause::Element::Type::SIMPLE:
+				case Type::SIMPLE:
+				case Type::EMPTY:
 				{
-					GroupingSpec::Set set(pool);
+					Set set;
 					addItems(set, element.items);
-					addScratchGroupingSet(output, set);
+					*appendSets(output, 1) = set;
 					break;
 				}
 
-				case GroupingClause::Element::Type::EMPTY:
-				{
-					GroupingSpec::Set set(pool);
-					addScratchGroupingSet(output, set);
-					break;
-				}
-
-				case GroupingClause::Element::Type::ROLLUP:
+				case Type::ROLLUP:
 					expandRollup(element.groupingSets, output);
 					break;
 
-				case GroupingClause::Element::Type::CUBE:
+				case Type::CUBE:
 					expandCube(element.groupingSets, output);
 					break;
 
-				case GroupingClause::Element::Type::GROUPING_SETS:
-					expandGroupingSets(element.groupingSets, output);
+				case Type::GROUPING_SETS:
+					expandList(element.groupingSets, output);
 					break;
 			}
 		}
 
-		void expandGroupingSets(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& output)
+		void expandList(GroupingClause* clause, Array<Set>& output)
 		{
 			fb_assert(clause);
 
 			for (auto& element : clause->elements)
-			{
-				ObjectsArray<GroupingSpec::Set> elementSets(pool);
-				expandElement(element, elementSets);
-
-				for (const auto& set : elementSets)
-					addScratchGroupingSet(output, set);
-			}
+				expandElement(element, output);
 		}
 
-		void expandUnitList(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& units)
+		void expandRollup(GroupingClause* clause, Array<Set>& output)
 		{
-			fb_assert(clause);
+			Array<Set> units(pool);
+			expandList(clause, units);
 
-			for (auto& element : clause->elements)
-			{
-				ObjectsArray<GroupingSpec::Set> elementSets(pool);
-				expandElement(element, elementSets);
-
-				for (const auto& set : elementSets)
-					addScratchGroupingSet(units, set);
-			}
+			// Build each prefix once, starting with the empty set at the end.
+			const auto count = units.getCount();
+			auto sets = appendSets(output, count + 1);
+			sets[count] = Set{};
+			for (unsigned i = 0; i < count; ++i)
+				sets[count - i - 1] = sets[count - i] | units[i];
 		}
 
-		void expandRollup(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& output)
+		void expandCube(GroupingClause* clause, Array<Set>& output)
 		{
-			ObjectsArray<GroupingSpec::Set> units(pool);
-			expandUnitList(clause, units);
+			Array<Set> units(pool);
+			expandList(clause, units);
 
-			for (FB_SIZE_T count = units.getCount();; --count)
+			if (units.getCount() >= std::numeric_limits<unsigned>::digits)
+				tooManyGroupingSets();
+
+			auto sets = appendSets(output, 1u << units.getCount());
+			sets[0] = Set{};
+
+			// For each prefix, emit the variant with the next unit first.
+			unsigned count = 1;
+			for (const auto& unit : units)
 			{
-				GroupingSpec::Set set(pool);
-
-				for (FB_SIZE_T i = 0; i < count; ++i)
-					mergeGroupingSet(set, units[i]);
-
-				addScratchGroupingSet(output, set);
-
-				if (count == 0)
-					break;
+				for (unsigned i = count; i-- > 0;)
+				{
+					sets[2 * i + 1] = sets[i];
+					sets[2 * i] = sets[i] | unit;
+				}
+				count *= 2;
 			}
-		}
-
-		void expandCube(GroupingClause* clause, ObjectsArray<GroupingSpec::Set>& output)
-		{
-			ObjectsArray<GroupingSpec::Set> units(pool);
-			expandUnitList(clause, units);
-
-			GroupingSpec::Set empty(pool);
-			expandCube(units, 0, empty, output);
-		}
-
-		void expandCube(const ObjectsArray<GroupingSpec::Set>& units, FB_SIZE_T index,
-			const GroupingSpec::Set& current, ObjectsArray<GroupingSpec::Set>& output)
-		{
-			if (index == units.getCount())
-			{
-				addScratchGroupingSet(output, current);
-				return;
-			}
-
-			GroupingSpec::Set withUnit(pool, current);
-			mergeGroupingSet(withUnit, units[index]);
-			expandCube(units, index + 1, withUnit, output);
-			expandCube(units, index + 1, current, output);
 		}
 
 	private:
@@ -416,7 +387,7 @@ bool GroupingSpec::canOmit(unsigned keyId) const
 {
 	for (const auto& set : sets)
 	{
-		if (!set.dimensions.exist(keyId))
+		if (!set.contains(keyId))
 			return true;
 	}
 
@@ -434,13 +405,7 @@ void GroupingSpec::genBlr(DsqlCompilerScratch* dsqlScratch, dsql_map* map)
 	dsqlScratch->appendUShort(sets.getCount());
 	const unsigned width = (keys->items.getCount() + 7) / 8;
 	for (const auto& set : sets)
-	{
-		UCHAR mask[(MAX_SORT_ITEMS + 7) / 8] = {};
-		for (const auto key : set.dimensions)
-			mask[key / 8] |= 1u << (key % 8);
-
-		dsqlScratch->appendBytes(mask, width);
-	}
+		dsqlScratch->appendBytes(set.mask, width);
 
 	// All three sections use the original map positions. A key need not be
 	// projected, and indicators may refer to it in any order.

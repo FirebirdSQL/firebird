@@ -22,7 +22,8 @@
 #define DSQL_GROUPING_SETS_H
 
 #include "../common/classes/GenericMap.h"
-#include "../common/classes/objects_array.h"
+#include "../common/classes/array.h"
+#include "../jrd/constants.h"
 #include "../dsql/Nodes.h"
 
 namespace Jrd {
@@ -111,24 +112,30 @@ public:
 class GroupingSpec final : public Firebird::PermanentStorage, public Printable
 {
 public:
-	struct Set final : public Printable
+	// Same bit order as blr_grouping_sets. Keys are bound incrementally,
+	// so the final encoded width is only known after the last element.
+	struct Set
 	{
-		explicit Set(MemoryPool& pool)
-			: dimensions(pool)
+		void add(unsigned key)
 		{
+			mask[key / 8] |= 1u << (key % 8);
 		}
 
-		Set(MemoryPool& pool, const Set& other)
-			: ordinal(other.ordinal),
-			  dimensions(pool)
+		bool contains(unsigned key) const
 		{
-			dimensions = other.dimensions;
+			return (mask[key / 8] & (1u << (key % 8))) != 0;
 		}
 
-		Firebird::string internalPrint(NodePrinter& printer) const override;
+		Set operator |(const Set& other) const
+		{
+			Set result;
+			for (unsigned i = 0; i < sizeof(mask); ++i)
+				result.mask[i] = mask[i] | other.mask[i];
 
-		unsigned ordinal = 0;
-		Firebird::SortedArray<unsigned> dimensions;
+			return result;
+		}
+
+		UCHAR mask[(MAX_SORT_ITEMS + 7) / 8] = {};
 	};
 
 	explicit GroupingSpec(MemoryPool& pool)
@@ -142,7 +149,7 @@ public:
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 
 	NestConst<ValueListNode> keys;
-	Firebird::ObjectsArray<Set> sets;
+	Firebird::Array<Set> sets;
 	// References to the same select item must share the key's input contexts.
 	Firebird::NonPooledMap<const ValueExprNode*, ValueExprNode*> boundSelectItems;
 	bool distinct = false;

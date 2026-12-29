@@ -664,6 +664,62 @@ BOOST_AUTO_TEST_CASE(CubeAndExplicitSets)
 	BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 }
 
+BOOST_AUTO_TEST_CASE(GroupingProductOrder)
+{
+	// ROLLUP(a), CUBE(b, c) keeps the left factor as the outer loop.
+	auto roll = clause()->addElement(Type::SIMPLE, list({1}));
+	auto cube = clause()->addElement(Type::SIMPLE, list({2}))->addElement(Type::SIMPLE, list({3}));
+	auto group = clause()->addElement(Type::ROLLUP, nullptr, roll)->addElement(Type::CUBE, nullptr, cube);
+	const auto desc = descriptor(compile(list({10, 20, 30}), group));
+	const Bytes expected = {7, 3, 5, 1, 6, 2, 4, 0};
+	BOOST_CHECK_EQUAL_COLLECTIONS(desc->masks.begin(), desc->masks.end(), expected.begin(), expected.end());
+
+	// ROLLUP((a, b), a), GROUPING SETS ((b), (), (a)) produces two
+	// identical prefixes. DISTINCT keeps their first occurrence in SQL order.
+	for (const bool distinct : {false, true})
+	{
+		auto units = clause()->addElement(Type::SIMPLE, list({1, 2}))->addElement(Type::SIMPLE, list({1}));
+		auto sets = clause()->addElement(Type::SIMPLE, list({2}))->addElement(Type::EMPTY)
+			->addElement(Type::SIMPLE, list({1}));
+		auto product = clause()->addElement(Type::ROLLUP, nullptr, units)
+			->addElement(Type::GROUPING_SETS, nullptr, sets);
+		product->distinct = distinct;
+		const auto result = descriptor(compile(list({10, 20}), product));
+		const Bytes masks = distinct ? Bytes{3, 2, 0, 1} : Bytes{3, 3, 3, 3, 3, 3, 2, 0, 1};
+		BOOST_CHECK_EQUAL_COLLECTIONS(result->masks.begin(), result->masks.end(), masks.begin(), masks.end());
+	}
+}
+
+BOOST_AUTO_TEST_CASE(DistinctGroupingSetLimits)
+{
+	const auto cube = [&](unsigned count)
+	{
+		auto units = clause();
+		for (unsigned i = 0; i < count; ++i)
+			units->addElement(Type::SIMPLE, list({1}));
+
+		auto group = clause()->addElement(Type::CUBE, nullptr, units);
+		group->distinct = true;
+		return group;
+	};
+
+	// All units denote one key, but the limit applies before deduplication.
+	const auto desc = descriptor(compile(list({10}), cube(12)));
+	BOOST_REQUIRE_EQUAL(desc->setCount, 2);
+	BOOST_CHECK_EQUAL(desc->masks[0], 1);
+	BOOST_CHECK_EQUAL(desc->masks[1], 0);
+
+	const auto invalid = [](const status_exception& ex)
+	{
+		return fb_utils::containsErrorCode(ex.value(), isc_dsql_command_err);
+	};
+	for (const unsigned count : {13u, 32u, 65u})
+		BOOST_CHECK_EXCEPTION(compile(list({10}), cube(count)), status_exception, invalid);
+
+	auto product = cube(12)->addElement(Type::ROLLUP, nullptr, clause()->addElement(Type::SIMPLE, list({1})));
+	BOOST_CHECK_EXCEPTION(compile(list({10}), product), status_exception, invalid);
+}
+
 BOOST_AUTO_TEST_CASE(BoundAliasesAndDistinct)
 {
 	// The alias and position denote one key. Only the second key can be absent.
@@ -778,11 +834,11 @@ BOOST_AUTO_TEST_CASE(NullableGroupingExpression)
 		scratch->clientDialect = SQL_DIALECT_V6;
 		GroupingSpec spec(*pool);
 		spec.keys->add(MAKE_const_slong(10));
-		GroupingSpec::Set set(*pool);
-		set.dimensions.add(0);
+		GroupingSpec::Set set;
+		set.add(0);
 		spec.sets.add(set);
 		if (omit)
-			spec.sets.add(GroupingSpec::Set(*pool));
+			spec.sets.add(GroupingSpec::Set{});
 
 		scratch->groupingScope.spec = &spec;
 		auto ctx = FB_NEW_POOL(*pool) dsql_ctx(*pool);
