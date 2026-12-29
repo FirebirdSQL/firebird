@@ -200,6 +200,7 @@ public:
 	ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override;
 
 	void aggInit(thread_db* tdbb, Request* request) const override;
+	void aggFinish(thread_db* tdbb, Request* request) const override;
 	void aggPass(thread_db* tdbb, Request* request, dsc* desc) const override;
 	dsc* aggExecute(thread_db* tdbb, Request* request) const override;
 

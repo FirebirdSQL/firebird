@@ -4,6 +4,7 @@
 #include "../dsql/DsqlCompilerScratch.h"
 #include "../dsql/ExprNodes.h"
 #include "../dsql/GroupingSets.h"
+#include "../dsql/dsql.h"
 #include "../dsql/make_proto.h"
 #include "../dsql/pass1_proto.h"
 #include "../jrd/RecordSourceNodes.h"
@@ -639,6 +640,79 @@ BOOST_AUTO_TEST_CASE(BoundAliasesAndDistinct)
 		BOOST_CHECK(nodeAs<DsqlMapNode>(output->items[1])->setNullable);
 		BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 	}
+}
+
+BOOST_AUTO_TEST_CASE(BoundCastKeys)
+{
+	auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+	GroupingSpec spec(*pool);
+	scratch->activeGroupingSpec = &spec;
+
+	// Each explicit CAST in SELECT, GROUPING and GROUP BY gets its own
+	// field object, even if its resolved type and source are identical.
+	const auto makeCast = [&](SLONG value, SCHAR scale, USHORT precision)
+	{
+		auto field = FB_NEW_POOL(*pool) dsql_fld(*pool);
+		field->precision = precision;
+		auto cast = FB_NEW_POOL(*pool) CastNode(*pool, MAKE_const_slong(value), field);
+		cast->castDesc.makeInt64(scale);
+		return cast;
+	};
+
+	spec.keys->add(makeCast(10, -2, 15));
+	BOOST_CHECK_EQUAL(spec.findKey(scratch, makeCast(10, -2, 15)), 0);
+	BOOST_CHECK_EQUAL(spec.findKey(scratch, makeCast(11, -2, 15)), -1);
+	BOOST_CHECK_EQUAL(spec.findKey(scratch, makeCast(10, -3, 15)), -1);
+	BOOST_CHECK_EQUAL(spec.findKey(scratch, makeCast(10, -2, 16)), -1);
+	BOOST_CHECK_EQUAL(spec.findKey(scratch, MAKE_const_slong(10)), -1);
+
+	// Implicit casts in an IN list may have no castDesc yet.
+	const auto implicitCast = [&]()
+	{
+		auto field = FB_NEW_POOL(*pool) dsql_fld(*pool);
+		field->dtype = dtype_long;
+		field->length = sizeof(SLONG);
+		return FB_NEW_POOL(*pool) CastNode(*pool, MAKE_const_slong(10), field);
+	};
+
+	spec.keys->add(implicitCast());
+	BOOST_CHECK_EQUAL(spec.findKey(scratch, implicitCast()), 1);
+}
+
+BOOST_AUTO_TEST_CASE(WindowAggregateGroupingArgument)
+{
+	auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+	scratch->clientDialect = SQL_DIALECT_V6;
+	scratch->inSelectList = 1;
+	GroupingSpec spec(*pool);
+	spec.keys->add(MAKE_const_slong(10));
+	scratch->activeGroupingSpec = &spec;
+	scratch->activeGroupingSelectList = scratch->activeGroupingKeys = spec.keys;
+	scratch->activeGroupingScopeLevel = scratch->scopeLevel;
+
+	const auto counter = [&]()
+	{
+		auto indicator = FB_NEW_POOL(*pool) GroupingNode(*pool, list({1}), false);
+		return FB_NEW_POOL(*pool) CountAggNode(*pool, false, false, indicator);
+	};
+	const auto over = [&](AggNode* aggregate)
+	{
+		auto window = FB_NEW_POOL(*pool) WindowClause(*pool);
+		return FB_NEW_POOL(*pool) OverNode(*pool, aggregate, window);
+	};
+
+	auto result = nodeAs<OverNode>(over(counter())->dsqlPass(scratch));
+	BOOST_REQUIRE(result);
+	auto aggregate = nodeAs<AggNode>(result->aggExpr);
+	BOOST_REQUIRE(aggregate);
+	BOOST_CHECK(nodeIs<GroupingNode>(aggregate->arg));
+
+	// OVER applies only to the outer aggregate.
+	auto nested = FB_NEW_POOL(*pool) SumAggNode(*pool, false, false, counter());
+	BOOST_CHECK_THROW(over(nested)->dsqlPass(scratch), status_exception);
+	BOOST_CHECK_THROW(counter()->dsqlPass(scratch), status_exception);
+	BOOST_CHECK(!scratch->windowAggregate);
+	BOOST_CHECK_EQUAL(scratch->inAggregateFunction, 0);
 }
 
 BOOST_AUTO_TEST_CASE(ScalarSubqueryKey)

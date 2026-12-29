@@ -24,8 +24,10 @@
 #include "../jrd/align.h"
 #include "../jrd/jrd.h"
 #include "../jrd/req.h"
+#include "../dsql/ExprNodes.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/evl_proto.h"
+#include "../jrd/intl_proto.h"
 #include "../jrd/met_proto.h"
 #include "../jrd/mov_proto.h"
 #include "../jrd/vio_proto.h"
@@ -40,9 +42,16 @@ using namespace Jrd;
 // --------------------------
 
 BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next)
+	: BufferedStream(nullptr, csb, next, nullptr)
+{}
+
+BufferedStream::BufferedStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
+		NestValueArray* projection)
 	: BaseBufferedStream(csb),
 	  m_next(next),
-	  m_map(csb->csb_pool)
+	  m_map(csb->csb_pool),
+	  m_projection(csb->csb_pool),
+	  m_expressions(csb->csb_pool)
 {
 	fb_assert(m_next);
 
@@ -97,7 +106,42 @@ BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next)
 		fields.add(desc);
 	}
 
+	// Reuse input fields where possible. Compute the remaining expressions
+	// once, while the original streams (including outer joins) are current.
+	if (projection)
+	{
+		for (auto& expression : *projection)
+		{
+			auto id = fields.getCount();
+			if (const auto field = nodeAs<FieldNode>(expression))
+			{
+				for (unsigned i = 0; i < m_map.getCount(); ++i)
+				{
+					const auto& entry = m_map[i];
+					if (entry.map_type == FieldMap::REGULAR_FIELD &&
+						entry.map_stream == field->fieldStream && entry.map_id == field->fieldId)
+					{
+						id = i;
+						break;
+					}
+				}
+			}
+
+			if (id == fields.getCount())
+			{
+				dsc result;
+				expression->getDesc(tdbb, csb, &result);
+				fields.add(result);
+				m_expressions.add(expression);
+			}
+
+			m_projection.add(static_cast<USHORT>(id));
+		}
+	}
+
 	const FB_SIZE_T count = fields.getCount();
+	if (count > MAX_USHORT)
+		ERR_post(Arg::Gds(isc_imp_exc) << Arg::Gds(isc_random) << "Too many buffered fields");
 	Format* const format = Format::newFormat(csb->csb_pool, count);
 	format->fmt_length = FLAG_BYTES(count);
 
@@ -115,6 +159,20 @@ BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next)
 	m_format = format;
 }
 
+dsc* BufferedStream::getProjectedValue(thread_db* tdbb, Request* request, unsigned index,
+	dsc& temp) const
+{
+	const auto impure = request->getImpure<Impure>(m_impure);
+	const auto record = impure->irsb_buffer->getTempRecord();
+	if (!EVL_field(nullptr, record, m_projection[index], &temp))
+		return nullptr;
+
+	if (temp.dsc_dtype == dtype_text)
+		INTL_adjust_text_descriptor(tdbb, &temp);
+
+	return &temp;
+}
+
 void BufferedStream::internalOpen(thread_db* tdbb) const
 {
 	Request* const request = tdbb->getRequest();
@@ -125,6 +183,7 @@ void BufferedStream::internalOpen(thread_db* tdbb) const
 	m_next->open(tdbb);
 
 	delete impure->irsb_buffer;
+	impure->irsb_buffer = nullptr;
 	MemoryPool& pool = *tdbb->getDefaultPool();
 	impure->irsb_buffer = FB_NEW_POOL(pool) RecordBuffer(pool, m_format);
 
@@ -217,6 +276,18 @@ bool BufferedStream::internalGetRecord(thread_db* tdbb) const
 			default:
 				fb_assert(false);
 			}
+		}
+
+		USHORT fieldId = static_cast<USHORT>(m_map.getCount());
+		for (const auto& expression : m_expressions)
+		{
+			if (const auto value = EVL_expr(tdbb, request, expression))
+			{
+				buffer_record->clearNull(fieldId);
+				EVL_field(nullptr, buffer_record, fieldId, &to);
+				MOV_move(tdbb, value, &to, true);
+			}
+			++fieldId;
 		}
 
 		// Put the record into the buffer

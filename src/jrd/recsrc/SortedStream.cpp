@@ -222,42 +222,32 @@ Sort* SortedStream::init(thread_db* tdbb) const
 
 void SortedStream::SortMap::putRecord(thread_db* tdbb, Request* request, UCHAR* data) const
 {
-	dsc to, temp;
+	dsc temp;
 
 	// All unused bytes must be zero for comparisons of the encoded keys.
 	memset(data, 0, length);
 
-	for (const Item* item = items.begin(); item < items.end(); ++item)
+	for (const auto& item : items)
 	{
-		to = item->desc;
-		to.dsc_address = data + (IPTR) to.dsc_address;
-		bool flag = false;
 		dsc* from = nullptr;
-
-		if (item->node)
-		{
-			from = EVL_expr(tdbb, request, item->node);
-			if (!from)
-				flag = true;
-		}
+		if (item.node)
+			from = EVL_expr(tdbb, request, item.node);
 		else
 		{
-			from = &temp;
-
-			record_param* const rpb = &request->req_rpb[item->stream];
-
-			if (item->fieldId < 0)
+			const auto rpb = &request->req_rpb[item.stream];
+			if (item.fieldId < 0)
 			{
-				switch (item->fieldId)
+				auto address = data + (IPTR) item.desc.dsc_address;
+				switch (item.fieldId)
 				{
 				case ID_TRANS:
-					*reinterpret_cast<SINT64*>(to.dsc_address) = rpb->rpb_transaction_nr;
+					*reinterpret_cast<SINT64*>(address) = rpb->rpb_transaction_nr;
 					break;
 				case ID_DBKEY:
-					*reinterpret_cast<SINT64*>(to.dsc_address) = rpb->rpb_number.getValue();
+					*reinterpret_cast<SINT64*>(address) = rpb->rpb_number.getValue();
 					break;
 				case ID_DBKEY_VALID:
-					*to.dsc_address = (UCHAR) rpb->rpb_number.isValid();
+					*address = (UCHAR) rpb->rpb_number.isValid();
 					break;
 				default:
 					fb_assert(false);
@@ -265,28 +255,29 @@ void SortedStream::SortMap::putRecord(thread_db* tdbb, Request* request, UCHAR* 
 				continue;
 			}
 
-			if (!EVL_field(rpb->rpb_relation, rpb->rpb_record, item->fieldId, from))
-				flag = true;
+			if (EVL_field(rpb->rpb_relation, rpb->rpb_record, item.fieldId, &temp))
+				from = &temp;
 		}
 
-		*(data + item->flagOffset) = flag ? TRUE : FALSE;
-
-		if (!flag)
-		{
-			// If an INTL string is moved into the key portion of the sort record,
-			// then we want to sort by language dependent order
-
-			if (IS_INTL_DATA(&item->desc) && (IPTR) item->desc.dsc_address < keyLength)
-			{
-				INTL_string_to_key(tdbb, INTL_INDEX_TYPE(&item->desc), from, &to,
-					(flags & FLAG_UNIQUE ? INTL_KEY_UNIQUE : INTL_KEY_SORT));
-			}
-			else
-			{
-				MOV_move(tdbb, from, &to, true);
-			}
-		}
+		putValue(tdbb, data, item, from);
 	}
+}
+
+void SortedStream::SortMap::putValue(thread_db* tdbb, UCHAR* data, const Item& item, dsc* from) const
+{
+	data[item.flagOffset] = from ? FALSE : TRUE;
+	if (!from)
+		return;
+
+	auto to = item.desc;
+	to.dsc_address = data + (IPTR) item.desc.dsc_address;
+	if (IS_INTL_DATA(&item.desc) && (IPTR) item.desc.dsc_address < keyLength)
+	{
+		INTL_string_to_key(tdbb, INTL_INDEX_TYPE(&item.desc), from, &to,
+			(flags & FLAG_UNIQUE ? INTL_KEY_UNIQUE : INTL_KEY_SORT));
+	}
+	else
+		MOV_move(tdbb, from, &to, true);
 }
 
 bool SortedStream::compareKeys(const UCHAR* p, const UCHAR* q) const

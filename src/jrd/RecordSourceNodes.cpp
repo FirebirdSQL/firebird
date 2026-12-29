@@ -2561,13 +2561,8 @@ RecordSource* AggregateSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool
 	// into the input or apply the scalar MIN/MAX shortcut here.
 	if (isGroupingSets())
 	{
-		if (!GroupingSetsStream::supports(*rse, *groupingSets, *map))
-		{
-			ERR_post(Arg::Gds(isc_wish_list) <<
-				Arg::Gds(isc_random) << "Native grouping sets execution for this query");
-		}
-
 		const auto input = opt->compile(rse, nullptr);
+		opt->generateAggregateDistincts(map);
 		return FB_NEW_POOL(csb->csb_pool) GroupingSetsStream(tdbb, csb, stream,
 			groupingSets, map, input);
 	}

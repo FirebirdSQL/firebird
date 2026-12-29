@@ -827,6 +827,7 @@ namespace Jrd
 				dsc descriptor, SortDirection direction, NullsPlacement nullOrder);
 			void finish(ULONG size);
 			void putRecord(thread_db* tdbb, Request* request, UCHAR* data) const;
+			void putValue(thread_db* tdbb, UCHAR* data, const Item& item, dsc* from) const;
 
 			ULONG length;			// sort record length
 			ULONG keyLength;		// key length
@@ -1052,6 +1053,12 @@ namespace Jrd
 			return m_next->getRecord(tdbb);
 		}
 
+		dsc* getGroupValue(thread_db* tdbb, Request* request, const ValueExprNode* node,
+			unsigned /*index*/, dsc& /*temp*/) const
+		{
+			return EVL_expr(tdbb, request, node);
+		}
+
 		void aggInit(thread_db* tdbb, Request* request, const MapNode* map) const;
 		bool aggPass(thread_db* tdbb, Request* request,
 			const NestValueArray& sourceList, const NestValueArray& targetList) const;
@@ -1072,10 +1079,11 @@ namespace Jrd
 				 ptrValue != endValue;
 				 ++ptrValue)
 			{
-				const ValueExprNode* from = *ptrValue;
-				impure_value* target = &values[ptrValue - group->begin()];
-
-				dsc* desc = EVL_expr(tdbb, request, from);
+				const unsigned index = ptrValue - group->begin();
+				impure_value* target = &values[index];
+				dsc temp;
+				const auto desc = static_cast<const ThisType*>(this)->getGroupValue(
+					tdbb, request, *ptrValue, index, temp);
 
 				if (!desc)
 					target->vlu_desc.dsc_address = nullptr;
@@ -1139,9 +1147,8 @@ namespace Jrd
 			ULONG positionOffset;
 			unsigned nextSet;
 			UCHAR positions[MAX_UCHAR];
+			UCHAR keyIds[MAX_UCHAR];
 		};
-
-		static bool supports(const RseNode& rse, const GroupingSetsDesc& grouping, const MapNode& map);
 
 		GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
 			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next);
@@ -1149,6 +1156,8 @@ namespace Jrd
 		void close(thread_db* tdbb) const override;
 		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
 		bool fetchRecord(thread_db* tdbb, Request* request) const;
+		dsc* getGroupValue(thread_db* tdbb, Request* request, const ValueExprNode* node,
+			unsigned index, dsc& temp) const;
 
 		void groupRecord(thread_db* /*tdbb*/, Request* /*request*/, bool /*first*/) const
 		{}
@@ -1162,7 +1171,6 @@ namespace Jrd
 		void startSet(thread_db* tdbb, Request* request, Impure* impure, unsigned occurrence) const;
 
 		const GroupingSetsDesc& m_grouping;
-		Firebird::Array<dsc> m_keyDescs;
 	};
 
 	class WindowedStream : public RecordSource
@@ -1380,6 +1388,15 @@ namespace Jrd
 
 	public:
 		BufferedStream(CompilerScratch* csb, RecordSource* next);
+		BufferedStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
+			NestValueArray* projection);
+
+		const dsc& getProjectedDesc(unsigned index) const
+		{
+			return m_format->fmt_desc[m_projection[index]];
+		}
+
+		dsc* getProjectedValue(thread_db* tdbb, Request* request, unsigned index, dsc& temp) const;
 
 		void close(thread_db* tdbb) const override;
 
@@ -1412,6 +1429,8 @@ namespace Jrd
 	private:
 		NestConst<RecordSource> m_next;
 		Firebird::HalfStaticArray<FieldMap, OPT_STATIC_ITEMS> m_map;
+		Firebird::Array<USHORT> m_projection;
+		NestValueArray m_expressions;
 		const Format* m_format;
 	};
 

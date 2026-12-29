@@ -123,6 +123,13 @@ AggNode* AggNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 				  Arg::Gds(isc_dsql_agg_ref_err));
 	}
 
+	if (dsqlScratch->windowAggregate)
+	{
+		// A nested ordinary aggregate still sees the ungrouped input.
+		AutoSetRestore<bool> windowAggregate(&dsqlScratch->windowAggregate, false);
+		return dsqlCopy(dsqlScratch);
+	}
+
 	AutoSetRestore<USHORT> autoInAggregateFunction(&dsqlScratch->inAggregateFunction,
 		static_cast<USHORT>(dsqlScratch->inAggregateFunction + 1));
 
@@ -1965,6 +1972,19 @@ void ListAggNode::aggInit(thread_db* tdbb, Request* request) const
 	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
 	impure->vlu_blob = NULL;
 	impure->vlu_desc.dsc_dtype = 0;
+}
+
+void ListAggNode::aggFinish(thread_db* tdbb, Request* request) const
+{
+	AggNode::aggFinish(tdbb, request);
+
+	// If accumulation failed, the partial blob never reached execute().
+	const auto impure = request->getImpure<impure_value_ex>(impureOffset);
+	if (auto blob = impure->vlu_blob)
+	{
+		impure->vlu_blob = nullptr;
+		blob->BLB_cancel(tdbb);
+	}
 }
 
 void ListAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const

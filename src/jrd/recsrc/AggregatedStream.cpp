@@ -18,6 +18,7 @@
  */
 
 #include "firebird.h"
+#include <exception>
 #include "../jrd/jrd.h"
 #include "../dsql/Nodes.h"
 #include "../dsql/ExprNodes.h"
@@ -96,10 +97,19 @@ void BaseAggWinStream<ThisType, NextType>::close(thread_db* tdbb) const
 
 	if (impure->irsb_flags & irsb_open)
 	{
-		if (m_groupMap)
-			aggFinish(tdbb, request, m_groupMap);
-
 		impure->irsb_flags &= ~irsb_open;
+
+		try
+		{
+			if (m_groupMap)
+				aggFinish(tdbb, request, m_groupMap);
+		}
+		catch (const Exception&)
+		{
+			// A failing ON FINISH must not keep the input buffer open.
+			m_next->close(tdbb);
+			throw;
+		}
 
 		m_next->close(tdbb);
 	}
@@ -300,22 +310,31 @@ void BaseAggWinStream<ThisType, NextType>::aggExecute(thread_db* tdbb, Request* 
 	}
 }
 
-// Finalize a sort for distinct aggregate
+// Release every aggregate even if a user-defined finalizer fails.
 template <typename ThisType, typename NextType>
 void BaseAggWinStream<ThisType, NextType>::aggFinish(thread_db* tdbb, Request* request,
 	const MapNode* map) const
 {
-	const NestConst<ValueExprNode>* const sourceEnd = map->sourceList.end();
+	std::exception_ptr failure;
 
-	for (const NestConst<ValueExprNode>* source = map->sourceList.begin();
-		 source != sourceEnd;
-		 ++source)
+	for (const auto& source : map->sourceList)
 	{
-		const AggNode* aggNode = nodeAs<AggNode>(*source);
-
-		if (aggNode)
-			aggNode->aggFinish(tdbb, request);
+		if (const auto aggNode = nodeAs<AggNode>(source))
+		{
+			try
+			{
+				aggNode->aggFinish(tdbb, request);
+			}
+			catch (const Exception&)
+			{
+				if (!failure)
+					failure = std::current_exception();
+			}
+		}
 	}
+
+	if (failure)
+		std::rethrow_exception(failure);
 }
 
 // Look for change in the values of a group/order.
@@ -333,10 +352,9 @@ int BaseAggWinStream<ThisType, NextType>::lookForChange(thread_db* tdbb, Request
 		int sortDirection = 1;
 		int nullsPlacement = 1;
 
+		const unsigned index = ptrValue - group->begin();
 		if (sort)
 		{
-			unsigned index = ptrValue - group->begin();
-
 			if (sort->direction[index] == ORDER_DESC)
 				sortDirection = -1;
 
@@ -344,10 +362,10 @@ int BaseAggWinStream<ThisType, NextType>::lookForChange(thread_db* tdbb, Request
 				nullsPlacement = -1;
 		}
 
-		const ValueExprNode* from = *ptrValue;
-		impure_value* vtemp = &values[ptrValue - group->begin()];
-
-		dsc* desc = EVL_expr(tdbb, request, from);
+		impure_value* vtemp = &values[index];
+		dsc temp;
+		const auto desc = static_cast<const ThisType*>(this)->getGroupValue(
+			tdbb, request, *ptrValue, index, temp);
 		int n;
 
 		if (!desc)

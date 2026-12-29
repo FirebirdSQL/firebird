@@ -356,6 +356,7 @@ public:
 	USHORT inHavingClause = 0;				// processing "having clause"
 	USHORT inOrderByClause = 0;				// processing "order by clause"
 	USHORT inAggregateFunction = 0;			// processing aggregate function arguments
+	bool windowAggregate = false;			// direct aggregate of an OVER clause
 	ValueListNode* activeGroupingKeys = nullptr;	// resolved dimensions of the current grouping branch
 	GroupingSpec* activeGroupingSpec = nullptr;	// bound once for all native grouping sets
 	const Firebird::SortedArray<unsigned>* activeGroupingSet = nullptr;

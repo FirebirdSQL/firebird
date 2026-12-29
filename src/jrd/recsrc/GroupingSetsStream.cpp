@@ -67,54 +67,12 @@ void GroupingOutput::emit(thread_db* tdbb, Record* record, const GroupingSetsDes
 }
 
 
-// Only replay inputs whose values are preserved by BufferedStream. In
-// particular, do not evaluate arbitrary expressions once per occurrence.
-bool GroupingSetsStream::supports(const RseNode& rse, const GroupingSetsDesc& grouping,
-	const MapNode& map)
-{
-	if (rse.rse_relations.getCount() != 1 || !nodeIs<RelationSourceNode>(rse.rse_relations[0]))
-		return false;
-
-	const auto stream = rse.rse_relations[0]->getStream();
-	const auto simple = [stream](const ValueExprNode* node)
-	{
-		const auto field = nodeAs<FieldNode>(node);
-		return (field && field->fieldStream == stream) || nodeIs<LiteralNode>(node);
-	};
-
-	for (const auto& key : grouping.keys)
-	{
-		if (!simple(key))
-			return false;
-	}
-
-	for (const auto& source : map.sourceList)
-	{
-		const auto agg = nodeAs<AggNode>(source);
-		if (agg->distinct || agg->sort || (agg->arg && !simple(agg->arg)) ||
-			(agg->aggInfo.blr != blr_agg_count2 && agg->aggInfo.blr != blr_agg_total))
-		{
-			return false;
-		}
-	}
-
-	return true;
-}
-
 GroupingSetsStream::GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
 		GroupingSetsDesc* grouping, MapNode* map, RecordSource* next)
 	: BaseAggWinStream(tdbb, csb, stream, &grouping->keys, map, false,
-		FB_NEW_POOL(csb->csb_pool) BufferedStream(csb, next)),
-	  m_grouping(*grouping),
-	  m_keyDescs(csb->csb_pool)
+		FB_NEW_POOL(csb->csb_pool) BufferedStream(tdbb, csb, next, &grouping->keys)),
+	  m_grouping(*grouping)
 {
-	for (auto& key : grouping->keys)
-	{
-		dsc desc;
-		key->getDesc(tdbb, csb, &desc);
-		m_keyDescs.add(desc);
-	}
-
 	m_cardinality = 0;
 	for (unsigned i = 0; i < grouping->setCount; ++i)
 	{
@@ -165,6 +123,7 @@ void GroupingSetsStream::startSet(thread_db* tdbb, Request* request, Impure* imp
 		if (m_grouping.contains(occurrence, i))
 		{
 			impure->positions[i] = static_cast<UCHAR>(group.getCount());
+			impure->keyIds[group.getCount()] = static_cast<UCHAR>(i);
 			group.add(m_grouping.keys[i]);
 		}
 	}
@@ -183,13 +142,10 @@ void GroupingSetsStream::startSet(thread_db* tdbb, Request* request, Impure* imp
 	map.flags = SortedStream::FLAG_UNIQUE;
 	map.items.getBuffer(group.getCount());
 	map.keyItems.getBuffer(2 * group.getCount());
-	for (unsigned i = 0; i < m_grouping.keys.getCount(); ++i)
+	for (unsigned i = 0; i < group.getCount(); ++i)
 	{
-		if (m_grouping.contains(occurrence, i))
-		{
-			map.makeKey(tdbb, impure->positions[i], m_grouping.keys[i], m_keyDescs[i],
-				ORDER_ASC, NULLS_DEFAULT);
-		}
+		const auto keyId = impure->keyIds[i];
+		map.makeKey(tdbb, i, group[i], m_next->getProjectedDesc(keyId), ORDER_ASC, NULLS_DEFAULT);
 	}
 
 	impure->positionOffset = map.keyLength;
@@ -205,11 +161,24 @@ void GroupingSetsStream::startSet(thread_db* tdbb, Request* request, Impure* imp
 		ULONG* data = nullptr;
 		impure->sort->put(tdbb, &data);
 		auto bytes = reinterpret_cast<UCHAR*>(data);
-		map.putRecord(tdbb, request, bytes);
+		memset(bytes, 0, map.length);
+		for (unsigned i = 0; i < group.getCount(); ++i)
+		{
+			dsc temp;
+			const auto value = m_next->getProjectedValue(tdbb, request, impure->keyIds[i], temp);
+			map.putValue(tdbb, bytes, map.items[i], value);
+		}
 		memcpy(bytes + impure->positionOffset, &position, sizeof(position));
 		++position;
 	}
 	impure->sort->sort(tdbb);
+}
+
+dsc* GroupingSetsStream::getGroupValue(thread_db* tdbb, Request* request,
+	const ValueExprNode* /*node*/, unsigned index, dsc& temp) const
+{
+	const auto impure = request->getImpure<Impure>(m_impure);
+	return m_next->getProjectedValue(tdbb, request, impure->keyIds[index], temp);
 }
 
 bool GroupingSetsStream::fetchRecord(thread_db* tdbb, Request* request) const

@@ -3682,7 +3682,32 @@ bool CastNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other
 	const CastNode* o = nodeAs<CastNode>(other);
 	fb_assert(o);
 
-	return dsqlField == o->dsqlField && format == o->format;
+	if (format != o->format)
+		return false;
+
+	if (dsqlField == o->dsqlField)
+		return true;
+
+	// Match bound grouping expressions by their resolved target type.
+	// Implicit casts introduced by IN lists only have a field descriptor.
+	if (!dsqlScratch->activeGroupingSpec || !dsqlField || !o->dsqlField)
+		return false;
+
+	auto left = castDesc;
+	auto right = o->castDesc;
+	if (left.isUnknown())
+		DsqlDescMaker::fromField(&left, dsqlField);
+	if (right.isUnknown())
+		DsqlDescMaker::fromField(&right, o->dsqlField);
+
+	return !left.isUnknown() && DSC_EQUIV(&left, &right, true) &&
+		left.dsc_sub_type == right.dsc_sub_type &&
+		dsqlField->precision == o->dsqlField->precision &&
+		dsqlField->notNull == o->dsqlField->notNull &&
+		dsqlField->fullDomain == o->dsqlField->fullDomain &&
+		dsqlField->fieldSource == o->dsqlField->fieldSource &&
+		dsqlField->typeOfTable == o->dsqlField->typeOfTable &&
+		dsqlField->typeOfName == o->dsqlField->typeOfName;
 }
 
 bool CastNode::sameAs(const ExprNode* other, bool ignoreStreams) const
@@ -9981,7 +10006,7 @@ ValueExprNode* OverNode::dsqlFieldRemapper(FieldRemapper& visitor)
 			for (auto child : holder.refs)
 			{
 				if (*child)
-					*child = (*child)->dsqlFieldRemapper(visitor);
+					*child = visitor.visit(*child);
 			}
 
 			doDsqlFieldRemapper(visitor, window);
@@ -10047,7 +10072,15 @@ ValueExprNode* OverNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	else
 		refWindow = window;
 
-	ValueExprNode* const compiledAggExpr = doDsqlPass(dsqlScratch, aggExpr);
+	ValueExprNode* compiledAggExpr;
+	{
+		// A window aggregate consumes already grouped rows. Its arguments
+		// and FILTER can reference indicators from the underlying grouping.
+		AutoSetRestore<bool> windowAggregate(&dsqlScratch->windowAggregate,
+			dsqlScratch->activeGroupingSpec != nullptr);
+		compiledAggExpr = doDsqlPass(dsqlScratch, aggExpr);
+	}
+
 	const auto aggNode = nodeAs<AggNode>(compiledAggExpr);
 
 	if (!aggNode)
