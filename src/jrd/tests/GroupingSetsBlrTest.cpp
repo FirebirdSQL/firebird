@@ -7,6 +7,7 @@
 #include "../dsql/make_proto.h"
 #include "../dsql/pass1_proto.h"
 #include "../jrd/RecordSourceNodes.h"
+#include "../jrd/cmp_proto.h"
 #include "../jrd/par_proto.h"
 #include "../yvalve/gds_proto.h"
 
@@ -66,12 +67,16 @@ struct GroupingSetsParser
 		return desc;
 	}
 
+	CompilerScratch* parseBlr(const Bytes& blr)
+	{
+		return PAR_parse(context, blr.data(), static_cast<ULONG>(blr.size()), false, 0, nullptr);
+	}
+
 	ISC_STATUS parse(const Bytes& blr)
 	{
 		try
 		{
-			AutoPtr<CompilerScratch> csb(PAR_parse(context, blr.data(),
-				static_cast<unsigned>(blr.size()), false, 0, nullptr));
+			AutoPtr<CompilerScratch> csb(parseBlr(blr));
 			return 0;
 		}
 		catch (const status_exception& ex)
@@ -178,9 +183,7 @@ BOOST_AUTO_TEST_CASE(RollupDescriptor)
 		BOOST_CHECK_EQUAL(desc->indicator(i, 1), expected[i]);
 	}
 
-	// Until execution is implemented, a valid descriptor must be recognized
-	// and rejected as unsupported, not interpreted as a scalar aggregate.
-	BOOST_CHECK_EQUAL(parse(aggregate(rollup)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(rollup)), 0);
 }
 
 BOOST_AUTO_TEST_CASE(EmptyAndRepeatedSets)
@@ -189,7 +192,7 @@ BOOST_AUTO_TEST_CASE(EmptyAndRepeatedSets)
 	const auto desc = descriptor(empty);
 	BOOST_CHECK_EQUAL(desc->setCount, 2);
 	BOOST_CHECK(desc->masks.isEmpty());
-	BOOST_CHECK_EQUAL(parse(aggregate(empty)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(empty)), 0);
 
 	// Interleave the three types of output fields. Repeat a set and an argument.
 	const Bytes repeated = {blr_grouping_sets, 1, 1, blr_null, 3, 0, 1, 0, 1,
@@ -198,7 +201,7 @@ BOOST_AUTO_TEST_CASE(EmptyAndRepeatedSets)
 	BOOST_CHECK_EQUAL(other->indicator(0, 0), 0);
 	BOOST_CHECK_EQUAL(other->indicator(1, 0), 3);
 	BOOST_CHECK_EQUAL(other->indicator(2, 0), 0);
-	BOOST_CHECK_EQUAL(parse(aggregate(repeated)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(repeated)), 0);
 }
 
 BOOST_AUTO_TEST_CASE(LargeMasksAndIndicators)
@@ -219,14 +222,14 @@ BOOST_AUTO_TEST_CASE(LargeMasksAndIndicators)
 	BOOST_CHECK(desc->contains(0, 254));
 	BOOST_CHECK_EQUAL(desc->indicator(0, 0), 0);
 	BOOST_CHECK_EQUAL(desc->indicator(1, 0), std::numeric_limits<SINT64>::max());
-	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 	std::string output;
 	BOOST_CHECK_EQUAL(printBlr(aggregate(body), output), 0);
 
 	Bytes many = {blr_grouping_sets, 1, 1, blr_null, 0, 16};
 	many.insert(many.end(), 4096, 1);
 	many.insert(many.end(), {0, 0, 0, 0, blr_map, 0, 0});
-	BOOST_CHECK_EQUAL(parse(aggregate(many)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(many)), 0);
 }
 
 BOOST_AUTO_TEST_CASE(PrintAndLegacy)
@@ -337,6 +340,147 @@ BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_FIXTURE_TEST_SUITE(GroupingSetsCompilerSuite, GroupingSetsCompiler)
 
+BOOST_AUTO_TEST_CASE(CompileAndCopyGroupingSets)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	BOOST_REQUIRE(source->isGroupingSets());
+	BOOST_CHECK(!source->isScalarAggregate());
+	BOOST_CHECK(!source->group);
+
+	StreamType remap[STREAM_MAP_LENGTH] = {};
+	NodeCopier copier(*pool, csb, remap);
+	auto copy = source->copy(context, copier);
+	BOOST_CHECK_NE(copy->getStream(), source->getStream());
+	BOOST_CHECK_EQUAL(copy->map->shellStream, copy->getStream());
+	BOOST_CHECK_EQUAL(nodeAs<FieldNode>(copy->map->targetList[0])->fieldStream, copy->getStream());
+	BOOST_REQUIRE(copy->groupingSets.getObject() != source->groupingSets.getObject());
+	BOOST_CHECK(copy->groupingSets->masks.begin() != source->groupingSets->masks.begin());
+	BOOST_CHECK_NE(copy->groupingSets->indicators[1].keys.begin(),
+		source->groupingSets->indicators[1].keys.begin());
+	BOOST_CHECK_EQUAL(copy->groupingSets->indicator(2, 1), 5);
+
+	copy->pass1(context, csb);
+	copy->pass2Rse(context, csb);
+	const auto format = csb->csb_rpt[copy->getStream()].csb_format;
+	BOOST_REQUIRE(format);
+	BOOST_REQUIRE_EQUAL(format->fmt_count, 5);
+	BOOST_CHECK(format->fmt_desc[0].isNullable());
+	BOOST_CHECK(format->fmt_desc[1].isNullable());
+	BOOST_CHECK_EQUAL(format->fmt_desc[2].dsc_dtype, dtype_long);
+	BOOST_CHECK_EQUAL(format->fmt_desc[3].dsc_dtype, dtype_int64);
+	BOOST_CHECK(!format->fmt_desc[3].isNullable());
+	BOOST_CHECK_NE(format->fmt_desc[4].dsc_dtype, dtype_unknown);
+}
+
+BOOST_AUTO_TEST_CASE(InterleavedGroupingOutputs)
+{
+	// Key 0 is present in all sets. Key 1 can be omitted. The aggregate
+	// sits between the two key fields and the indicator precedes both.
+	const auto blr = aggregate({blr_grouping_sets, 1, 2,
+		blr_literal, blr_long, 0, 1, 0, 0, 0, blr_literal, blr_short, 0, 2, 0,
+		2, 0, 3, 1, 2, 0, 3, 0, 0, 1, 0, 1,
+		1, 0, 0, 0, 2, 1, 0, blr_map, 1, 0, 2, 0, blr_agg_count});
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	const auto format = csb->csb_rpt[source->getStream()].csb_format;
+	BOOST_REQUIRE(format);
+	BOOST_REQUIRE_EQUAL(format->fmt_count, 4);
+	BOOST_CHECK_EQUAL(format->fmt_desc[0].dsc_dtype, dtype_int64);
+	BOOST_CHECK_EQUAL(format->fmt_desc[1].dsc_dtype, dtype_short);
+	BOOST_CHECK(format->fmt_desc[1].isNullable());
+	BOOST_CHECK_EQUAL(format->fmt_desc[2].dsc_dtype, dtype_int64);
+	BOOST_CHECK_EQUAL(format->fmt_desc[3].dsc_dtype, dtype_long);
+	BOOST_CHECK(!format->fmt_desc[3].isNullable());
+	IPTR offset = FLAG_BYTES(format->fmt_count);
+	for (const auto& field : format->fmt_desc)
+	{
+		const auto start = reinterpret_cast<IPTR>(field.dsc_address);
+		BOOST_CHECK_GE(start, offset);
+		offset = start + field.dsc_length;
+	}
+	BOOST_CHECK_EQUAL(format->fmt_length, offset);
+}
+
+BOOST_AUTO_TEST_CASE(NoGroupingOutputs)
+{
+	const auto blr = aggregate({blr_grouping_sets, 1, 0, 2, 0, 0, 0, 0, 0, blr_map, 0, 0});
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	BOOST_CHECK(!source->isScalarAggregate());
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	const auto format = csb->csb_rpt[source->getStream()].csb_format;
+	BOOST_REQUIRE(format);
+	BOOST_CHECK_EQUAL(format->fmt_count, 0);
+	BOOST_CHECK_EQUAL(format->fmt_length, FLAG_BYTES(0));
+}
+
+BOOST_AUTO_TEST_CASE(GroupingRecordSizeLimit)
+{
+	// Project the same 1 KiB key repeatedly. At the limit the data alone
+	// would fit, but the record must also include the NULL bitmap.
+	constexpr unsigned length = 1024;
+	constexpr unsigned count = MAX_RECORD_SIZE / length;
+	const auto recordLength = [&](unsigned fields)
+	{
+		Bytes body = {blr_grouping_sets, 1, 1, blr_cast, blr_text2, 0, 0,
+			length & 0xFF, length >> 8, blr_null,
+			1, 0, 1, static_cast<UCHAR>(fields), static_cast<UCHAR>(fields >> 8)};
+		for (unsigned i = 0; i < fields; ++i)
+			body.insert(body.end(), {static_cast<UCHAR>(i), static_cast<UCHAR>(i >> 8), 0});
+		body.insert(body.end(), {0, 0, blr_map, 0, 0});
+
+		const auto blr = aggregate(body);
+		AutoPtr<CompilerScratch> csb(parseBlr(blr));
+		auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+		source->pass1(context, csb);
+		source->pass2Rse(context, csb);
+		return csb->csb_rpt[source->getStream()].csb_format->fmt_length;
+	};
+
+	BOOST_CHECK_EQUAL(recordLength(count - 1), FLAG_BYTES(count - 1) + (count - 1) * length);
+	BOOST_CHECK_EXCEPTION(recordLength(count), status_exception, [](const status_exception& ex)
+		{ return fb_utils::containsErrorCode(ex.value(), isc_rec_size_err); });
+}
+
+BOOST_AUTO_TEST_CASE(DependenciesOfUnprojectedKey)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	const auto outer = csb->nextStream();
+	CMP_csb_element(csb, outer);
+
+	// Key 2 has no key output. Its only reference to the outer stream
+	// must be visible to the optimizer even before choosing a sort order.
+	source->groupingSets->keys[2] = PAR_gen_field(context, outer, 1);
+	BOOST_CHECK(!source->computable(csb, source->getStream(), false, nullptr));
+	csb->csb_rpt[outer].activate();
+	BOOST_CHECK(source->computable(csb, source->getStream(), false, nullptr));
+	SortedStreamList deps;
+	source->findDependentFromStreams(csb, source->getStream(), &deps);
+	BOOST_REQUIRE_EQUAL(deps.getCount(), 1u);
+	BOOST_CHECK_EQUAL(deps[0], outer);
+
+	const auto other = csb->nextStream();
+	CMP_csb_element(csb, other);
+	StreamType remap[STREAM_MAP_LENGTH] = {};
+	remap[outer] = other;
+	NodeCopier copier(*pool, csb, remap);
+	auto copy = source->copy(context, copier);
+	SortedStreamList streams;
+	copy->collectStreams(streams);
+	BOOST_CHECK(streams.exist(other));
+	BOOST_CHECK(!streams.exist(outer));
+	BOOST_CHECK(!copy->computable(csb, copy->getStream(), false, nullptr));
+	csb->csb_rpt[other].activate();
+	BOOST_CHECK(copy->computable(csb, copy->getStream(), false, nullptr));
+}
+
 BOOST_AUTO_TEST_CASE(RollupAndExplicitSets)
 {
 	// As in rollupDesc, with an additional output for c in position 5.
@@ -357,7 +501,7 @@ BOOST_AUTO_TEST_CASE(RollupAndExplicitSets)
 		->addElement(Type::SIMPLE, list({1}))->addElement(Type::EMPTY);
 	const auto other = compile(projection(), clause()->addElement(Type::GROUPING_SETS, nullptr, sets));
 	BOOST_CHECK_EQUAL_COLLECTIONS(body.begin(), body.end(), other.begin(), other.end());
-	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 	const auto desc = descriptor(body);
 	BOOST_REQUIRE_EQUAL(desc->keys.getCount(), 3u);
 	for (unsigned i = 0; i < desc->keys.getCount(); ++i)
@@ -390,7 +534,7 @@ BOOST_AUTO_TEST_CASE(CubeAndExplicitSets)
 	const auto desc = descriptor(body);
 	const Bytes masks = {3, 1, 2, 0};
 	BOOST_CHECK_EQUAL_COLLECTIONS(desc->masks.begin(), desc->masks.end(), masks.begin(), masks.end());
-	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 }
 
 BOOST_AUTO_TEST_CASE(BoundAliasesAndDistinct)
@@ -418,7 +562,7 @@ BOOST_AUTO_TEST_CASE(BoundAliasesAndDistinct)
 		BOOST_CHECK(!nodeAs<DsqlMapNode>(first->value)->setNullable);
 		BOOST_REQUIRE(nodeIs<DsqlMapNode>(output->items[1]));
 		BOOST_CHECK(nodeAs<DsqlMapNode>(output->items[1])->setNullable);
-		BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+		BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 	}
 }
 
@@ -454,7 +598,7 @@ BOOST_AUTO_TEST_CASE(EmptySetsAndOrdinaryGroups)
 	BOOST_CHECK_EQUAL(desc->setCount, 2);
 	BOOST_CHECK(desc->keys.isEmpty());
 	BOOST_CHECK(desc->keyOutputs.isEmpty());
-	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 
 	const auto simple = compile(list({10}), clause()->addElement(Type::SIMPLE, list({1})));
 	BOOST_CHECK_EQUAL(simple.front(), blr_group_by);
@@ -477,7 +621,7 @@ BOOST_AUTO_TEST_CASE(LargeCube)
 	BOOST_CHECK(desc->contains(0, 11));
 	BOOST_CHECK(!desc->contains(1, 11));
 	BOOST_CHECK(!desc->contains(4095, 0));
-	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 }
 
 BOOST_AUTO_TEST_CASE(WideGroupingAndRepeatedArguments)
@@ -503,7 +647,7 @@ BOOST_AUTO_TEST_CASE(WideGroupingAndRepeatedArguments)
 	BOOST_CHECK_EQUAL(desc->indicators[0].fieldId, 255);
 	BOOST_CHECK_EQUAL(desc->indicator(0, 0), 0);
 	BOOST_CHECK_EQUAL(desc->indicator(1, 0), std::numeric_limits<SINT64>::max());
-	BOOST_CHECK_EQUAL(parse(aggregate(body)), isc_wish_list);
+	BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
 }
 
 BOOST_AUTO_TEST_CASE(InvalidIndicatorKey)

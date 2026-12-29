@@ -49,6 +49,7 @@ static MapNode* parseMap(thread_db* tdbb, CompilerScratch* csb, StreamType strea
 static void processSource(thread_db* tdbb, CompilerScratch* csb, RseNode* rse,
 	RecordSourceNode* source, BoolExprNode** boolean, RecordSourceNodeStack& stack);
 static void processMap(thread_db* tdbb, CompilerScratch* csb, MapNode* map, Format** inputFormat);
+static void layoutMapFormat(Format* format);
 static void genDeliverUnmapped(CompilerScratch* csb, const BoolExprNodeStack& parentStack,
 	BoolExprNodeStack& deliverStack, MapNode* map, StreamType shellStream);
 static ValueExprNode* resolveUsingField(DsqlCompilerScratch* dsqlScratch, const MetaName& name,
@@ -2142,6 +2143,81 @@ void GroupingSetsDesc::validateOutputs(CompilerScratch* csb, const MapNode& map)
 	}
 }
 
+GroupingSetsDesc* GroupingSetsDesc::copy(thread_db* tdbb, NodeCopier& copier) const
+{
+	MemoryPool& pool = *tdbb->getDefaultPool();
+	auto result = FB_NEW_POOL(pool) GroupingSetsDesc(pool);
+	for (const auto& key : keys)
+		result->keys.add(copier.copy(tdbb, key));
+
+	result->setCount = setCount;
+	result->masks = masks;
+	result->keyOutputs = keyOutputs;
+	for (const auto& indicator : indicators)
+	{
+		auto& output = result->indicators.add();
+		output.fieldId = indicator.fieldId;
+		output.keys = indicator.keys;
+	}
+
+	return result;
+}
+
+void GroupingSetsDesc::pass1(thread_db* tdbb, CompilerScratch* csb)
+{
+	for (auto& key : keys)
+		DmlNode::doPass1(tdbb, csb, key.getAddress());
+}
+
+void GroupingSetsDesc::pass2(thread_db* tdbb, CompilerScratch* csb)
+{
+	for (auto& key : keys)
+		ExprNode::doPass2(tdbb, csb, key.getAddress());
+}
+
+Format* GroupingSetsDesc::makeFormat(thread_db* tdbb, CompilerScratch* csb, MapNode& map)
+{
+	// validateOutputs guarantees a single producer for each field. Lay out
+	// the record only after all three sections have supplied their types.
+	const auto count = keyOutputs.getCount() + indicators.getCount() + map.sourceList.getCount();
+	auto format = Format::newFormat(*tdbb->getDefaultPool(), count);
+
+	for (const auto& output : keyOutputs)
+	{
+		auto& desc = format->fmt_desc[output.fieldId];
+		keys[output.keyId]->getDesc(tdbb, csb, &desc);
+		for (unsigned i = 0; i < setCount; ++i)
+		{
+			if (!contains(i, output.keyId))
+			{
+				desc.setNullable(true);
+				break;
+			}
+		}
+	}
+
+	for (const auto& indicator : indicators)
+	{
+		auto& desc = format->fmt_desc[indicator.fieldId];
+		if (indicator.keys.getCount() == 1)
+			desc.makeLong(0);
+		else
+			desc.makeInt64(0);
+	}
+
+	for (FB_SIZE_T i = 0; i < map.sourceList.getCount(); ++i)
+	{
+		const auto target = nodeAs<FieldNode>(map.targetList[i]);
+		map.sourceList[i]->getDesc(tdbb, csb, &format->fmt_desc[target->fieldId]);
+	}
+
+	layoutMapFormat(format);
+	if (format->fmt_length > MAX_RECORD_SIZE)
+		ERR_post(Arg::Gds(isc_rec_size_err) << Arg::Num(format->fmt_length));
+
+	return format;
+}
+
 bool GroupingSetsDesc::contains(unsigned occurrence, unsigned keyId) const
 {
 	fb_assert(occurrence < setCount && keyId < keys.getCount());
@@ -2173,18 +2249,13 @@ AggregateSourceNode* AggregateSourceNode::parse(thread_db* tdbb, CompilerScratch
 	node->rse = PAR_rse(tdbb, csb);
 
 	if (csb->csb_blr_reader.peekByte() == blr_grouping_sets)
-	{
-		const auto desc = GroupingSetsDesc::parse(tdbb, csb);
-		node->map = parseMap(tdbb, csb, node->stream, true);
-		desc->validateOutputs(csb, *node->map);
+		node->groupingSets = GroupingSetsDesc::parse(tdbb, csb);
+	else
+		node->group = PAR_sort(tdbb, csb, blr_group_by, true);
 
-		// Never let a multi-set aggregate reach the scalar aggregate path.
-		PAR_error(csb, Arg::Gds(isc_wish_list) <<
-			Arg::Gds(isc_random) << "Native grouping sets execution", false);
-	}
-
-	node->group = PAR_sort(tdbb, csb, blr_group_by, true);
 	node->map = parseMap(tdbb, csb, node->stream, true);
+	if (node->isGroupingSets())
+		node->groupingSets->validateOutputs(csb, *node->map);
 
 	return node;
 }
@@ -2406,6 +2477,8 @@ AggregateSourceNode* AggregateSourceNode::copy(thread_db* tdbb, NodeCopier& copi
 	newSource->rse = rse->copy(tdbb, copier);
 	if (group)
 		newSource->group = group->copy(tdbb, copier);
+	if (groupingSets)
+		newSource->groupingSets = groupingSets->copy(tdbb, copier);
 	newSource->map = map->copy(tdbb, copier);
 
 	return newSource;
@@ -2414,6 +2487,8 @@ AggregateSourceNode* AggregateSourceNode::copy(thread_db* tdbb, NodeCopier& copi
 RecordSourceNode* AggregateSourceNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 {
 	doPass1(tdbb, csb, rse.getAddress());
+	if (groupingSets)
+		groupingSets->pass1(tdbb, csb);
 	doPass1(tdbb, csb, map.getAddress());
 	doPass1(tdbb, csb, group.getAddress());
 
@@ -2439,10 +2514,19 @@ void AggregateSourceNode::pass1Source(thread_db* tdbb, CompilerScratch* csb, Rse
 RecordSourceNode* AggregateSourceNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 {
 	rse->pass2Rse(tdbb, csb);
+	if (groupingSets)
+		groupingSets->pass2(tdbb, csb);
 	ExprNode::doPass2(tdbb, csb, map.getAddress());
 	ExprNode::doPass2(tdbb, csb, group.getAddress());
 
-	processMap(tdbb, csb, map, &csb->csb_rpt[stream].csb_internal_format);
+	if (groupingSets)
+	{
+		auto format = groupingSets->makeFormat(tdbb, csb, *map);
+		csb->csb_rpt[stream].csb_internal_format = format;
+	}
+	else
+		processMap(tdbb, csb, map, &csb->csb_rpt[stream].csb_internal_format);
+
 	csb->csb_rpt[stream].csb_format = csb->csb_rpt[stream].csb_internal_format;
 
 	return this;
@@ -2471,6 +2555,14 @@ bool AggregateSourceNode::containsStream(StreamType checkStream) const
 
 RecordSource* AggregateSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool /*innerSubStream*/)
 {
+	// Do not push HAVING predicates or apply the scalar MIN/MAX shortcut
+	// to grouping sets. Omitted keys are NULL only in the output record.
+	if (isGroupingSets())
+	{
+		ERR_post(Arg::Gds(isc_wish_list) <<
+			Arg::Gds(isc_random) << "Native grouping sets execution");
+	}
+
 	const auto csb = opt->getCompilerScratch();
 	rse->rse_sorted = group;
 
@@ -2532,7 +2624,8 @@ RecordSource* AggregateSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool
 bool AggregateSourceNode::computable(CompilerScratch* csb, StreamType stream,
 	bool allowOnlyCurrentStream, ValueExprNode* /*value*/)
 {
-	rse->rse_sorted = group;
+	if (!isGroupingSets())
+		rse->rse_sorted = group;
 
 	if (!rse->computable(csb, stream, allowOnlyCurrentStream, NULL))
 		return false;
@@ -2540,6 +2633,15 @@ bool AggregateSourceNode::computable(CompilerScratch* csb, StreamType stream,
 	// The underlying RSE is already known to be computable, so we may activate its sub-streams
 	// to allow references from mappings also be treated as computable
 	AutoActivateResetStreams activator(csb, rse);
+
+	if (groupingSets)
+	{
+		for (auto& key : groupingSets->keys)
+		{
+			if (!key->computable(csb, stream, allowOnlyCurrentStream))
+				return false;
+		}
+	}
 
 	// Aggregate expressions live in map->sourceList, which is not a part of
 	// RSE and therefore is not checked above
@@ -2552,8 +2654,15 @@ bool AggregateSourceNode::computable(CompilerScratch* csb, StreamType stream,
 void AggregateSourceNode::findDependentFromStreams(const CompilerScratch* csb,
 	StreamType currentStream, SortedStreamList* streamList)
 {
-	rse->rse_sorted = group;
+	if (!isGroupingSets())
+		rse->rse_sorted = group;
 	rse->findDependentFromStreams(csb, currentStream, streamList);
+
+	if (groupingSets)
+	{
+		for (auto& key : groupingSets->keys)
+			key->findDependentFromStreams(csb, currentStream, streamList);
+	}
 
 	// Aggregate expressions live in map->sourceList, which is not a part of
 	// RSE and therefore is not checked above
@@ -2578,6 +2687,12 @@ void AggregateSourceNode::collectStreams(SortedStreamList& streamList) const
 
 	if (group)
 		group->collectStreams(streamList);
+
+	if (groupingSets)
+	{
+		for (const auto& key : groupingSets->keys)
+			collectExprStreams(key, streamList);
+	}
 }
 
 
@@ -5266,8 +5381,11 @@ static void processMap(thread_db* tdbb, CompilerScratch* csb, MapNode* map, Form
 		}
 	}
 
-	// flesh out the format of the record
+	layoutMapFormat(format);
+}
 
+static void layoutMapFormat(Format* format)
+{
 	ULONG offset = FLAG_BYTES(format->fmt_count);
 
 	Format::fmt_desc_iterator desc3 = format->fmt_desc.begin();

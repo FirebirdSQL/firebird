@@ -612,7 +612,7 @@ Optimizer::Optimizer(thread_db* aTdbb, CompilerScratch* aCsb, RseNode* aRse,
 		{
 			const auto subRse = rse->rse_relations[0];
 			const auto aggregate = nodeAs<AggregateSourceNode>(subRse);
-			if (aggregate && !aggregate->group)
+			if (aggregate && aggregate->isScalarAggregate())
 				firstRows = false;
 		}
 	}
@@ -2170,6 +2170,7 @@ void Optimizer::checkSorts()
 		rse->rse_relations.getCount() == 1 &&
 		(subRse = rse->rse_relations[0]) &&
 		(aggregate = nodeAs<AggregateSourceNode>(subRse)) &&
+		!aggregate->isGroupingSets() &&
 		(group = aggregate->group))
 	{
 		const auto map = aggregate->map;

@@ -561,6 +561,10 @@ public:
 
 	static GroupingSetsDesc* parse(thread_db* tdbb, CompilerScratch* csb);
 	void validateOutputs(CompilerScratch* csb, const MapNode& map) const;
+	GroupingSetsDesc* copy(thread_db* tdbb, NodeCopier& copier) const;
+	void pass1(thread_db* tdbb, CompilerScratch* csb);
+	void pass2(thread_db* tdbb, CompilerScratch* csb);
+	Format* makeFormat(thread_db* tdbb, CompilerScratch* csb, MapNode& map);
 
 	bool contains(unsigned occurrence, unsigned keyId) const;
 	SINT64 indicator(unsigned occurrence, unsigned indicatorId) const;
@@ -588,6 +592,16 @@ public:
 	}
 
 	static AggregateSourceNode* parse(thread_db* tdbb, CompilerScratch* csb);
+
+	bool isGroupingSets() const
+	{
+		return groupingSets != nullptr;
+	}
+
+	bool isScalarAggregate() const
+	{
+		return !group && !isGroupingSets();
+	}
 
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor);
@@ -628,6 +642,7 @@ public:
 	NestConst<GroupingSpec> dsqlGroupingSets;
 	NestConst<RseNode> dsqlRse;
 	NestConst<SortNode> group;
+	NestConst<GroupingSetsDesc> groupingSets;
 	NestConst<MapNode> map;
 
 private:
