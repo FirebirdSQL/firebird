@@ -27,7 +27,6 @@
 
 namespace Jrd {
 
-class FieldNode;
 class dsql_map;
 
 
@@ -136,22 +135,16 @@ public:
 		: PermanentStorage(pool),
 		  keys(FB_NEW_POOL(pool) ValueListNode(pool)),
 		  sets(pool),
-		  boundSelectItems(pool),
-		  windowColumnOffsets(pool)
+		  boundSelectItems(pool)
 	{
 	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 
-	// Native grouping binds these keys in a single FROM context. The UNION
-	// expansion instead resolves the raw keys separately in each branch.
 	NestConst<ValueListNode> keys;
 	Firebird::ObjectsArray<Set> sets;
 	// References to the same select item must share the key's input contexts.
 	Firebird::NonPooledMap<const ValueExprNode*, ValueExprNode*> boundSelectItems;
-	// Boundaries of the expanded select items shared by the grouping branches
-	// when a window query contains an asterisk.
-	Firebird::Array<FB_SIZE_T> windowColumnOffsets;
 	bool distinct = false;
 
 	int findKey(DsqlCompilerScratch* dsqlScratch, const ExprNode* node) const;
@@ -166,21 +159,6 @@ namespace GroupingSets
 	ValueListNode* getSimpleGroup(MemoryPool& pool, GroupingClause* clause);
 	GroupingSpec* bind(DsqlCompilerScratch* dsqlScratch, GroupingClause* clause,
 		ValueListNode* selectList);
-	RseNode* lower(DsqlCompilerScratch* dsqlScratch, RseNode* inputRse, ValueListNode* order,
-		RowsClause* rows, bool updateLock, bool skipLocked, USHORT flags);
-
-	// Resolve the keys of one branch against its expanded projection.
-	ValueListNode* expandSelectList(DsqlCompilerScratch* dsqlScratch, RseNode* inputRse,
-		RecSourceListNode* streams, FB_SIZE_T& visibleSelectItems);
-	bool rawFieldMatchesResolvedField(DsqlCompilerScratch* dsqlScratch,
-		const FieldNode* rawField, const FieldNode* resolvedField);
-
-	// The final UNION can have hidden sort columns and equivalent grouping sets.
-	RecSourceListNode* deduplicateBranches(DsqlCompilerScratch* dsqlScratch,
-		MemoryPool& pool, RecSourceListNode* clauses);
-	bool findOrderPosition(DsqlCompilerScratch* dsqlScratch, ValueExprNode* orderValue,
-		ValueListNode* selectList, FB_SIZE_T selectItems, SLONG& position);
-	ValueListNode* trimSelectList(MemoryPool& pool, ValueListNode* selectList, FB_SIZE_T count);
 }
 
 } // namespace Jrd

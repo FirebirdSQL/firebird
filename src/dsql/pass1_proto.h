@@ -31,11 +31,9 @@ namespace Jrd
 	class DsqlMapNode;
 	class ExprNode;
 	class RecordSourceNode;
-	class RowsClause;
 	class RseNode;
 	class SelectExprNode;
 	class SelectNode;
-	class UnionSourceNode;
 	class ValueExprNode;
 	class ValueListNode;
 }
@@ -63,13 +61,9 @@ bool PASS1_node_match(Jrd::DsqlCompilerScratch*, const Jrd::ExprNode*, const Jrd
 Jrd::DsqlMapNode* PASS1_post_map(Jrd::DsqlCompilerScratch*, Jrd::ValueExprNode*, Jrd::dsql_ctx*,
 	Jrd::WindowClause*);
 Jrd::RecordSourceNode* PASS1_relation(Jrd::DsqlCompilerScratch*, Jrd::RecordSourceNode*);
-void PASS1_remap_streams_to_parent_context(Jrd::ExprNode*, Jrd::dsql_ctx*);
 Jrd::RseNode* PASS1_rse(Jrd::DsqlCompilerScratch*, Jrd::SelectExprNode*, const Jrd::SelectNode* = nullptr);
-Jrd::ValueListNode* PASS1_sel_list(Jrd::DsqlCompilerScratch*, Jrd::ValueListNode*);
 bool PASS1_set_parameter_type(Jrd::DsqlCompilerScratch*, Jrd::ValueExprNode*, std::function<void (dsc*)>, bool);
 bool PASS1_set_parameter_type(Jrd::DsqlCompilerScratch*, Jrd::ValueExprNode*, NestConst<Jrd::ValueExprNode>, bool);
 Jrd::ValueListNode* PASS1_sort(Jrd::DsqlCompilerScratch*, Jrd::ValueListNode*, Jrd::ValueListNode*);
-Jrd::RseNode* PASS1_union(Jrd::DsqlCompilerScratch*, Jrd::UnionSourceNode*, Jrd::ValueListNode*,
-	Jrd::RowsClause*, bool, bool, USHORT);
 
 #endif // DSQL_PASS1_PROTO_H

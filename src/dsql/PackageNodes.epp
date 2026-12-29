@@ -954,7 +954,7 @@ DdlNode* CreateAlterPackageNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 				dsqlScratch->getTransaction(), itemStatement);
 
 		itemScratch->ddlSchema = name.schema;
-		itemScratch->inheritCompilationOptions(dsqlScratch);
+		itemScratch->clientDialect = dsqlScratch->clientDialect;
 		itemScratch->flags |= DsqlCompilerScratch::FLAG_DDL;
 		itemScratch->package = name;
 
@@ -1452,7 +1452,7 @@ DdlNode* CreatePackageBodyNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 					dsqlScratch->getTransaction(), itemStatement);
 
 			itemScratch->ddlSchema = name.schema;
-			itemScratch->inheritCompilationOptions(dsqlScratch);
+			itemScratch->clientDialect = dsqlScratch->clientDialect;
 			itemScratch->flags |= DsqlCompilerScratch::FLAG_DDL;
 			itemScratch->package = name;
 

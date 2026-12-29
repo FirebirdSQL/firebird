@@ -6988,17 +6988,6 @@ bool FieldNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* othe
 	const FieldNode* o = nodeAs<FieldNode>(other);
 	fb_assert(o);
 
-	if (!dsqlField && !dsqlContext && !o->dsqlField && !o->dsqlContext)
-	{
-		if (dsqlQualifier != o->dsqlQualifier || dsqlName != o->dsqlName)
-			return false;
-
-		if (dsqlIndices || o->dsqlIndices)
-			return PASS1_node_match(dsqlScratch, dsqlIndices, o->dsqlIndices, ignoreMapCast);
-
-		return true;
-	}
-
 	if (dsqlField != o->dsqlField || dsqlContext != o->dsqlContext)
 		return false;
 
@@ -8951,7 +8940,6 @@ string DsqlAliasNode::internalPrint(NodePrinter& printer) const
 
 	NODE_PRINT(printer, name);
 	NODE_PRINT(printer, value);
-	NODE_PRINT(printer, dsqlGroupingExpression);
 	NODE_PRINT(printer, implicitJoin);
 
 	return "DsqlAliasNode";
@@ -8961,7 +8949,6 @@ ValueExprNode* DsqlAliasNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
 	DsqlAliasNode* node = FB_NEW_POOL(dsqlScratch->getPool()) DsqlAliasNode(dsqlScratch->getPool(), name,
 		doDsqlPass(dsqlScratch, value));
-	node->dsqlGroupingExpression = nodeIs<GroupingNode>(value) ? value : dsqlGroupingExpression;
 	DsqlDescMaker::fromNode(dsqlScratch, node->value);
 	return node;
 }

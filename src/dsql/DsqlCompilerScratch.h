@@ -86,8 +86,6 @@ public:
 	static const unsigned FLAG_BULK_INSERT			= 0x100000;
 	static const unsigned FLAG_POSITIONAL_PARAMS	= 0x200000;
 	static const unsigned FLAG_NAMED_PARAMS			= 0x400000;
-	// Keep the UNION ALL expansion available for compiler comparisons.
-	static const unsigned FLAG_EXPAND_GROUPING_SETS	= 0x800000;
 
 	static const unsigned MAX_NESTING = 512;
 
@@ -138,14 +136,6 @@ protected:
 	}
 
 public:
-	// Local routines and package members compile in their own scratch,
-	// but must use the same SQL dialect and BLR generation mode.
-	void inheritCompilationOptions(const DsqlCompilerScratch* parent)
-	{
-		clientDialect = parent->clientDialect;
-		flags |= parent->flags & FLAG_EXPAND_GROUPING_SETS;
-	}
-
 #ifdef DSQL_DEBUG
 	static void dumpContextStack(const DsqlContextStack* stack);
 #endif
@@ -365,9 +355,7 @@ public:
 	USHORT inOrderByClause = 0;				// processing "order by clause"
 	USHORT inAggregateFunction = 0;			// processing aggregate function arguments
 	bool windowAggregate = false;			// direct aggregate of an OVER clause
-	ValueListNode* activeGroupingKeys = nullptr;	// resolved dimensions of the current grouping branch
 	GroupingSpec* activeGroupingSpec = nullptr;	// bound once for all native grouping sets
-	const Firebird::SortedArray<unsigned>* activeGroupingSet = nullptr;
 	ValueListNode* activeGroupingSelectList = nullptr;
 	USHORT activeGroupingScopeLevel = 0;
 	USHORT errorHandlers = 0;				// count of active error handlers

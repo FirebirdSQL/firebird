@@ -684,24 +684,37 @@ BOOST_AUTO_TEST_CASE(GroupingWithWindowAndRowLimit)
 	BOOST_CHECK(!aggregate->dsqlRse->dsqlWhere);
 }
 
-BOOST_AUTO_TEST_CASE(NestedCompilationOptions)
+BOOST_AUTO_TEST_CASE(GroupingInUnion)
 {
-	auto parent = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
-	parent->clientDialect = SQL_DIALECT_V6;
-	parent->flags = DsqlCompilerScratch::FLAG_PROCEDURE;
-
-	for (const bool expand : {false, true})
+	// SELECT 10 GROUP BY ROLLUP(1) UNION [ALL] SELECT 10 ORDER BY 1
+	for (const bool all : {false, true})
 	{
-		if (expand)
-			parent->flags |= DsqlCompilerScratch::FLAG_EXPAND_GROUPING_SETS;
+		auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+		scratch->clientDialect = SQL_DIALECT_V6;
+		auto units = clause()->addElement(Type::SIMPLE, list({1}));
+		auto group = clause()->addElement(Type::ROLLUP, nullptr, units);
+		auto input = FB_NEW_POOL(*pool) UnionSourceNode(*pool);
+		input->dsqlAll = all;
+		input->dsqlClauses = FB_NEW_POOL(*pool) RecSourceListNode(*pool, 2);
+		input->dsqlClauses->items[0] = selectExpr(list({10}), group)->querySpec;
+		input->dsqlClauses->items[1] = selectExpr(list({10}))->querySpec;
+		auto query = FB_NEW_POOL(*pool) SelectExprNode(*pool);
+		query->querySpec = input;
+		query->orderClause = list({});
+		query->orderClause->add(FB_NEW_POOL(*pool) OrderNode(*pool, MAKE_const_slong(1)));
 
-		auto child = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
-		child->flags = DsqlCompilerScratch::FLAG_FUNCTION;
-		child->inheritCompilationOptions(parent);
-		BOOST_CHECK_EQUAL(child->clientDialect, parent->clientDialect);
-		BOOST_CHECK_EQUAL(bool(child->flags & DsqlCompilerScratch::FLAG_EXPAND_GROUPING_SETS), expand);
-		BOOST_CHECK(child->flags & DsqlCompilerScratch::FLAG_FUNCTION);
-		BOOST_CHECK(!(child->flags & DsqlCompilerScratch::FLAG_PROCEDURE));
+		auto result = PASS1_rse(scratch, query, nullptr);
+		BOOST_CHECK(result->dsqlOrder);
+		BOOST_CHECK_EQUAL(bool(result->dsqlDistinct), !all);
+		BOOST_REQUIRE_EQUAL(result->dsqlStreams->items.getCount(), 1u);
+		auto source = nodeAs<UnionSourceNode>(result->dsqlStreams->items[0]);
+		BOOST_REQUIRE(source);
+		BOOST_REQUIRE_EQUAL(source->dsqlClauses->items.getCount(), 2u);
+		auto first = nodeAs<RseNode>(source->dsqlClauses->items[0]);
+		BOOST_REQUIRE(first && first->dsqlStreams->items.getCount() == 1);
+		auto aggregate = nodeAs<AggregateSourceNode>(first->dsqlStreams->items[0]);
+		BOOST_REQUIRE(aggregate && aggregate->dsqlGroupingSets);
+		BOOST_CHECK_EQUAL(aggregate->dsqlGroupingSets->sets.getCount(), 2u);
 	}
 }
 
@@ -721,7 +734,6 @@ BOOST_AUTO_TEST_CASE(NullableGroupingExpression)
 		if (omit)
 			spec.sets.add(GroupingSpec::Set(*pool));
 
-		scratch->activeGroupingKeys = spec.keys;
 		scratch->activeGroupingSpec = &spec;
 		auto ctx = FB_NEW_POOL(*pool) dsql_ctx(*pool);
 		FieldRemapper remapper(*pool, scratch, ctx, false);
@@ -786,7 +798,7 @@ BOOST_AUTO_TEST_CASE(WindowAggregateGroupingArgument)
 	GroupingSpec spec(*pool);
 	spec.keys->add(MAKE_const_slong(10));
 	scratch->activeGroupingSpec = &spec;
-	scratch->activeGroupingSelectList = scratch->activeGroupingKeys = spec.keys;
+	scratch->activeGroupingSelectList = spec.keys;
 	scratch->activeGroupingScopeLevel = scratch->scopeLevel;
 
 	const auto counter = [&]()

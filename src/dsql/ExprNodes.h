@@ -1179,7 +1179,6 @@ public:
 public:
 	const MetaName name;
 	NestConst<ValueExprNode> value;
-	NestConst<ValueExprNode> dsqlGroupingExpression;
 	NestConst<ImplicitJoin> implicitJoin;
 };
 

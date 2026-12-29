@@ -663,8 +663,6 @@ public:
 		  maps(pool),
 		  mapStream(0),
 		  dsqlAll(false),
-		  dsqlOrderBySelectList(false),
-		  dsqlDistinctGroupingSets(false),
 		  recursive(false)
 	{
 	}
@@ -713,8 +711,6 @@ private:
 
 public:
 	bool dsqlAll;		// UNION ALL
-	bool dsqlOrderBySelectList;	// ORDER BY may be resolved against the select list
-	bool dsqlDistinctGroupingSets;	// GROUP BY DISTINCT sets may need late deduplication
 	bool recursive;		// union node is a recursive union
 };
 
@@ -890,11 +886,6 @@ public:
 		obj->dsqlWhere = dsqlWhere;
 		obj->dsqlJoinUsing = dsqlJoinUsing;
 		obj->dsqlGroup = dsqlGroup;
-		obj->dsqlGroupingSpec = dsqlGroupingSpec;
-		obj->dsqlGroupingSet = dsqlGroupingSet;
-		obj->dsqlGroupingSelectList = dsqlGroupingSelectList;
-		obj->dsqlGroupingOrder = dsqlGroupingOrder;
-		obj->dsqlVisibleSelectItems = dsqlVisibleSelectItems;
 		obj->dsqlHaving = dsqlHaving;
 		obj->dsqlNamedWindows = dsqlNamedWindows;
 		obj->dsqlOrder = dsqlOrder;
@@ -983,11 +974,6 @@ public:
 	NestConst<BoolExprNode> dsqlWhere;
 	NestConst<ValueListNode> dsqlJoinUsing;
 	NestConst<GroupingClause> dsqlGroup;
-	NestConst<GroupingSpec> dsqlGroupingSpec;
-	const Firebird::SortedArray<unsigned>* dsqlGroupingSet = nullptr;
-	NestConst<ValueListNode> dsqlGroupingSelectList;
-	NestConst<ValueListNode> dsqlGroupingOrder;
-	FB_SIZE_T dsqlVisibleSelectItems = 0;
 	NestConst<BoolExprNode> dsqlHaving;
 	NestConst<ValueListNode> dsqlOrder;
 	NestConst<RecSourceListNode> dsqlStreams;
