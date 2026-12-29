@@ -1141,8 +1141,61 @@ namespace Jrd
 			unsigned occurrence, const impure_value* values, const UCHAR* positions);
 	};
 
-	bool canShareGroupInputs(thread_db* tdbb, CompilerScratch* csb,
-		const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input, bool& subqueries);
+	// Both a single ROLLUP and a family of sort chains use the same
+	// aggregate strategies and the same layout for DISTINCT arguments.
+	struct GroupingAggregatePlan
+	{
+		enum class Strategy { ACCUMULATE, MERGE, DISTINCT };
+
+		struct Aggregate
+		{
+			Strategy strategy;
+			unsigned slot;	// independent state or buffered DISTINCT field
+		};
+
+		explicit GroupingAggregatePlan(MemoryPool& pool)
+			: aggregates(pool), distinct(pool)
+		{}
+
+		bool build(thread_db* tdbb, CompilerScratch* csb, const GroupingSetsDesc& grouping,
+			MapNode& map, const RseNode* input, bool mergeLevels);
+
+		unsigned stateCount() const
+		{
+			return aggregates.getCount() - distinct.getCount();
+		}
+
+		Firebird::Array<Aggregate> aggregates;
+		Firebird::Array<unsigned> distinct;	// buffered field -> aggregate index
+		const Format* distinctFormat = nullptr;
+		unsigned mergeCount = 0;
+		bool sharePartials = true;
+		bool subqueryArguments = false;
+	};
+
+	// One spillable argument buffer per execution. Level zero denotes
+	// the shortest prefix of the current chain, even if () is absent.
+	class GroupingDistinctBuffer
+	{
+	public:
+		GroupingDistinctBuffer(MemoryPool& pool, const GroupingAggregatePlan& plan, unsigned levels);
+		void openLevel(unsigned level);
+		void beginRow();
+		void put(thread_db* tdbb, unsigned slot, dsc* value);
+		void storeRow(thread_db* tdbb);
+		void evaluate(thread_db* tdbb, const MapNode& map, unsigned level);
+
+		dsc* result(unsigned slot) const
+		{
+			return results[slot];
+		}
+
+	private:
+		const GroupingAggregatePlan& plan;
+		RecordBuffer rows;
+		Firebird::Array<offset_t> starts;
+		Firebird::Array<dsc*> results;
+	};
 
 	class GroupingSetsStream final : public BaseAggWinStream<GroupingSetsStream, RecordSource>
 	{
@@ -1175,10 +1228,10 @@ namespace Jrd
 			}
 		};
 
-		struct Graph
+		struct Graph : public GroupingAggregatePlan
 		{
 			Graph(MemoryPool& pool, const GroupingSetsDesc& desc, const MapNode& aMap)
-				: steps(pool), perLevel(pool), grouping(desc), map(aMap)
+				: GroupingAggregatePlan(pool), steps(pool), grouping(desc), map(aMap)
 			{}
 
 			void considerIndexes(const index_desc* indexes, unsigned count, StreamType stream);
@@ -1186,8 +1239,6 @@ namespace Jrd
 			Estimate estimate(double rows, bool firstRows) const;
 
 			Firebird::Array<Step> steps;
-			// Empty when all aggregates can share partial states across chains.
-			Firebird::Array<bool> perLevel;
 			const GroupingSetsDesc& grouping;
 			const MapNode& map;
 			const Format* format = nullptr;
@@ -1204,11 +1255,10 @@ namespace Jrd
 			unsigned chains = 0;
 			unsigned maxLevels = 0;
 			unsigned buffers = 0;
-			bool subqueries = false;
 		};
 
 		static Graph* makeGraph(thread_db* tdbb, CompilerScratch* csb,
-			const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input);
+			const GroupingSetsDesc& grouping, MapNode& map, const RseNode* input);
 
 		struct Impure final : public BaseAggWinStream::Impure
 		{
@@ -1256,13 +1306,13 @@ namespace Jrd
 	// A chain of nested sets, with one active state per distinct prefix and aggregate.
 	class RollupStream final : public RecordStream
 	{
-		struct DistinctBuffer;
+		using Strategy = GroupingAggregatePlan::Strategy;
 
 		struct Impure : public RecordSource::Impure
 		{
 			Sort* sort;
 			AggregateState* states;
-			DistinctBuffer* distinct;
+			GroupingDistinctBuffer* distinct;
 			impure_value* keys;
 			impure_value* pendingKeys;
 			UCHAR* row;
@@ -1281,33 +1331,15 @@ namespace Jrd
 			UCHAR length;
 		};
 
-		enum class Strategy { ACCUMULATE, MERGE, DISTINCT };
-
-		struct Aggregate
-		{
-			Strategy strategy;
-			unsigned slot;	// independent state or buffered DISTINCT field
-		};
-
-		struct Plan
+		struct Plan : public GroupingAggregatePlan
 		{
 			explicit Plan(MemoryPool& pool)
-				: levels(pool), positions(pool), sortMap(pool), aggregates(pool), distinct(pool)
+				: GroupingAggregatePlan(pool), levels(pool), positions(pool), sortMap(pool)
 			{}
-
-			unsigned stateCount() const
-			{
-				return aggregates.getCount() - distinct.getCount();
-			}
 
 			Firebird::Array<Level> levels;		// shortest prefix first
 			Firebird::Array<UCHAR> positions;	// logical key id -> physical position
 			SortedStream::SortMap sortMap;
-			Firebird::Array<Aggregate> aggregates;
-			Firebird::Array<unsigned> distinct;	// buffered field -> aggregate index
-			const Format* distinctFormat = nullptr;
-			unsigned mergeCount = 0;
-			bool subqueryArguments = false;
 		};
 
 		static Plan* makePlan(thread_db* tdbb, CompilerScratch* csb,
@@ -1335,7 +1367,6 @@ namespace Jrd
 		void prepareInput(thread_db* tdbb, Request* request, Impure* impure) const;
 		bool fetch(thread_db* tdbb, Request* request, Impure* impure) const;
 		void openLevel(Impure* impure) const;
-		void evaluateDistinct(thread_db* tdbb, Impure* impure) const;
 		void consume(thread_db* tdbb, Impure* impure) const;
 		void emit(thread_db* tdbb, Impure* impure, Record* record) const;
 

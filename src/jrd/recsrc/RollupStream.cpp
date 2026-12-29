@@ -12,6 +12,7 @@
  */
 
 #include "firebird.h"
+#include "../common/classes/Hash.h"
 #include "../jrd/jrd.h"
 #include "../dsql/AggNodes.h"
 #include "../dsql/ExprNodes.h"
@@ -163,10 +164,7 @@ dsc readValue(const SortedStream::SortMap::Item& item, UCHAR* row)
 	return desc;
 }
 
-} // namespace
-
-
-bool Jrd::canShareGroupInputs(thread_db* tdbb, CompilerScratch* csb,
+bool canShareGroupInputs(thread_db* tdbb, CompilerScratch* csb,
 	const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input, bool& subqueries)
 {
 	subqueries = false;
@@ -208,22 +206,118 @@ bool Jrd::canShareGroupInputs(thread_db* tdbb, CompilerScratch* csb,
 }
 
 
-// Only materialize arguments of DISTINCT aggregates. Each open prefix
-// denotes a contiguous range in the same spillable buffer, so a group needs
-// no live sort until it closes. Results remain valid across duplicate outputs.
-struct RollupStream::DistinctBuffer
+void reserveField(dsc& desc, ULONG& length)
 {
-	DistinctBuffer(MemoryPool& pool, const Plan& plan)
-		: rows(pool, plan.distinctFormat), starts(pool), results(pool)
+	if (desc.dsc_dtype >= dtype_aligned)
+		length = FB_ALIGN(length, type_alignments[desc.dsc_dtype]);
+
+	desc.dsc_address = (UCHAR*)(IPTR) length;
+	length += desc.dsc_length;
+}
+
+} // namespace
+
+
+bool GroupingAggregatePlan::build(thread_db* tdbb, CompilerScratch* csb,
+	const GroupingSetsDesc& grouping, MapNode& map, const RseNode* input, bool mergeLevels)
+{
+	if (!canShareGroupInputs(tdbb, csb, grouping, map, input, subqueryArguments))
+		return false;
+
+	aggregates.ensureCapacity(map.sourceList.getCount());
+	for (unsigned i = 0; i < map.sourceList.getCount(); ++i)
 	{
-		starts.resize(plan.levels.getCount());
-		results.resize(plan.distinct.getCount());
+		const auto agg = nodeAs<AggNode>(map.sourceList[i]);
+		if (agg->distinct)
+		{
+			// These aggregates own a scalar result after the DISTINCT sort
+			// finishes. It remains valid for repeated output occurrences.
+			const auto code = agg->aggInfo.blr;
+			if (!agg->arg || agg->sort || agg->dialect1 ||
+				(code != blr_agg_count2 && code != blr_agg_total && code != blr_agg_average))
+			{
+				return false;
+			}
+
+			sharePartials = false;
+			aggregates.add({Strategy::DISTINCT, unsigned(distinct.getCount())});
+			distinct.add(i);
+		}
+		else
+		{
+			const auto independent = agg->getIndependentAgg();
+			if (!independent || !independent->supportsRollup())
+				return false;
+
+			const bool merge = mergeLevels && independent->supportsMerge();
+			aggregates.add({merge ? Strategy::MERGE : Strategy::ACCUMULATE, stateCount()});
+			if (merge)
+				++mergeCount;
+			if (!independent->supportsPartial())
+				sharePartials = false;
+		}
 	}
 
-	RecordBuffer rows;
-	Array<offset_t> starts;
-	Array<dsc*> results;
-};
+	if (distinct.hasData())
+	{
+		auto format = Format::newFormat(csb->csb_pool, distinct.getCount());
+		format->fmt_length = FLAG_BYTES(format->fmt_count);
+		for (unsigned i = 0; i < distinct.getCount(); ++i)
+		{
+			const auto agg = nodeAs<AggNode>(map.sourceList[distinct[i]]);
+			auto& desc = format->fmt_desc[i];
+			agg->arg->getDesc(tdbb, csb, &desc);
+			if (!desc.isExact() && !(agg->aggInfo.blr == blr_agg_count2 &&
+				(desc.isText() || desc.isDateTime() || desc.dsc_dtype == dtype_boolean)))
+			{
+				return false;
+			}
+
+			reserveField(desc, format->fmt_length);
+			if (format->fmt_length > MAX_SORT_RECORD)
+				return false;
+		}
+		distinctFormat = format;
+	}
+
+	return true;
+}
+
+
+GroupingDistinctBuffer::GroupingDistinctBuffer(MemoryPool& pool, const GroupingAggregatePlan& aPlan,
+	unsigned levels)
+	: plan(aPlan), rows(pool, plan.distinctFormat), starts(pool), results(pool)
+{
+	starts.resize(levels);
+	results.resize(plan.distinct.getCount());
+}
+
+void GroupingDistinctBuffer::openLevel(unsigned level)
+{
+	starts[level] = rows.getCount();
+}
+
+void GroupingDistinctBuffer::beginRow()
+{
+	rows.getTempRecord()->nullify();
+}
+
+void GroupingDistinctBuffer::put(thread_db* tdbb, unsigned slot, dsc* value)
+{
+	if (value)
+	{
+		auto record = rows.getTempRecord();
+		auto to = plan.distinctFormat->fmt_desc[slot];
+		to.dsc_address = record->getData() + (IPTR) to.dsc_address;
+		MOV_move(tdbb, value, &to, true);
+		record->clearNull(slot);
+	}
+}
+
+void GroupingDistinctBuffer::storeRow(thread_db* tdbb)
+{
+	rows.store(tdbb, rows.getTempRecord());
+}
 
 
 RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb,
@@ -293,39 +387,8 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 	auto& pool = csb->csb_pool;
 	auto plan = FB_NEW_POOL(pool) Plan(pool);
 
-	if (!canShareGroupInputs(tdbb, csb, *grouping, *map, input, plan->subqueryArguments))
+	if (!plan->build(tdbb, csb, *grouping, *map, input, levelCount > 1))
 		return nullptr;
-
-	for (unsigned i = 0; i < aggregates; ++i)
-	{
-		const auto agg = nodeAs<AggNode>(map->sourceList[i]);
-		if (agg->distinct)
-		{
-			// These aggregates own a scalar result in the request after their
-			// ordinary DISTINCT sort finishes. No live state is shared by levels.
-			const auto code = agg->aggInfo.blr;
-			if (!agg->arg || agg->sort || agg->dialect1 ||
-				(code != blr_agg_count2 && code != blr_agg_total && code != blr_agg_average))
-			{
-				return nullptr;
-			}
-
-			const unsigned slot = plan->distinct.getCount();
-			plan->distinct.add(i);
-			plan->aggregates.add({Strategy::DISTINCT, slot});
-		}
-		else
-		{
-			const auto independent = agg->getIndependentAgg();
-			if (!independent || !independent->supportsRollup())
-				return nullptr;
-
-			const bool merge = levelCount > 1 && independent->supportsMerge();
-			plan->aggregates.add({merge ? Strategy::MERGE : Strategy::ACCUMULATE, plan->stateCount()});
-			if (merge)
-				++plan->mergeCount;
-		}
-	}
 
 	if (plan->stateCount() > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / levelCount)
 		return nullptr;
@@ -356,20 +419,12 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 	}
 
 	ULONG length = sortMap->keyLength + aggregates;
-	const auto reserve = [](dsc& desc, ULONG& length)
-	{
-		if (desc.dsc_dtype >= dtype_aligned)
-			length = FB_ALIGN(length, type_alignments[desc.dsc_dtype]);
-
-		desc.dsc_address = (UCHAR*)(IPTR) length;
-		length += desc.dsc_length;
-	};
 
 	for (unsigned i = 0; i < keys; ++i)
 	{
 		auto& desc = items[keys + i].desc;
 		if (SortedStream::hasVolatileKey(&desc))
-			reserve(desc, length);
+			reserveField(desc, length);
 		else
 			desc = items[i].desc;
 	}
@@ -390,36 +445,17 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 			continue;
 		}
 
-		agg->arg->getDesc(tdbb, csb, &item.desc);
 		if (agg->distinct)
-		{
-			const auto& desc = item.desc;
-			if (!desc.isExact() && !(agg->aggInfo.blr == blr_agg_count2 &&
-				(desc.isText() || desc.isDateTime() || desc.dsc_dtype == dtype_boolean)))
-			{
-				return nullptr;
-			}
-		}
+			item.desc = plan->distinctFormat->fmt_desc[plan->aggregates[i].slot];
+		else
+			agg->arg->getDesc(tdbb, csb, &item.desc);
 
-		reserve(item.desc, length);
+		reserveField(item.desc, length);
 	}
 
 	// finish() may append a length for each varying sort key.
 	if (ROUNDUP(length, sizeof(SLONG)) + keys * sizeof(USHORT) > MAX_SORT_RECORD)
 		return nullptr;
-
-	if (plan->distinct.hasData())
-	{
-		auto format = Format::newFormat(pool, plan->distinct.getCount());
-		format->fmt_length = FLAG_BYTES(format->fmt_count);
-		for (unsigned i = 0; i < format->fmt_count; ++i)
-		{
-			auto& desc = format->fmt_desc[i];
-			desc = items[2 * keys + plan->distinct[i]].desc;
-			reserve(desc, format->fmt_length);
-		}
-		plan->distinctFormat = format;
-	}
 
 	sortMap->finish(length);
 	return plan;
@@ -521,7 +557,7 @@ void RollupStream::prepareInput(thread_db* tdbb, Request* request, Impure* impur
 	if (m_plan.stateCount())
 		impure->states = FB_NEW_POOL(pool) AggregateState[m_plan.stateCount() * m_plan.levels.getCount()];
 	if (m_plan.distinctFormat)
-		impure->distinct = FB_NEW_POOL(pool) DistinctBuffer(pool, m_plan);
+		impure->distinct = FB_NEW_POOL(pool) GroupingDistinctBuffer(pool, m_plan, m_plan.levels.getCount());
 
 	if (m_ordered)
 		return;
@@ -609,7 +645,7 @@ void RollupStream::openLevel(Impure* impure) const
 {
 	const unsigned offset = ++impure->level * m_plan.stateCount();
 	if (impure->distinct)
-		impure->distinct->starts[impure->level] = impure->distinct->rows.getCount();
+		impure->distinct->openLevel(impure->level);
 
 	for (unsigned i = 0; i < m_plan.aggregates.getCount(); ++i)
 	{
@@ -644,9 +680,8 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 	while (impure->level + 1 < int(levels))
 		openLevel(impure);
 
-	const auto buffered = impure->distinct ? impure->distinct->rows.getTempRecord() : nullptr;
-	if (buffered)
-		buffered->nullify();
+	if (impure->distinct)
+		impure->distinct->beginRow();
 
 	for (unsigned i = 0; i < aggregates; ++i)
 	{
@@ -668,13 +703,7 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 		const auto& work = m_plan.aggregates[i];
 		if (work.strategy == Strategy::DISTINCT)
 		{
-			if (value)
-			{
-				auto to = m_plan.distinctFormat->fmt_desc[work.slot];
-				to.dsc_address = buffered->getData() + (IPTR) to.dsc_address;
-				MOV_move(tdbb, value, &to, true);
-				buffered->clearNull(work.slot);
-			}
+			impure->distinct->put(tdbb, work.slot, value);
 			continue;
 		}
 
@@ -683,19 +712,18 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 			impure->states[j * states + work.slot].accumulate(tdbb, value);
 	}
 
-	if (buffered)
-		impure->distinct->rows.store(tdbb, buffered);
+	if (impure->distinct)
+		impure->distinct->storeRow(tdbb);
 }
 
 
-void RollupStream::evaluateDistinct(thread_db* tdbb, Impure* impure) const
+void GroupingDistinctBuffer::evaluate(thread_db* tdbb, const MapNode& map, unsigned level)
 {
 	const auto request = tdbb->getRequest();
-	auto& buffer = *impure->distinct;
-	auto record = buffer.rows.getTempRecord();
+	auto record = rows.getTempRecord();
 	const auto aggregate = [&](unsigned slot)
 	{
-		return nodeAs<AggNode>(m_map.sourceList[m_plan.distinct[slot]]);
+		return nodeAs<AggNode>(map.sourceList[plan.distinct[slot]]);
 	};
 
 	// Siblings may contain the same value. Deduplicate the entire range
@@ -703,10 +731,17 @@ void RollupStream::evaluateDistinct(thread_db* tdbb, Impure* impure) const
 	unsigned opened = 0;
 	try
 	{
-		for (; opened < m_plan.distinct.getCount(); ++opened)
+		for (; opened < plan.distinct.getCount(); ++opened)
 			aggregate(opened)->aggInit(tdbb, request);
 
-		for (auto pos = buffer.starts[impure->level]; buffer.rows.fetch(pos, record); ++pos)
+		// Eliminate repeated short values before handing them to the sort.
+		// This cache is local to one group. Collisions, wider values and
+		// different representations still go through SQL duplicate removal.
+		constexpr unsigned CACHE_SIZE = 256;
+		FB_UINT64 cached[CACHE_SIZE];
+		USHORT fields[CACHE_SIZE] = {};
+
+		for (auto pos = starts[level]; rows.fetch(pos, record); ++pos)
 		{
 			JRD_reschedule(tdbb);
 			for (unsigned slot = 0; slot < opened; ++slot)
@@ -714,8 +749,20 @@ void RollupStream::evaluateDistinct(thread_db* tdbb, Impure* impure) const
 				if (record->isNull(slot))
 					continue;
 
-				auto value = m_plan.distinctFormat->fmt_desc[slot];
+				auto value = plan.distinctFormat->fmt_desc[slot];
 				value.dsc_address = record->getData() + (IPTR) value.dsc_address;
+				if (value.dsc_length <= sizeof(FB_UINT64))
+				{
+					const auto index = (InternalHash::hash(value.dsc_length, value.dsc_address) + slot) % CACHE_SIZE;
+					FB_UINT64 bits = 0;
+					memcpy(&bits, value.dsc_address, value.dsc_length);
+					if (fields[index] == slot + 1 && cached[index] == bits)
+						continue;
+
+					fields[index] = static_cast<USHORT>(slot + 1);
+					cached[index] = bits;
+				}
+
 				// CHAR occupies its maximum byte width in a record. The
 				// collation key must be built from the actual character count.
 				if (value.dsc_dtype == dtype_text)
@@ -726,7 +773,7 @@ void RollupStream::evaluateDistinct(thread_db* tdbb, Impure* impure) const
 		}
 
 		for (unsigned slot = 0; slot < opened; ++slot)
-			buffer.results[slot] = aggregate(slot)->execute(tdbb, request);
+			results[slot] = aggregate(slot)->execute(tdbb, request);
 	}
 	catch (...)
 	{
@@ -738,8 +785,8 @@ void RollupStream::evaluateDistinct(thread_db* tdbb, Impure* impure) const
 	while (opened)
 		aggregate(--opened)->aggFinish(tdbb, request);
 
-	if (!impure->level)
-		buffer.rows.reset();
+	if (!level)
+		rows.reset();
 }
 
 
@@ -766,7 +813,7 @@ void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 		}
 
 		if (impure->distinct)
-			evaluateDistinct(tdbb, impure);
+			impure->distinct->evaluate(tdbb, m_map, impure->level);
 	}
 
 	record->reset();
@@ -779,7 +826,7 @@ void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 	{
 		const auto& work = m_plan.aggregates[i];
 		const auto id = nodeAs<FieldNode>(m_map.targetList[i])->fieldId;
-		auto value = work.strategy == Strategy::DISTINCT ? impure->distinct->results[work.slot] :
+		auto value = work.strategy == Strategy::DISTINCT ? impure->distinct->result(work.slot) :
 			impure->states[offset + work.slot].result(temp);
 		if (value)
 		{

@@ -1029,7 +1029,7 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
 	BOOST_REQUIRE(repeated);
 	BOOST_CHECK_EQUAL(repeated->levels.getCount(), 1u);
 	BOOST_CHECK_EQUAL(repeated->mergeCount, 0u);
-	BOOST_CHECK(repeated->aggregates[0].strategy == RollupStream::Strategy::ACCUMULATE);
+	BOOST_CHECK(repeated->aggregates[0].strategy == GroupingAggregatePlan::Strategy::ACCUMULATE);
 }
 
 BOOST_AUTO_TEST_CASE(GroupingSetDependencies)
@@ -1100,7 +1100,14 @@ BOOST_AUTO_TEST_CASE(GroupingSetDependencies)
 
 	auto one = MAKE_const_slong(1);
 	source->map->sourceList[0] = FB_NEW_POOL(*pool) CountAggNode(*pool, true, false, one);
-	BOOST_CHECK(!plan({7, 3, 6, 0}));
+	const auto distinct = plan({7, 3, 6, 0});
+	BOOST_REQUIRE(distinct);
+	BOOST_CHECK(!distinct->sharePartials);
+	BOOST_CHECK_EQUAL(distinct->stateCount(), 0u);
+	BOOST_CHECK_EQUAL(distinct->chains, 2u);
+	BOOST_CHECK_EQUAL(distinct->buffers, 0u);
+	BOOST_REQUIRE(distinct->distinctFormat);
+	BOOST_CHECK_EQUAL(distinct->distinctFormat->fmt_count, 1u);
 	auto gen = FB_NEW_POOL(*pool) GenIdNode(*pool, false, QualifiedName(), one, false, false);
 	source->map->sourceList[0] = FB_NEW_POOL(*pool) CountAggNode(*pool, false, false, gen);
 	BOOST_CHECK(!plan({7, 3, 6, 0}));
@@ -1132,9 +1139,10 @@ BOOST_AUTO_TEST_CASE(GroupingSetSharedSorts)
 
 	const auto graph = plan({0, 3, 5, 6, 7, 4, 2, 1, 0, 7});
 	BOOST_REQUIRE(graph);
-	BOOST_REQUIRE_EQUAL(graph->perLevel.getCount(), 2u);
-	BOOST_CHECK(graph->perLevel[0]);
-	BOOST_CHECK(!graph->perLevel[1]);
+	BOOST_REQUIRE_EQUAL(graph->aggregates.getCount(), 2u);
+	BOOST_CHECK(!graph->sharePartials);
+	BOOST_CHECK(graph->aggregates[0].strategy == GroupingAggregatePlan::Strategy::ACCUMULATE);
+	BOOST_CHECK(graph->aggregates[1].strategy == GroupingAggregatePlan::Strategy::MERGE);
 	BOOST_CHECK_EQUAL(graph->steps.getCount(), 8u);
 	BOOST_CHECK_EQUAL(graph->chains, 3u);
 	BOOST_CHECK_EQUAL(graph->roots, graph->chains);
@@ -1276,7 +1284,7 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
 	BOOST_CHECK_EQUAL(hybrid->stateCount(), 5u);
 	BOOST_REQUIRE_EQUAL(hybrid->distinct.getCount(), 1u);
 	BOOST_CHECK_EQUAL(hybrid->distinct[0], 5u);
-	BOOST_CHECK(hybrid->aggregates[5].strategy == RollupStream::Strategy::DISTINCT);
+	BOOST_CHECK(hybrid->aggregates[5].strategy == GroupingAggregatePlan::Strategy::DISTINCT);
 	BOOST_REQUIRE(hybrid->distinctFormat);
 	BOOST_CHECK_EQUAL(hybrid->distinctFormat->fmt_desc[0].dsc_dtype, dtype_long);
 	BOOST_CHECK_EQUAL(hybrid->sortMap.items.back().desc.dsc_dtype, dtype_long);
@@ -1384,6 +1392,58 @@ BOOST_AUTO_TEST_CASE(RollupDistinctArguments)
 
 	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, true, arg));
 	BOOST_CHECK(!makePlan());
+}
+
+BOOST_AUTO_TEST_CASE(GroupingSetsDistinctArguments)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	auto& grouping = *source->groupingSets;
+	const UCHAR masks[] = {7, 0, 3, 4, 5, 6, 1, 2, 0, 7};
+	grouping.setCount = sizeof(masks);
+	grouping.masks.clear();
+	grouping.masks.add(masks, grouping.setCount);
+	MapNode map(*pool, 0);
+	const auto plan = [&]()
+	{
+		return GroupingSetsStream::makeGraph(context, csb, grouping, map, source->getInputRse());
+	};
+
+	auto arg = MAKE_const_slong(2);
+	map.sourceList.add(FB_NEW_POOL(*pool) SumAggNode(*pool, true, false, arg));
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, false, false));
+	map.sourceList.add(FB_NEW_POOL(*pool) AvgAggNode(*pool, true, false, arg));
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, false, arg));
+	map.sourceList.add(source->map->sourceList[0]);
+
+	const auto graph = plan();
+	BOOST_REQUIRE(graph && graph->cube);
+	BOOST_CHECK(!graph->sharePartials);
+	BOOST_CHECK_EQUAL(graph->steps.getCount(), 8u);
+	BOOST_CHECK_EQUAL(graph->chains, 3u);
+	BOOST_CHECK_EQUAL(graph->roots, 3u);
+	BOOST_CHECK_EQUAL(graph->buffers, 0u);
+	BOOST_CHECK_EQUAL(graph->stateCount(), 2u);
+	BOOST_CHECK_EQUAL(graph->mergeCount, 2u);
+	BOOST_REQUIRE(graph->distinctFormat);
+	BOOST_REQUIRE_EQUAL(graph->distinctFormat->fmt_count, 3u);
+	BOOST_REQUIRE_EQUAL(graph->distinct.getCount(), 3u);
+	BOOST_CHECK_EQUAL(graph->distinct[1], 2u);
+	BOOST_CHECK_EQUAL(graph->aggregates[1].slot, 0u);
+	BOOST_CHECK_EQUAL(graph->aggregates[3].slot, 2u);
+	BOOST_CHECK_EQUAL(graph->aggregates[4].slot, 1u);
+	for (const auto& step : graph->steps)
+	{
+		BOOST_CHECK(!step.save);
+		const auto mask = masks[step.occurrence];
+		BOOST_CHECK_EQUAL(step.copies, mask == 0 || mask == 7 ? 2u : 1u);
+	}
+
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, true, arg));
+	BOOST_CHECK(!plan());
 }
 
 BOOST_AUTO_TEST_CASE(SinglePassRollupSortLayout)

@@ -345,26 +345,15 @@ GroupingSetsStream::Estimate GroupingSetsStream::Graph::estimate(double rows, bo
 // Choose one complete source per unique mask. A missing full set can leave
 // several roots, all reading the same buffered input. Never synthesize a group.
 GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
-	CompilerScratch* csb, const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input)
+	CompilerScratch* csb, const GroupingSetsDesc& grouping, MapNode& map, const RseNode* input)
 {
 	const unsigned keys = grouping.keys.getCount();
 	if (!keys || grouping.setCount < 2)
 		return nullptr;
 
-	bool sharePartials = true;
-	for (const auto& source : map.sourceList)
-	{
-		const auto agg = nodeAs<AggNode>(source);
-		const auto independent = agg ? agg->getIndependentAgg() : nullptr;
-		if (!independent || !independent->supportsRollup())
-			return nullptr;
-
-		if (!independent->supportsPartial())
-			sharePartials = false;
-	}
-
-	bool subqueries;
-	if (!canShareGroupInputs(tdbb, csb, grouping, map, input, subqueries))
+	auto& pool = csb->csb_pool;
+	auto graph = FB_NEW_POOL(pool) Graph(pool, grouping, map);
+	if (!graph->build(tdbb, csb, grouping, map, input, true))
 		return nullptr;
 
 	struct Candidate
@@ -377,7 +366,6 @@ GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 		unsigned size;
 	};
 
-	auto& pool = csb->csb_pool;
 	Array<Candidate> sets(pool);
 	const unsigned width = (keys + 7) / 8;
 	const auto mask = [&](const Candidate& set)
@@ -454,7 +442,7 @@ GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 
 			// A second child would need a materialized partial state.
 			// Otherwise look for another prefix or start a new input chain.
-			if (sharePartials && (!parent || candidate.child != MAX_USHORT))
+			if (graph->sharePartials && (!parent || candidate.child != MAX_USHORT))
 				parent = &candidate;
 			return false;
 		};
@@ -496,7 +484,7 @@ GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 
 		if (parent && parent->chain == MAX_USHORT)
 			parent->chain = static_cast<USHORT>(i);
-		else if (!sharePartials)
+		else if (!graph->sharePartials)
 		{
 			// These chains are independent. Keep the most detailed sets
 			// first so a fetch can fill a batch without starting more sorts.
@@ -518,16 +506,9 @@ GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 	if (roots == grouping.setCount)
 		return nullptr;
 
-	auto graph = FB_NEW_POOL(pool) Graph(pool, grouping, map);
 	graph->cube = cube.hasData();
 	graph->roots = roots;
-	graph->subqueries = subqueries;
 	graph->steps.ensureCapacity(count);
-	if (!sharePartials)
-	{
-		for (const auto& source : map.sourceList)
-			graph->perLevel.add(!nodeAs<AggNode>(source)->getIndependentAgg()->supportsMerge());
-	}
 
 	// Emit the entire chain first, then its side branches from the shortest
 	// prefix back to the longest. No two live buffers have the same key count.
@@ -555,7 +536,7 @@ GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 	};
 	schedule(schedule, root, MAX_USHORT, 1);
 
-	if (map.sourceList.getCount() > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / graph->maxLevels)
+	if (graph->stateCount() > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / graph->maxLevels)
 		return nullptr;
 
 	return graph;
@@ -569,8 +550,10 @@ struct GroupingSetsStream::Partials
 	{
 		if (graph.buffers)
 			buffers.resize(keys + 1, nullptr);
-		if (graph.map.sourceList.hasData())
-			states = FB_NEW_POOL(pool) AggregateState[graph.maxLevels * graph.map.sourceList.getCount()];
+		if (graph.distinctFormat)
+			distinct = FB_NEW_POOL(pool) GroupingDistinctBuffer(pool, graph, graph.maxLevels);
+		if (graph.stateCount())
+			states = FB_NEW_POOL(pool) AggregateState[graph.maxLevels * graph.stateCount()];
 	}
 
 	~Partials()
@@ -584,7 +567,13 @@ struct GroupingSetsStream::Partials
 
 	AggregateState& state(unsigned index, unsigned slot) const
 	{
-		return states[(index - first) * graph.map.sourceList.getCount() + slot];
+		return states[(index - first) * graph.stateCount() + slot];
+	}
+
+	// Graph steps run from the longest prefix to the shortest.
+	unsigned depth() const
+	{
+		return end - level - 1;
 	}
 
 	// Only reopen the levels that closed on the preceding key change.
@@ -593,10 +582,17 @@ struct GroupingSetsStream::Partials
 		while (level > first)
 		{
 			--level;
-			for (unsigned i = 0; i < graph.map.sourceList.getCount(); ++i)
+			if (distinct.hasData())
+				distinct->openLevel(depth());
+
+			for (unsigned i = 0; i < graph.aggregates.getCount(); ++i)
 			{
+				const auto& work = graph.aggregates[i];
+				if (work.strategy == Graph::Strategy::DISTINCT)
+					continue;
+
 				const auto agg = nodeAs<AggNode>(graph.map.sourceList[i]);
-				const bool initialized = state(level, i).init(*agg);
+				const bool initialized = state(level, work.slot).init(*agg);
 				fb_assert(initialized);
 			}
 		}
@@ -604,13 +600,14 @@ struct GroupingSetsStream::Partials
 
 	void closeLevel()
 	{
-		for (unsigned i = 0; i < graph.map.sourceList.getCount(); ++i)
+		for (unsigned i = 0; i < graph.stateCount(); ++i)
 			state(level, i).finish();
 		++level;
 	}
 
 	const Graph& graph;
 	Array<RecordBuffer*> buffers;	// indexed by the number of keys, not by set
+	AutoPtr<GroupingDistinctBuffer> distinct;
 	RecordBuffer* source = nullptr;
 	AggregateState* states = nullptr;
 	FB_UINT64 position = 0;
@@ -691,7 +688,7 @@ GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt,
 	SortNode* order = nullptr;
 
 	// Only a single full-key root can replace the rewindable input.
-	if (graph && graph->perLevel.isEmpty() && graph->roots == 1 &&
+	if (graph && graph->sharePartials && graph->roots == 1 &&
 		graph->steps.front().length == keys.getCount() &&
 		!csb->csb_resources->functions.hasData() && !csb->csb_resources->procedures.hasData())
 	{
@@ -971,23 +968,42 @@ void GroupingSetsStream::groupRecord(thread_db* tdbb, Request* request, bool /*f
 		return;
 
 	const auto partials = request->getImpure<Impure>(m_impure)->partials;
+	const unsigned count = m_graph->map.sourceList.getCount();
+	if (!m_graph->sharePartials)
+	{
+		// Evaluate each argument (including FILTER) once per row in this chain.
+		const auto distinct = partials->distinct.get();
+		if (distinct)
+			distinct->beginRow();
+
+		for (unsigned i = 0; i < count; ++i)
+		{
+			const auto& work = m_graph->aggregates[i];
+			const auto arg = nodeAs<AggNode>(m_graph->map.sourceList[i])->arg;
+			const auto value = arg ? EVL_expr(tdbb, request, arg) : nullptr;
+			if (work.strategy == Graph::Strategy::DISTINCT)
+			{
+				distinct->put(tdbb, work.slot, value);
+				continue;
+			}
+
+			const auto end = work.strategy == Graph::Strategy::MERGE ? partials->first + 1 : partials->end;
+			for (unsigned j = partials->first; j < end; ++j)
+				partials->state(j, work.slot).accumulate(tdbb, value);
+		}
+
+		if (distinct)
+			distinct->storeRow(tdbb);
+		return;
+	}
+
 	const auto row = partials->source ? partials->source->getTempRecord() :
 		m_buffer ? m_buffer->getPartialRecord(request) : nullptr;
-	const unsigned count = m_graph->map.sourceList.getCount();
 	const auto data = row ? row->getData() + row->getLength() - count * sizeof(AggregateState::Partial) : nullptr;
 	for (unsigned i = 0; i < count; ++i)
 	{
 		if (data)
 			partials->states[i].mergePartial(tdbb, data + i * sizeof(AggregateState::Partial));
-		else if (m_graph->perLevel.hasData() && m_graph->perLevel[i])
-		{
-			// Evaluate FILTER and the argument once per input row in this chain.
-			// Each level receives the value directly, never a rounded subtotal.
-			const auto arg = nodeAs<AggNode>(m_graph->map.sourceList[i])->arg;
-			const auto value = arg ? EVL_expr(tdbb, request, arg) : nullptr;
-			for (unsigned j = partials->first; j < partials->end; ++j)
-				partials->state(j, i).accumulate(tdbb, value);
-		}
 		else
 			partials->states[i].pass(tdbb, request);
 	}
@@ -1029,15 +1045,18 @@ void GroupingSetsStream::emitGroup(thread_db* tdbb, Impure* impure, Record* reco
 	// emission of duplicate occurrences. Side chains read the same state.
 	if (!partials.emitted)
 	{
-		if (partials.level + 1 < partials.end)
+		if (partials.distinct.hasData())
+			partials.distinct->evaluate(tdbb, m_graph->map, partials.depth());
+
+		if (m_graph->mergeCount && partials.level + 1 < partials.end)
 		{
-			for (unsigned i = 0; i < aggregates; ++i)
+			for (const auto& work : m_graph->aggregates)
 			{
-				if (m_graph->perLevel.hasData() && m_graph->perLevel[i])
+				if (work.strategy != Graph::Strategy::MERGE)
 					continue;
 
-				auto& target = partials.state(partials.level + 1, i);
-				if (!target.merge(tdbb, partials.state(partials.level, i)))
+				auto& target = partials.state(partials.level + 1, work.slot);
+				if (!target.merge(tdbb, partials.state(partials.level, work.slot)))
 					fatal_exception::raise("Incompatible aggregate states in GROUPING SETS");
 			}
 		}
@@ -1050,7 +1069,10 @@ void GroupingSetsStream::emitGroup(thread_db* tdbb, Impure* impure, Record* reco
 	for (unsigned i = 0; i < aggregates; ++i)
 	{
 		const auto id = nodeAs<FieldNode>(m_graph->map.targetList[i])->fieldId;
-		if (auto value = partials.state(partials.level, i).result(temp))
+		const auto& work = m_graph->aggregates[i];
+		const auto value = work.strategy == Graph::Strategy::DISTINCT ? partials.distinct->result(work.slot) :
+			partials.state(partials.level, work.slot).result(temp);
+		if (value)
 		{
 			auto to = m_format->fmt_desc[id];
 			to.dsc_address = record->getData() + (IPTR) to.dsc_address;
@@ -1150,9 +1172,9 @@ void GroupingSetsStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 	{
 		line.printf("Aggregate (grouping sets: %u, %s, unique sets: %u, chains: %u, "
 			"buffers: %u, input sets: %u%s)", unsigned(m_grouping.setCount),
-			m_graph->perLevel.hasData() ? "shared sorts" : "shared states",
+			m_graph->sharePartials ? "shared states" : "shared sorts",
 			unsigned(m_graph->steps.getCount()), m_graph->chains, m_graph->buffers, m_graph->roots,
-			m_graph->subqueries ? ", subquery arguments" : "");
+			m_graph->subqueryArguments ? ", subquery arguments" : "");
 
 		string details;
 		const auto& costs = m_graph->costs;
@@ -1176,6 +1198,13 @@ void GroupingSetsStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 		}
 		else
 			details.printf("Buffered input (sort chains: %u)", m_graph->chains);
+
+		if (m_graph->distinctFormat)
+		{
+			string text;
+			text.printf(" (buffered distinct: %u)", unsigned(m_graph->distinct.getCount()));
+			details += text;
+		}
 
 		auto& detail = planEntry.lines.add();
 		detail.level = 1;
