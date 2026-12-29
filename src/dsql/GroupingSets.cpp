@@ -294,12 +294,16 @@ namespace
 				}
 
 				case Type::ROLLUP:
-					expandRollup(element.groupingSets, output);
-					break;
-
 				case Type::CUBE:
-					expandCube(element.groupingSets, output);
+				{
+					Array<Set> units(pool);
+					expandList(element.groupingSets, units);
+					if (element.type == Type::ROLLUP)
+						expandRollup(units, output);
+					else
+						expandCube(units, output);
 					break;
+				}
 
 				case Type::GROUPING_SETS:
 					expandList(element.groupingSets, output);
@@ -315,11 +319,8 @@ namespace
 				expandElement(element, output);
 		}
 
-		void expandRollup(GroupingClause* clause, Array<Set>& output)
+		static void expandRollup(const Array<Set>& units, Array<Set>& output)
 		{
-			Array<Set> units(pool);
-			expandList(clause, units);
-
 			// Build each prefix once, starting with the empty set at the end.
 			const auto count = units.getCount();
 			auto sets = appendSets(output, count + 1);
@@ -328,11 +329,8 @@ namespace
 				sets[count - i - 1] = sets[count - i] | units[i];
 		}
 
-		void expandCube(GroupingClause* clause, Array<Set>& output)
+		static void expandCube(const Array<Set>& units, Array<Set>& output)
 		{
-			Array<Set> units(pool);
-			expandList(clause, units);
-
 			if (units.getCount() >= std::numeric_limits<unsigned>::digits)
 				tooManyGroupingSets();
 

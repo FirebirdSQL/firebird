@@ -26,6 +26,7 @@
 #include <bitset>
 #include <optional>
 #include "../common/classes/array.h"
+#include "../common/classes/auto.h"
 #include "../common/classes/objects_array.h"
 #include "../common/classes/NestConst.h"
 #include "../jrd/RecordSourceNodes.h"
@@ -809,6 +810,13 @@ namespace Jrd
 					flagOffset = _flagOffset;
 				}
 
+				dsc readValue(UCHAR* row) const
+				{
+					auto value = desc;
+					value.dsc_address = row[flagOffset] ? nullptr : row + (IPTR) value.dsc_address;
+					return value;
+				}
+
 				StreamType stream;			// stream for field id
 				dsc desc;					// relative descriptor
 				ULONG flagOffset;			// offset of missing flag
@@ -1162,6 +1170,9 @@ namespace Jrd
 		bool build(thread_db* tdbb, CompilerScratch* csb, const GroupingSetsDesc& grouping,
 			MapNode& map, const RseNode* input, bool mergeLevels);
 
+		static void reserveField(dsc& desc, ULONG& length);
+		bool fits(unsigned levels) const;
+
 		unsigned stateCount() const
 		{
 			return aggregates.getCount() - distinct.getCount();
@@ -1175,28 +1186,46 @@ namespace Jrd
 		bool subqueryArguments = false;
 	};
 
-	// One spillable argument buffer per execution. Level zero denotes
-	// the shortest prefix of the current chain, even if () is absent.
-	class GroupingDistinctBuffer
+	// One execution of a chain. Level zero is the shortest requested
+	// prefix, regardless of the order in which the plan stores the sets.
+	class GroupingLevels
 	{
-	public:
-		GroupingDistinctBuffer(MemoryPool& pool, const GroupingAggregatePlan& plan, unsigned levels);
-		void openLevel(unsigned level);
-		void beginRow();
-		void put(thread_db* tdbb, unsigned slot, dsc* value);
-		void storeRow(thread_db* tdbb);
-		void evaluate(thread_db* tdbb, const MapNode& map, unsigned level);
+		class DistinctBuffer;
 
-		dsc* result(unsigned slot) const
+	public:
+		GroupingLevels(MemoryPool& pool, const GroupingAggregatePlan& plan, const MapNode& map,
+			unsigned capacity);
+		~GroupingLevels();
+
+		unsigned count() const
 		{
-			return results[slot];
+			return active;
 		}
 
+		bool firstCopy() const
+		{
+			return !emitted;
+		}
+
+		void openLevel();
+		void closeLevel();
+		AggregateState* current();
+		void accumulate(thread_db* tdbb, Request* request,
+			const SortedStream::SortMap::Item* items = nullptr, UCHAR* row = nullptr);
+		void merge(thread_db* tdbb);
+		void evaluateDistinct(thread_db* tdbb);
+		bool emit(thread_db* tdbb, Record* record, unsigned copies);
+
 	private:
+		using Strategy = GroupingAggregatePlan::Strategy;
+
 		const GroupingAggregatePlan& plan;
-		RecordBuffer rows;
-		Firebird::Array<offset_t> starts;
-		Firebird::Array<dsc*> results;
+		const MapNode& map;
+		const unsigned capacity;
+		Firebird::AutoPtr<AggregateState, Firebird::ArrayDelete> states;
+		Firebird::AutoPtr<DistinctBuffer> distinct;
+		unsigned active = 0;
+		unsigned emitted = 0;
 	};
 
 	// Full-key statistics shared by input costing and output cardinality.
@@ -1348,19 +1377,14 @@ namespace Jrd
 	// A chain of nested sets, with one active state per distinct prefix and aggregate.
 	class RollupStream final : public RecordStream
 	{
-		using Strategy = GroupingAggregatePlan::Strategy;
-
 		struct Impure : public RecordSource::Impure
 		{
 			Sort* sort;
-			AggregateState* states;
-			GroupingDistinctBuffer* distinct;
+			GroupingLevels* levels;
 			impure_value* keys;
 			impure_value* pendingKeys;
 			UCHAR* row;
-			int level;		// deepest open level, -1 if none
 			int common;		// number of shared keys, -1 at EOF
-			USHORT emitted;	// copies already returned for this level
 			bool pending;
 			bool eof;
 		};
@@ -1408,7 +1432,6 @@ namespace Jrd
 			const MapNode& map, RecordSource* next, const Plan& plan, bool ordered, double cardinality);
 		void prepareInput(thread_db* tdbb, Request* request, Impure* impure) const;
 		bool fetch(thread_db* tdbb, Request* request, Impure* impure) const;
-		void openLevel(Impure* impure) const;
 		void consume(thread_db* tdbb, Impure* impure) const;
 		void emit(thread_db* tdbb, Impure* impure, Record* record) const;
 

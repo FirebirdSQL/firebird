@@ -1570,6 +1570,56 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupSortLayout)
 	BOOST_CHECK(!makePlan(blr_agg_total));
 }
 
+BOOST_AUTO_TEST_CASE(GroupingLevelCopiesAndReopen)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	Record record(*pool, csb->csb_rpt[source->getStream()].csb_format);
+	GroupingAggregatePlan plan(*pool);
+	BOOST_REQUIRE(plan.build(context, csb, *source->groupingSets, *source->map,
+		source->getInputRse(), true));
+	BOOST_REQUIRE_EQUAL(plan.mergeCount, 1u);
+
+	// SUM(4) over two sibling groups of two rows and one row. The first
+	// group is emitted twice, but contributes just once to the parent.
+	GroupingLevels levels(*pool, plan, *source->map, 2);
+	const auto emit = [&](unsigned copies, SINT64 expected)
+	{
+		if (levels.firstCopy())
+			levels.merge(context);
+
+		record.nullify();
+		const bool last = levels.emit(context, &record, copies);
+		dsc result;
+		BOOST_REQUIRE(EVL_field(nullptr, &record, 4, &result));
+		BOOST_REQUIRE_EQUAL(result.dsc_dtype, dtype_int64);
+		BOOST_CHECK_EQUAL(*reinterpret_cast<SINT64*>(result.dsc_address), expected);
+		return last;
+	};
+
+	levels.openLevel();
+	levels.openLevel();
+	levels.accumulate(context, nullptr);
+	levels.accumulate(context, nullptr);
+	BOOST_CHECK(!emit(2, 8));
+	BOOST_CHECK_EQUAL(levels.count(), 2u);
+	BOOST_CHECK(emit(2, 8));
+	BOOST_CHECK_EQUAL(levels.count(), 1u);
+	levels.openLevel();
+	levels.accumulate(context, nullptr);
+	BOOST_CHECK(emit(1, 4));
+	BOOST_CHECK(emit(1, 12));
+	BOOST_CHECK_EQUAL(levels.count(), 0u);
+
+	// Simulate closing the cursor between duplicate occurrences.
+	levels.openLevel();
+	levels.accumulate(context, nullptr);
+	BOOST_CHECK(!emit(2, 4));
+}
+
 BOOST_AUTO_TEST_CASE(CompiledAggregateStates)
 {
 	// Use the SUM(4) from the BLR map, after the compiler has assigned a request slot.
