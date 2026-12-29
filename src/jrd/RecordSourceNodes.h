@@ -605,6 +605,11 @@ public:
 		return !group && !isGroupingSets();
 	}
 
+	const RseNode* getInputRse() const
+	{
+		return rse;
+	}
+
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor);
 	virtual bool dsqlAggregate2Finder(Aggregate2Finder& visitor);

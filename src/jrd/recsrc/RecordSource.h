@@ -1232,10 +1232,11 @@ namespace Jrd
 			Firebird::Array<unsigned> distinct;	// buffered field -> aggregate index
 			const Format* distinctFormat = nullptr;
 			unsigned mergeCount = 0;
+			bool subqueryArguments = false;
 		};
 
 		static Plan* makePlan(thread_db* tdbb, CompilerScratch* csb,
-			GroupingSetsDesc* grouping, MapNode* map);
+			GroupingSetsDesc* grouping, MapNode* map, const RseNode* input);
 		static RollupStream* tryCompile(thread_db* tdbb, Optimizer* opt, StreamType stream,
 			GroupingSetsDesc* grouping, MapNode* map, RseNode* rse);
 

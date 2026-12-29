@@ -982,7 +982,10 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
 	source->pass2Rse(context, csb);
 
 	auto& grouping = *source->groupingSets;
-	const auto makePlan = [&]() { return RollupStream::makePlan(context, csb, &grouping, source->map); };
+	const auto makePlan = [&]()
+	{
+		return RollupStream::makePlan(context, csb, &grouping, source->map, source->getInputRse());
+	};
 	const auto full = makePlan();
 	BOOST_REQUIRE(full);
 	BOOST_REQUIRE_EQUAL(full->levels.getCount(), 4u);
@@ -1036,7 +1039,10 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
 	source->pass1(context, csb);
 	source->pass2Rse(context, csb);
 	MapNode map(*pool, 0);
-	const auto makePlan = [&]() { return RollupStream::makePlan(context, csb, source->groupingSets, &map); };
+	const auto makePlan = [&]()
+	{
+		return RollupStream::makePlan(context, csb, source->groupingSets, &map, source->getInputRse());
+	};
 
 	const auto keysOnly = makePlan();
 	BOOST_REQUIRE(keysOnly);
@@ -1078,6 +1084,70 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
 	BOOST_CHECK_EQUAL(hybrid->sortMap.items.back().desc.dsc_dtype, dtype_long);
 }
 
+BOOST_AUTO_TEST_CASE(RollupSubqueryArguments)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+
+	RseNode input(*pool);
+	MapNode map(*pool, 0);
+	const auto makePlan = [&]()
+	{
+		return RollupStream::makePlan(context, csb, source->groupingSets, &map, &input);
+	};
+
+	auto one = MAKE_const_slong(1);
+	auto inner = FB_NEW_POOL(*pool) RseNode(*pool);
+	auto query = FB_NEW_POOL(*pool) SubQueryNode(*pool, blr_via, nullptr, one);
+	query->rse = inner;
+	auto condition = FB_NEW_POOL(*pool) MissingBoolNode(*pool, one);
+	auto arg = FB_NEW_POOL(*pool) ValueIfNode(*pool, condition, query, one);
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, false, false, arg));
+
+	const auto plan = makePlan();
+	BOOST_REQUIRE(plan);
+	BOOST_CHECK(plan->subqueryArguments);
+	BOOST_CHECK_EQUAL(plan->mergeCount, 1u);
+
+	auto gen = FB_NEW_POOL(*pool) GenIdNode(*pool, false, QualifiedName(), one, false, false);
+	auto predicate = FB_NEW_POOL(*pool) MissingBoolNode(*pool, gen);
+	inner->rse_boolean = predicate;
+	BOOST_CHECK(!makePlan());
+	inner->rse_boolean = nullptr;
+	input.rse_boolean = predicate;
+	BOOST_CHECK(!makePlan());
+	input.rse_boolean = nullptr;
+	inner->flags |= RseNode::FLAG_WRITELOCK;
+	BOOST_CHECK(!makePlan());
+	inner->flags &= ~RseNode::FLAG_WRITELOCK;
+	inner->rse_first = one;
+	BOOST_CHECK(!makePlan());
+	inner->rse_first = nullptr;
+
+	// The scalar aggregate's argument lives in its map, outside the
+	// generic expression tree traversed for the enclosing CASE.
+	const auto scalarBlr = aggregate({blr_group_by, 0, blr_map, 1, 0, 0, 0,
+		blr_agg_total, blr_literal, blr_long, 0, 1, 0, 0, 0});
+	AutoPtr<CompilerScratch> scalarCsb(parseBlr(scalarBlr));
+	auto scalar = static_cast<AggregateSourceNode*>(scalarCsb->csb_node);
+	inner->rse_relations.add(scalar);
+	BOOST_REQUIRE(makePlan());
+	scalar->map->sourceList[0] = FB_NEW_POOL(*pool) SumAggNode(*pool, false, false, gen);
+	BOOST_CHECK(!makePlan());
+	inner->rse_relations.clear();
+
+	auto exists = FB_NEW_POOL(*pool) RseBoolNode(*pool, blr_any);
+	exists->rse = inner;
+	auto conditional = FB_NEW_POOL(*pool) ValueIfNode(*pool, exists, one, one);
+	map.sourceList[0] = FB_NEW_POOL(*pool) CountAggNode(*pool, false, false, conditional);
+	BOOST_REQUIRE(makePlan());
+	inner->rse_boolean = predicate;
+	BOOST_CHECK(!makePlan());
+}
+
 BOOST_AUTO_TEST_CASE(RollupDistinctArguments)
 {
 	const auto blr = aggregate(rollup);
@@ -1086,7 +1156,10 @@ BOOST_AUTO_TEST_CASE(RollupDistinctArguments)
 	source->pass1(context, csb);
 	source->pass2Rse(context, csb);
 	MapNode map(*pool, 0);
-	const auto makePlan = [&]() { return RollupStream::makePlan(context, csb, source->groupingSets, &map); };
+	const auto makePlan = [&]()
+	{
+		return RollupStream::makePlan(context, csb, source->groupingSets, &map, source->getInputRse());
+	};
 
 	auto arg = MAKE_const_slong(2);
 	map.sourceList.add(FB_NEW_POOL(*pool) SumAggNode(*pool, true, false, arg));
@@ -1128,7 +1201,7 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupSortLayout)
 		source->pass1(context, csb);
 		source->pass2Rse(context, csb);
 
-		return RollupStream::makePlan(context, csb, source->groupingSets, source->map);
+		return RollupStream::makePlan(context, csb, source->groupingSets, source->map, source->getInputRse());
 	};
 
 	// Only the null flag is needed, regardless of the argument width.

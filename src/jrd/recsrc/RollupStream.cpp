@@ -15,7 +15,9 @@
 #include "../jrd/jrd.h"
 #include "../dsql/AggNodes.h"
 #include "../dsql/ExprNodes.h"
+#include "../jrd/Relation.h"
 #include "../jrd/Statement.h"
+#include "../jrd/SysFunction.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/intl_proto.h"
 #include "../jrd/mov_proto.h"
@@ -27,8 +29,6 @@ using namespace Jrd;
 
 namespace {
 
-// A subquery can read data affected by evaluation of the input. Keep it on
-// the replay path even if its own select list appears deterministic.
 bool hasSubquery(const ExprNode* node)
 {
 	if (nodeIs<SubQueryNode>(node) || nodeIs<RseNode>(node))
@@ -44,6 +44,117 @@ bool hasSubquery(const ExprNode* node)
 
 	return false;
 }
+
+// JRD's RSEs and aggregate maps are not generic expression children. When
+// moving a subquery from group replay to the input row, inspect both sides
+// of the correlation, including predicates and the input to a scalar SUM.
+class RollupSubqueryCheck
+{
+public:
+	explicit RollupSubqueryCheck(thread_db* aTdbb)
+		: tdbb(aTdbb)
+	{}
+
+	bool check(const ExprNode* node) const
+	{
+		return !node || (node->deterministic(tdbb) && visit(node));
+	}
+
+	bool checkSource(const RseNode* rse) const
+	{
+		fb_utils::checkThreadStackDepth();
+		if (!rse || rse->hasWriteLock() || rse->hasSkipLocked() || rse->rse_first || rse->rse_skip ||
+			!check(rse->rse_boolean) || !checkSort(rse->rse_sorted) || !checkSort(rse->rse_projection))
+		{
+			return false;
+		}
+
+		for (const auto& source : rse->rse_relations)
+		{
+			if (const auto relation = nodeAs<RelationSourceNode>(source))
+			{
+				const auto table = relation->relation();
+				if (table->isVirtual() || table->getExtFile())
+					return false;
+			}
+			else if (const auto aggregate = nodeAs<AggregateSourceNode>(source))
+			{
+				if (!aggregate->isScalarAggregate() || !checkSource(aggregate->getInputRse()))
+					return false;
+
+				for (const auto& value : aggregate->map->sourceList)
+				{
+					if (!check(value))
+						return false;
+				}
+			}
+			else if (const auto nested = nodeAs<RseNode>(source))
+			{
+				if (!checkSource(nested))
+					return false;
+			}
+			else
+				return false;	// Procedures and other unverified sources.
+		}
+
+		return true;
+	}
+
+private:
+	bool checkSort(const SortNode* sort) const
+	{
+		if (sort)
+		{
+			for (const auto& value : sort->expressions)
+			{
+				if (!check(value))
+					return false;
+			}
+		}
+
+		return true;
+	}
+
+	bool visit(const ExprNode* node) const
+	{
+		fb_utils::checkThreadStackDepth();
+		if (const auto rse = nodeAs<RseNode>(node))
+			return checkSource(rse);
+
+		// DETERMINISTIC alone does not exclude context reads, user code
+		// or a statement hidden behind a value expression.
+		if (nodeIs<UdfCallNode>(node) || nodeIs<StmtExprNode>(node) || nodeIs<InternalInfoNode>(node))
+			return false;
+
+		if (const auto call = nodeAs<SysFuncCallNode>(node); call && !call->function->isConstant())
+			return false;
+
+		if (const auto cast = nodeAs<CastNode>(node); cast && cast->itemInfo && cast->itemInfo->fullDomain)
+			return false;
+
+		if (const auto agg = nodeAs<AggNode>(node))
+		{
+			const auto code = agg->aggInfo.blr;
+			if (agg->sort || (code != blr_agg_count2 && code != blr_agg_total &&
+				code != blr_agg_average && code != blr_agg_min && code != blr_agg_max))
+			{
+				return false;
+			}
+		}
+
+		NodeRefsHolder holder;
+		node->getChildren(holder, false);
+		for (const auto ref : holder.refs)
+		{
+			if (*ref && !visit(*ref))
+				return false;
+		}
+
+		return true;
+	}
+
+	thread_db* const tdbb;
+};
 
 dsc readValue(const SortedStream::SortMap::Item& item, UCHAR* row)
 {
@@ -73,7 +184,7 @@ struct RollupStream::DistinctBuffer
 
 
 RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb,
-	GroupingSetsDesc* grouping, MapNode* map)
+	GroupingSetsDesc* grouping, MapNode* map, const RseNode* input)
 {
 	const unsigned keys = grouping->keys.getCount();
 	const unsigned aggregates = map->sourceList.getCount();
@@ -143,8 +254,11 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 	for (unsigned i = 0; i < aggregates; ++i)
 	{
 		const auto agg = nodeAs<AggNode>(map->sourceList[i]);
-		if (!agg || (agg->arg && (hasSubquery(agg->arg) || !agg->arg->deterministic(tdbb))))
+		if (!agg || (agg->arg && !agg->arg->deterministic(tdbb)))
 			return nullptr;
+
+		if (agg->arg && hasSubquery(agg->arg))
+			plan->subqueryArguments = true;
 
 		if (agg->distinct)
 		{
@@ -176,6 +290,30 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 
 	if (plan->stateCount() > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / levelCount)
 		return nullptr;
+
+	if (plan->subqueryArguments)
+	{
+		// A routine in the surrounding statement may change data visible
+		// to a later group. The input and keys must also be safe to interleave.
+		const RollupSubqueryCheck check(tdbb);
+		if (csb->csb_resources->functions.hasData() || csb->csb_resources->procedures.hasData() ||
+			!check.checkSource(input))
+		{
+			return nullptr;
+		}
+
+		for (const auto& key : grouping->keys)
+		{
+			if (!check.check(key))
+				return nullptr;
+		}
+
+		for (const auto& source : map->sourceList)
+		{
+			if (!check.check(nodeAs<AggNode>(source)->arg))
+				return nullptr;
+		}
+	}
 
 	plan->positions.add(positions, keys);
 	for (unsigned length = 0; length <= keys; ++length)
@@ -281,7 +419,7 @@ RollupStream* RollupStream::tryCompile(thread_db* tdbb, Optimizer* opt, StreamTy
 	GroupingSetsDesc* grouping, MapNode* map, RseNode* rse)
 {
 	const auto csb = opt->getCompilerScratch();
-	const auto plan = makePlan(tdbb, csb, grouping, map);
+	const auto plan = makePlan(tdbb, csb, grouping, map, rse);
 	if (!plan)
 		return nullptr;
 
@@ -794,6 +932,8 @@ void RollupStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 	}
 	else if (m_plan.mergeCount)
 		line += ", state merge";
+	if (m_plan.subqueryArguments)
+		line += ", subquery arguments";
 	line += ")";
 	printOptInfo(planEntry.lines);
 	if (!m_ordered)
