@@ -1533,6 +1533,48 @@ BOOST_AUTO_TEST_CASE(IndependentStateEligibility)
 	BOOST_CHECK(!state.init(decimal));
 }
 
+BOOST_AUTO_TEST_CASE(HashGroupingKeys)
+{
+	auto format = Format::newFormat(*pool, 2);
+	auto& amount = format->fmt_desc[0];
+	amount.makeLong(-2);
+	BOOST_CHECK(HashAggregateStream::supportsKey(amount));
+	amount.dsc_address = (UCHAR*)(IPTR) sizeof(SLONG);
+	auto& id = format->fmt_desc[1];
+	id.makeInt64(0);
+	id.dsc_address = (UCHAR*)(IPTR) sizeof(SINT64);
+	format->fmt_length = 2 * sizeof(SINT64);
+
+	Record a(*pool, format), b(*pool, format);
+	a.nullify();
+	b.nullify();
+	const auto matches = [&]() { return HashAggregateStream::equalKeys(context, a, b.getData()); };
+	BOOST_CHECK(matches());
+
+	// Candidates in the same bucket must match every key, including null flags.
+	a.clearNull(0);
+	BOOST_CHECK(!matches());
+	b.clearNull(0);
+	BOOST_CHECK(matches());
+	const SLONG scaled = 125;
+	memcpy(a.getData() + sizeof(SLONG), &scaled, sizeof(scaled));
+	BOOST_CHECK(!matches());
+	memcpy(b.getData() + sizeof(SLONG), &scaled, sizeof(scaled));
+	BOOST_CHECK(matches());
+	b.clearNull(1);
+	BOOST_CHECK(!matches());
+	a.clearNull(1);
+	BOOST_CHECK(matches());
+	b.getData()[sizeof(SINT64)] = 1;
+	BOOST_CHECK(!matches());
+
+	dsc desc;
+	desc.makeVarying(20, CS_NONE);
+	BOOST_CHECK(HashAggregateStream::supportsKey(desc));
+	desc.makeDouble();
+	BOOST_CHECK(!HashAggregateStream::supportsKey(desc));
+}
+
 BOOST_AUTO_TEST_CASE(MergePartitions)
 {
 	LiteralNode arg(*pool);

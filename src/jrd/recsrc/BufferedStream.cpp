@@ -45,19 +45,39 @@ BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next)
 	: BufferedStream(nullptr, csb, next, nullptr)
 {}
 
-BufferedStream::BufferedStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
-		NestValueArray* projection)
+BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next, const Format* partialFormat)
 	: BaseBufferedStream(csb),
 	  m_next(next),
+	  m_format(partialFormat),
 	  m_map(csb->csb_pool),
 	  m_projection(csb->csb_pool),
-	  m_expressions(csb->csb_pool)
+	  m_expressions(csb->csb_pool),
+	  m_partials(partialFormat != nullptr)
 {
 	fb_assert(m_next);
 
 	m_impure = csb->allocImpure<Impure>();
 	m_cardinality = next->getCardinality();
 
+	if (partialFormat)
+	{
+		for (unsigned i = 0; i < partialFormat->fmt_count; ++i)
+			m_projection.add(i);
+	}
+}
+
+const Record* BufferedStream::getPartialRecord(Request* request) const
+{
+	if (!m_partials)
+		return nullptr;
+
+	return request->getImpure<Impure>(m_impure)->irsb_buffer->getTempRecord();
+}
+
+BufferedStream::BufferedStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
+		NestValueArray* projection)
+	: BufferedStream(csb, next, nullptr)
+{
 	StreamList streams;
 	m_next->findUsedStreams(streams);
 

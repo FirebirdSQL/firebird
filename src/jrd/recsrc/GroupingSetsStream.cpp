@@ -136,6 +136,22 @@ const GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 			sets[count++] = set;
 	}
 
+	// In a complete cube each immediate superset exists. Index them once
+	// instead of scanning a whole level for every mask during prepare.
+	// Pack the last (possibly short) byte low to preserve memcmp order.
+	Array<USHORT> cube(pool);
+	const auto maskNumber = [&](const Candidate& set)
+	{
+		const auto bits = mask(set);
+		return width == 1 ? unsigned(bits[0]) : (unsigned(bits[0]) << (keys - 8)) | bits[1];
+	};
+	if (width <= 2 && count == (1u << keys))
+	{
+		cube.resize(count);
+		for (unsigned i = 0; i < count; ++i)
+			cube[maskNumber(sets[i])] = static_cast<USHORT>(i);
+	}
+
 	// Process each cardinality in the same mask order. Prefer extending an
 	// unused chain at the nearest larger cardinality. A second child of the
 	// same parent starts a new sort, so prefer a buffer already being saved.
@@ -152,33 +168,52 @@ const GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 		starts[set.size] = larger;
 
 		Candidate* parent = nullptr;
-		for (unsigned end = larger; end && !parent; )
+		const auto consider = [&](Candidate& candidate)
 		{
-			const auto begin = starts[sets[end - 1].size];
-			for (unsigned j = begin; j < end; ++j)
+			if (candidate.chain == MAX_USHORT)
 			{
-				if (!budget--)
-					return nullptr;
-
-				auto& candidate = sets[j];
-				const auto a = mask(set);
-				const auto b = mask(candidate);
-				unsigned k = 0;
-				while (k < width && !(a[k] & ~b[k]))
-					++k;
-				if (k != width)
-					continue;
-
-				if (candidate.chain == MAX_USHORT)
-				{
-					parent = &candidate;
-					break;
-				}
-
-				if (!parent || candidate.child != MAX_USHORT)
-					parent = &candidate;
+				parent = &candidate;
+				return true;
 			}
-			end = begin;
+
+			if (!parent || candidate.child != MAX_USHORT)
+				parent = &candidate;
+			return false;
+		};
+
+		if (cube.hasData())
+		{
+			const auto number = maskNumber(set);
+			for (unsigned bit = 1; bit < count; bit <<= 1)
+			{
+				if (!(number & bit) && consider(sets[cube[number | bit]]))
+					break;
+			}
+		}
+		else
+		{
+			for (unsigned end = larger; end && !parent; )
+			{
+				const auto begin = starts[sets[end - 1].size];
+				for (unsigned j = begin; j < end; ++j)
+				{
+					if (!budget--)
+						return nullptr;
+
+					auto& candidate = sets[j];
+					const auto a = mask(set);
+					const auto b = mask(candidate);
+					unsigned k = 0;
+					while (k < width && !(a[k] & ~b[k]))
+						++k;
+					if (k != width)
+						continue;
+
+					if (consider(candidate))
+						break;
+				}
+				end = begin;
+			}
 		}
 
 		if (parent && parent->chain == MAX_USHORT)
@@ -295,28 +330,69 @@ struct GroupingSetsStream::Partials
 };
 
 
-GroupingSetsStream::GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
-	GroupingSetsDesc* grouping, MapNode* map, RecordSource* next, const Graph* graph)
-	: BaseAggWinStream(tdbb, csb, stream, &grouping->keys, graph ? nullptr : map, false,
-		FB_NEW_POOL(csb->csb_pool) BufferedStream(tdbb, csb, next, &grouping->keys)),
-	  m_grouping(*grouping),
-	  m_graph(graph)
+namespace
 {
-	if (graph && graph->buffers)
+	// The null bitmap and keys form the hash entry. Only the spillable row
+	// also has a trailing array of pointer-free aggregate states.
+	template <typename GetDesc>
+	const Format* makePartialFormat(MemoryPool& pool, unsigned keys, const MapNode& map,
+		GetDesc getDesc)
 	{
-		// Null bitmap, fixed-size partial states, then the original key values.
-		auto format = Format::newFormat(csb->csb_pool, grouping->keys.getCount());
-		format->fmt_length = FLAG_BYTES(format->fmt_count) +
-			map->sourceList.getCount() * sizeof(AggregateState::Partial);
-		for (unsigned i = 0; i < format->fmt_count; ++i)
+		auto format = Format::newFormat(pool, keys);
+		format->fmt_length = FLAG_BYTES(keys);
+		for (unsigned i = 0; i < keys; ++i)
 		{
-			auto& desc = format->fmt_desc[i] = m_next->getProjectedDesc(i);
+			auto& desc = format->fmt_desc[i];
+			getDesc(i, desc);
 			if (desc.dsc_dtype >= dtype_aligned)
 				format->fmt_length = FB_ALIGN(format->fmt_length, type_alignments[desc.dsc_dtype]);
 			desc.dsc_address = (UCHAR*)(IPTR) format->fmt_length;
 			format->fmt_length += desc.dsc_length;
 		}
-		m_partialFormat = format;
+		format->fmt_length += map.sourceList.getCount() * sizeof(AggregateState::Partial);
+		return format;
+	}
+
+	BufferedStream* makeInput(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
+		NestValueArray& keys, const GroupingSetsStream::Graph* graph)
+	{
+		auto& pool = csb->csb_pool;
+
+		// One full-key root isolates the hash table from all other masks.
+		// The graph has already checked that every state can be merged.
+		if (graph && graph->roots == 1 && graph->steps[0].length == keys.getCount() &&
+			!csb->csb_resources->functions.hasData() && !csb->csb_resources->procedures.hasData())
+		{
+			bool supported = true;
+			const auto format = makePartialFormat(pool, keys.getCount(), graph->map,
+				[&](unsigned i, dsc& desc)
+				{
+					keys[i]->getDesc(tdbb, csb, &desc);
+					if (!HashAggregateStream::supportsKey(desc) || !keys[i]->deterministic(tdbb))
+						supported = false;
+				});
+
+			if (supported)
+				return FB_NEW_POOL(pool) HashAggregateStream(tdbb, csb, next, format, keys, graph->map);
+		}
+
+		return FB_NEW_POOL(pool) BufferedStream(tdbb, csb, next, &keys);
+	}
+}
+
+
+GroupingSetsStream::GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+	GroupingSetsDesc* grouping, MapNode* map, RecordSource* next, const Graph* graph)
+	: BaseAggWinStream(tdbb, csb, stream, &grouping->keys, graph ? nullptr : map, false,
+		makeInput(tdbb, csb, next, grouping->keys, graph)),
+	  m_grouping(*grouping),
+	  m_graph(graph),
+	  m_partialFormat(m_next->getPartialFormat())
+{
+	if (graph && graph->buffers && !m_partialFormat)
+	{
+		m_partialFormat = makePartialFormat(csb->csb_pool, grouping->keys.getCount(), *map,
+			[&](unsigned i, dsc& desc) { desc = m_next->getProjectedDesc(i); });
 	}
 
 	m_cardinality = 0;
@@ -521,9 +597,10 @@ void GroupingSetsStream::groupRecord(thread_db* tdbb, Request* request, bool /*f
 		return;
 
 	const auto partials = request->getImpure<Impure>(m_impure)->partials;
-	const auto row = partials->source ? partials->source->getTempRecord() : nullptr;
-	const auto data = row ? row->getData() + FLAG_BYTES(m_partialFormat->fmt_count) : nullptr;
-	for (unsigned i = 0; i < m_graph->map.sourceList.getCount(); ++i)
+	const auto row = partials->source ? partials->source->getTempRecord() : m_next->getPartialRecord(request);
+	const unsigned count = m_graph->map.sourceList.getCount();
+	const auto data = row ? row->getData() + row->getLength() - count * sizeof(AggregateState::Partial) : nullptr;
+	for (unsigned i = 0; i < count; ++i)
 	{
 		if (data)
 			partials->states[i].mergePartial(tdbb, data + i * sizeof(AggregateState::Partial));
@@ -550,8 +627,9 @@ void GroupingSetsStream::saveGroup(thread_db* tdbb, Impure* impure, RecordBuffer
 		}
 	}
 
-	const auto data = row->getData() + FLAG_BYTES(m_partialFormat->fmt_count);
-	for (unsigned i = 0; i < m_graph->map.sourceList.getCount(); ++i)
+	const unsigned count = m_graph->map.sourceList.getCount();
+	const auto data = row->getData() + row->getLength() - count * sizeof(AggregateState::Partial);
+	for (unsigned i = 0; i < count; ++i)
 		partials->state(partials->level, i).storePartial(data + i * sizeof(AggregateState::Partial));
 
 	target->store(tdbb, row);

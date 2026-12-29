@@ -1516,6 +1516,7 @@ namespace Jrd
 			UCHAR map_type;
 		};
 
+	protected:
 		struct Impure : public RecordSource::Impure
 		{
 			RecordBuffer* irsb_buffer;
@@ -1533,6 +1534,13 @@ namespace Jrd
 		}
 
 		dsc* getProjectedValue(thread_db* tdbb, Request* request, unsigned index, dsc& temp) const;
+
+		const Format* getPartialFormat() const
+		{
+			return m_partials ? m_format : nullptr;
+		}
+
+		const Record* getPartialRecord(Request* request) const;
 
 		void close(thread_db* tdbb) const override;
 
@@ -1562,12 +1570,41 @@ namespace Jrd
 		void internalOpen(thread_db* tdbb) const override;
 		bool internalGetRecord(thread_db* tdbb) const override;
 
-	private:
+		BufferedStream(CompilerScratch* csb, RecordSource* next, const Format* partialFormat);
+
 		NestConst<RecordSource> m_next;
+		const Format* m_format;
+
+	private:
 		Firebird::HalfStaticArray<FieldMap, OPT_STATIC_ITEMS> m_map;
 		Firebird::Array<USHORT> m_projection;
 		NestValueArray m_expressions;
-		const Format* m_format;
+		const bool m_partials;
+	};
+
+	// Reduce the full grouping key before sorting a shared-state chain.
+	class HashAggregateStream final : public BufferedStream
+	{
+	public:
+		HashAggregateStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
+			const Format* format, const NestValueArray& keys, const MapNode& map);
+
+		static bool supportsKey(const dsc& desc);
+		static bool equalKeys(thread_db* tdbb, const Record& row, const UCHAR* other);
+
+	protected:
+		bool internalGetRecord(thread_db* tdbb) const override;
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+
+	private:
+		class Table;
+		void build(thread_db* tdbb, Request* request, RecordBuffer* buffer) const;
+		unsigned makeKey(thread_db* tdbb, Request* request, Record& row, UCHAR* scratch) const;
+
+		const NestValueArray& m_keys;
+		const MapNode& m_map;
+		Firebird::Array<USHORT> m_lengths;
+		USHORT m_scratchLength = 0;
 	};
 
 	// Multiplexing (many -> one) access methods
