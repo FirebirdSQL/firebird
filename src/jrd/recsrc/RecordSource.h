@@ -1181,10 +1181,13 @@ namespace Jrd
 	// A chain of nested sets, with one active state per distinct prefix and aggregate.
 	class RollupStream final : public RecordStream
 	{
+		struct DistinctBuffer;
+
 		struct Impure : public RecordSource::Impure
 		{
 			Sort* sort;
 			AggregateState* states;
+			DistinctBuffer* distinct;
 			impure_value* keys;
 			impure_value* pendingKeys;
 			UCHAR* row;
@@ -1203,16 +1206,32 @@ namespace Jrd
 			UCHAR length;
 		};
 
+		enum class Strategy { ACCUMULATE, MERGE, DISTINCT };
+
+		struct Aggregate
+		{
+			Strategy strategy;
+			unsigned slot;	// independent state or buffered DISTINCT field
+		};
+
 		struct Plan
 		{
 			explicit Plan(MemoryPool& pool)
-				: levels(pool), positions(pool), sortMap(pool)
+				: levels(pool), positions(pool), sortMap(pool), aggregates(pool), distinct(pool)
 			{}
+
+			unsigned stateCount() const
+			{
+				return aggregates.getCount() - distinct.getCount();
+			}
 
 			Firebird::Array<Level> levels;		// shortest prefix first
 			Firebird::Array<UCHAR> positions;	// logical key id -> physical position
 			SortedStream::SortMap sortMap;
-			bool mergeStates = false;
+			Firebird::Array<Aggregate> aggregates;
+			Firebird::Array<unsigned> distinct;	// buffered field -> aggregate index
+			const Format* distinctFormat = nullptr;
+			unsigned mergeCount = 0;
 		};
 
 		static Plan* makePlan(thread_db* tdbb, CompilerScratch* csb,
@@ -1240,6 +1259,7 @@ namespace Jrd
 		void prepareInput(thread_db* tdbb, Request* request, Impure* impure) const;
 		bool fetch(thread_db* tdbb, Request* request, Impure* impure) const;
 		void openLevel(Impure* impure) const;
+		void evaluateDistinct(thread_db* tdbb, Impure* impure) const;
 		void consume(thread_db* tdbb, Impure* impure) const;
 		void emit(thread_db* tdbb, Impure* impure, Record* record) const;
 

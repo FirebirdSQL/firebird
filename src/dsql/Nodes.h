@@ -1192,6 +1192,7 @@ public:
 	virtual void aggInit(thread_db* tdbb, Request* request) const = 0;	// pure, but defined
 	virtual void aggFinish(thread_db* tdbb, Request* request) const;
 	virtual bool aggPass(thread_db* tdbb, Request* request) const;
+	void putDistinct(thread_db* tdbb, Request* request, dsc* value) const;
 	void aggRemove(thread_db* tdbb, Request* request) const;
 	dsc* execute(thread_db* tdbb, Request* request) const override;
 

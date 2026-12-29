@@ -986,7 +986,7 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
 	const auto full = makePlan();
 	BOOST_REQUIRE(full);
 	BOOST_REQUIRE_EQUAL(full->levels.getCount(), 4u);
-	BOOST_CHECK(full->mergeStates);
+	BOOST_CHECK_EQUAL(full->mergeCount, 1u);
 	for (unsigned i = 0; i < 4; ++i)
 	{
 		BOOST_CHECK_EQUAL(full->levels[i].length, i);
@@ -1012,7 +1012,7 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
 	BOOST_CHECK_EQUAL(sparse->levels[0].length, 1u);
 	BOOST_CHECK_EQUAL(sparse->levels[0].copies, 2u);
 	BOOST_CHECK_EQUAL(sparse->levels[1].length, 3u);
-	BOOST_CHECK(sparse->mergeStates);
+	BOOST_CHECK_EQUAL(sparse->mergeCount, 1u);
 
 	grouping.masks[1] = 1;	// (a) and (c) are incomparable
 	BOOST_CHECK(!makePlan());
@@ -1024,7 +1024,8 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
 	const auto repeated = makePlan();
 	BOOST_REQUIRE(repeated);
 	BOOST_CHECK_EQUAL(repeated->levels.getCount(), 1u);
-	BOOST_CHECK(!repeated->mergeStates);
+	BOOST_CHECK_EQUAL(repeated->mergeCount, 0u);
+	BOOST_CHECK(repeated->aggregates[0].strategy == RollupStream::Strategy::ACCUMULATE);
 }
 
 BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
@@ -1039,12 +1040,12 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
 
 	const auto keysOnly = makePlan();
 	BOOST_REQUIRE(keysOnly);
-	BOOST_CHECK(!keysOnly->mergeStates);
+	BOOST_CHECK_EQUAL(keysOnly->mergeCount, 0u);
 
 	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, false, false));
 	const auto count = makePlan();
 	BOOST_REQUIRE(count);
-	BOOST_CHECK(count->mergeStates);
+	BOOST_CHECK_EQUAL(count->mergeCount, 1u);
 
 	auto arg = MAKE_const_slong(1);
 	auto avg = FB_NEW_POOL(*pool) AvgAggNode(*pool, false, false, arg);
@@ -1062,9 +1063,55 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
 	}
 	const auto mixed = makePlan();
 	BOOST_REQUIRE(mixed);
-	BOOST_CHECK(mixed->mergeStates);
+	BOOST_CHECK_EQUAL(mixed->mergeCount, 5u);
 
 	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, false, arg));
+	const auto hybrid = makePlan();
+	BOOST_REQUIRE(hybrid);
+	BOOST_CHECK_EQUAL(hybrid->mergeCount, 5u);
+	BOOST_CHECK_EQUAL(hybrid->stateCount(), 5u);
+	BOOST_REQUIRE_EQUAL(hybrid->distinct.getCount(), 1u);
+	BOOST_CHECK_EQUAL(hybrid->distinct[0], 5u);
+	BOOST_CHECK(hybrid->aggregates[5].strategy == RollupStream::Strategy::DISTINCT);
+	BOOST_REQUIRE(hybrid->distinctFormat);
+	BOOST_CHECK_EQUAL(hybrid->distinctFormat->fmt_desc[0].dsc_dtype, dtype_long);
+	BOOST_CHECK_EQUAL(hybrid->sortMap.items.back().desc.dsc_dtype, dtype_long);
+}
+
+BOOST_AUTO_TEST_CASE(RollupDistinctArguments)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	MapNode map(*pool, 0);
+	const auto makePlan = [&]() { return RollupStream::makePlan(context, csb, source->groupingSets, &map); };
+
+	auto arg = MAKE_const_slong(2);
+	map.sourceList.add(FB_NEW_POOL(*pool) SumAggNode(*pool, true, false, arg));
+	map.sourceList.add(FB_NEW_POOL(*pool) AvgAggNode(*pool, true, false, arg));
+	const auto only = makePlan();
+	BOOST_REQUIRE(only);
+	BOOST_CHECK_EQUAL(only->stateCount(), 0u);
+	BOOST_CHECK_EQUAL(only->mergeCount, 0u);
+
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, false, false, arg));
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, false, arg));
+	map.sourceList.add(source->map->sourceList[0]);
+	const auto mixed = makePlan();
+	BOOST_REQUIRE(mixed);
+	BOOST_CHECK_EQUAL(mixed->stateCount(), 2u);
+	BOOST_CHECK_EQUAL(mixed->mergeCount, 2u);
+	BOOST_REQUIRE_EQUAL(mixed->distinct.getCount(), 3u);
+	BOOST_CHECK_EQUAL(mixed->distinct[2], 3u);
+	BOOST_CHECK_EQUAL(mixed->aggregates[2].slot, 0u);
+	BOOST_CHECK_EQUAL(mixed->aggregates[3].slot, 2u);
+	BOOST_CHECK_EQUAL(mixed->aggregates[4].slot, 1u);
+	BOOST_CHECK_EQUAL(mixed->sortMap.items[8].desc.dsc_dtype, dtype_boolean);
+	BOOST_CHECK_EQUAL(mixed->sortMap.items[9].desc.dsc_dtype, dtype_long);
+
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, true, arg));
 	BOOST_CHECK(!makePlan());
 }
 

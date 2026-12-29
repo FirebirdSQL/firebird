@@ -17,6 +17,7 @@
 #include "../dsql/ExprNodes.h"
 #include "../jrd/Statement.h"
 #include "../jrd/cmp_proto.h"
+#include "../jrd/intl_proto.h"
 #include "../jrd/mov_proto.h"
 #include "../jrd/optimizer/Optimizer.h"
 #include "RecordSource.h"
@@ -53,6 +54,23 @@ dsc readValue(const SortedStream::SortMap::Item& item, UCHAR* row)
 
 } // namespace
 
+// Only materialize arguments of DISTINCT aggregates. Each open prefix
+// denotes a contiguous range in the same spillable buffer, so a group needs
+// no live sort until it closes. Results remain valid across duplicate outputs.
+struct RollupStream::DistinctBuffer
+{
+	DistinctBuffer(MemoryPool& pool, const Plan& plan)
+		: rows(pool, plan.distinctFormat), starts(pool), results(pool)
+	{
+		starts.resize(plan.levels.getCount());
+		results.resize(plan.distinct.getCount());
+	}
+
+	RecordBuffer rows;
+	Array<offset_t> starts;
+	Array<dsc*> results;
+};
+
 
 RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb,
 	GroupingSetsDesc* grouping, MapNode* map)
@@ -61,23 +79,6 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 	const unsigned aggregates = map->sourceList.getCount();
 	if (!keys)
 		return nullptr;
-
-	// Each row contributes the same argument to every level, including
-	// repeated occurrences of a set. Keep observable evaluations on replay.
-	bool canMerge = aggregates != 0;
-	for (const auto& source : map->sourceList)
-	{
-		const auto agg = nodeAs<AggNode>(source);
-		const auto independent = agg ? agg->getIndependentAgg() : nullptr;
-		if (!independent ||
-			(agg->arg && (hasSubquery(agg->arg) || !agg->arg->deterministic(tdbb))))
-		{
-			return nullptr;
-		}
-
-		if (!independent->supportsMerge())
-			canMerge = false;
-	}
 
 	// In a chain, sets of equal size must coincide. Bucket by size rather
 	// than comparing all pairs of masks (there may be 4096 occurrences).
@@ -104,11 +105,8 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 	}
 
 	// Do not omit evaluation of an unused key in hand-written BLR.
-	if (!byLength[keys].copies ||
-		aggregates > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / levelCount)
-	{
+	if (!byLength[keys].copies)
 		return nullptr;
-	}
 
 	// Extend the physical key by each difference. All earlier keys must
 	// still be present. Neither BLR key ids nor indicator arguments change.
@@ -140,7 +138,45 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 
 	auto& pool = csb->csb_pool;
 	auto plan = FB_NEW_POOL(pool) Plan(pool);
-	plan->mergeStates = canMerge && levelCount > 1;
+
+	// Share only arguments whose evaluation count and order are unobservable.
+	for (unsigned i = 0; i < aggregates; ++i)
+	{
+		const auto agg = nodeAs<AggNode>(map->sourceList[i]);
+		if (!agg || (agg->arg && (hasSubquery(agg->arg) || !agg->arg->deterministic(tdbb))))
+			return nullptr;
+
+		if (agg->distinct)
+		{
+			// These aggregates own a scalar result in the request after their
+			// ordinary DISTINCT sort finishes. No live state is shared by levels.
+			const auto code = agg->aggInfo.blr;
+			if (!agg->arg || agg->sort || agg->dialect1 ||
+				(code != blr_agg_count2 && code != blr_agg_total && code != blr_agg_average))
+			{
+				return nullptr;
+			}
+
+			const unsigned slot = plan->distinct.getCount();
+			plan->distinct.add(i);
+			plan->aggregates.add({Strategy::DISTINCT, slot});
+		}
+		else
+		{
+			const auto independent = agg->getIndependentAgg();
+			if (!independent)
+				return nullptr;
+
+			const bool merge = levelCount > 1 && independent->supportsMerge();
+			plan->aggregates.add({merge ? Strategy::MERGE : Strategy::ACCUMULATE, plan->stateCount()});
+			if (merge)
+				++plan->mergeCount;
+		}
+	}
+
+	if (plan->stateCount() > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / levelCount)
+		return nullptr;
+
 	plan->positions.add(positions, keys);
 	for (unsigned length = 0; length <= keys; ++length)
 	{
@@ -167,7 +203,7 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 	}
 
 	ULONG length = sortMap->keyLength + aggregates;
-	const auto reserve = [&](dsc& desc)
+	const auto reserve = [](dsc& desc, ULONG& length)
 	{
 		if (desc.dsc_dtype >= dtype_aligned)
 			length = FB_ALIGN(length, type_alignments[desc.dsc_dtype]);
@@ -180,7 +216,7 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 	{
 		auto& desc = items[keys + i].desc;
 		if (SortedStream::hasVolatileKey(&desc))
-			reserve(desc);
+			reserve(desc, length);
 		else
 			desc = items[i].desc;
 	}
@@ -193,7 +229,7 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 		if (!agg->arg)
 			continue;
 
-		if (agg->aggInfo.blr == blr_agg_count2)
+		if (!agg->distinct && agg->aggInfo.blr == blr_agg_count2)
 		{
 			// COUNT(expr) only needs nullness. Its flag doubles as the
 			// non-null placeholder, even for a very wide argument.
@@ -202,17 +238,39 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 		}
 
 		agg->arg->getDesc(tdbb, csb, &item.desc);
+		if (agg->distinct)
+		{
+			const auto& desc = item.desc;
+			if (!desc.isExact() && !(agg->aggInfo.blr == blr_agg_count2 &&
+				(desc.isText() || desc.isDateTime() || desc.dsc_dtype == dtype_boolean)))
+			{
+				return nullptr;
+			}
+		}
 		// SUM(INT128) has no wider accumulator. A different input order
 		// for a subtotal can introduce or hide an intermediate overflow.
-		if (agg->aggInfo.blr == blr_agg_total && item.desc.dsc_dtype == dtype_int128)
+		else if (agg->aggInfo.blr == blr_agg_total && item.desc.dsc_dtype == dtype_int128)
 			return nullptr;
 
-		reserve(item.desc);
+		reserve(item.desc, length);
 	}
 
 	// finish() may append a length for each varying sort key.
 	if (ROUNDUP(length, sizeof(SLONG)) + keys * sizeof(USHORT) > MAX_SORT_RECORD)
 		return nullptr;
+
+	if (plan->distinct.hasData())
+	{
+		auto format = Format::newFormat(pool, plan->distinct.getCount());
+		format->fmt_length = FLAG_BYTES(format->fmt_count);
+		for (unsigned i = 0; i < format->fmt_count; ++i)
+		{
+			auto& desc = format->fmt_desc[i];
+			desc = items[2 * keys + plan->distinct[i]].desc;
+			reserve(desc, format->fmt_length);
+		}
+		plan->distinctFormat = format;
+	}
 
 	sortMap->finish(length);
 	return plan;
@@ -257,6 +315,9 @@ RollupStream* RollupStream::tryCompile(thread_db* tdbb, Optimizer* opt, StreamTy
 	const bool ordered = order && rse->rse_aggregate;
 	if (order)
 		rse->rse_aggregate = nullptr;
+
+	if (plan->distinctFormat)
+		opt->generateAggregateDistincts(map);
 
 	return FB_NEW_POOL(csb->csb_pool) RollupStream(csb, stream, *grouping, *map, next, *plan, ordered);
 }
@@ -308,8 +369,10 @@ void RollupStream::prepareInput(thread_db* tdbb, Request* request, Impure* impur
 	auto& pool = *tdbb->getDefaultPool();
 	impure->keys = FB_NEW_POOL(pool) impure_value[2 * keys]();
 	impure->pendingKeys = impure->keys + keys;
-	if (aggregates)
-		impure->states = FB_NEW_POOL(pool) AggregateState[aggregates * m_plan.levels.getCount()];
+	if (m_plan.stateCount())
+		impure->states = FB_NEW_POOL(pool) AggregateState[m_plan.stateCount() * m_plan.levels.getCount()];
+	if (m_plan.distinctFormat)
+		impure->distinct = FB_NEW_POOL(pool) DistinctBuffer(pool, m_plan);
 
 	if (m_ordered)
 		return;
@@ -395,11 +458,18 @@ bool RollupStream::fetch(thread_db* tdbb, Request* request, Impure* impure) cons
 
 void RollupStream::openLevel(Impure* impure) const
 {
-	const unsigned offset = ++impure->level * m_map.sourceList.getCount();
-	for (unsigned i = 0; i < m_map.sourceList.getCount(); ++i)
+	const unsigned offset = ++impure->level * m_plan.stateCount();
+	if (impure->distinct)
+		impure->distinct->starts[impure->level] = impure->distinct->rows.getCount();
+
+	for (unsigned i = 0; i < m_plan.aggregates.getCount(); ++i)
 	{
+		const auto& work = m_plan.aggregates[i];
+		if (work.strategy == Strategy::DISTINCT)
+			continue;
+
 		const auto agg = nodeAs<AggNode>(m_map.sourceList[i]);
-		const bool initialized = impure->states[offset + i].init(*agg);
+		const bool initialized = impure->states[offset + work.slot].init(*agg);
 		fb_assert(initialized);
 	}
 }
@@ -421,15 +491,18 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 	}
 
 	const auto levels = m_plan.levels.getCount();
+	const unsigned states = m_plan.stateCount();
 	while (impure->level + 1 < int(levels))
 		openLevel(impure);
 
-	// With merging, only the deepest level consumes input rows.
-	const unsigned first = m_plan.mergeStates ? levels - 1 : 0;
+	const auto buffered = impure->distinct ? impure->distinct->rows.getTempRecord() : nullptr;
+	if (buffered)
+		buffered->nullify();
+
 	for (unsigned i = 0; i < aggregates; ++i)
 	{
 		const auto& item = m_plan.sortMap.items[2 * keys + i];
-		const dsc* value = nullptr;
+		dsc* value = nullptr;
 		dsc temp;
 		if (item.node)
 		{
@@ -443,27 +516,108 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 			}
 		}
 
+		const auto& work = m_plan.aggregates[i];
+		if (work.strategy == Strategy::DISTINCT)
+		{
+			if (value)
+			{
+				auto to = m_plan.distinctFormat->fmt_desc[work.slot];
+				to.dsc_address = buffered->getData() + (IPTR) to.dsc_address;
+				MOV_move(tdbb, value, &to, true);
+				buffered->clearNull(work.slot);
+			}
+			continue;
+		}
+
+		const unsigned first = work.strategy == Strategy::MERGE ? levels - 1 : 0;
 		for (unsigned j = first; j < levels; ++j)
-			impure->states[j * aggregates + i].accumulate(tdbb, value);
+			impure->states[j * states + work.slot].accumulate(tdbb, value);
 	}
+
+	if (buffered)
+		impure->distinct->rows.store(tdbb, buffered);
+}
+
+
+void RollupStream::evaluateDistinct(thread_db* tdbb, Impure* impure) const
+{
+	const auto request = tdbb->getRequest();
+	auto& buffer = *impure->distinct;
+	auto record = buffer.rows.getTempRecord();
+	const auto aggregate = [&](unsigned slot)
+	{
+		return nodeAs<AggNode>(m_map.sourceList[m_plan.distinct[slot]]);
+	};
+
+	// Siblings may contain the same value. Deduplicate the entire range
+	// at each level, never the children's counts, sums or averages.
+	unsigned opened = 0;
+	try
+	{
+		for (; opened < m_plan.distinct.getCount(); ++opened)
+			aggregate(opened)->aggInit(tdbb, request);
+
+		for (auto pos = buffer.starts[impure->level]; buffer.rows.fetch(pos, record); ++pos)
+		{
+			JRD_reschedule(tdbb);
+			for (unsigned slot = 0; slot < opened; ++slot)
+			{
+				if (record->isNull(slot))
+					continue;
+
+				auto value = m_plan.distinctFormat->fmt_desc[slot];
+				value.dsc_address = record->getData() + (IPTR) value.dsc_address;
+				// CHAR occupies its maximum byte width in a record. The
+				// collation key must be built from the actual character count.
+				if (value.dsc_dtype == dtype_text)
+					INTL_adjust_text_descriptor(tdbb, &value);
+
+				aggregate(slot)->putDistinct(tdbb, request, &value);
+			}
+		}
+
+		for (unsigned slot = 0; slot < opened; ++slot)
+			buffer.results[slot] = aggregate(slot)->execute(tdbb, request);
+	}
+	catch (...)
+	{
+		while (opened)
+			aggregate(--opened)->aggFinish(tdbb, request);
+		throw;
+	}
+
+	while (opened)
+		aggregate(--opened)->aggFinish(tdbb, request);
+
+	if (!impure->level)
+		buffer.rows.reset();
 }
 
 
 void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 {
 	const unsigned aggregates = m_map.sourceList.getCount();
-	const unsigned offset = impure->level * aggregates;
+	const unsigned offset = impure->level * m_plan.stateCount();
 
 	// Transfer the unfinalized group to its nearest requested parent before
 	// HAVING can discard it. Duplicate output rows contribute only once.
-	if (m_plan.mergeStates && impure->level > 0 && !impure->emitted)
+	if (!impure->emitted)
 	{
-		auto parent = impure->states + offset - aggregates;
-		for (unsigned i = 0; i < aggregates; ++i)
+		if (m_plan.mergeCount && impure->level > 0)
 		{
-			if (!parent[i].merge(tdbb, impure->states[offset + i]))
-				fatal_exception::raise("Incompatible aggregate states in ROLLUP");
+			auto parent = impure->states + offset - m_plan.stateCount();
+			for (const auto& work : m_plan.aggregates)
+			{
+				if (work.strategy == Strategy::MERGE &&
+					!parent[work.slot].merge(tdbb, impure->states[offset + work.slot]))
+				{
+					fatal_exception::raise("Incompatible aggregate states in ROLLUP");
+				}
+			}
 		}
+
+		if (impure->distinct)
+			evaluateDistinct(tdbb, impure);
 	}
 
 	record->reset();
@@ -474,9 +628,11 @@ void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 	impure_value temp = {};
 	for (unsigned i = 0; i < aggregates; ++i)
 	{
-		auto& state = impure->states[offset + i];
+		const auto& work = m_plan.aggregates[i];
 		const auto id = nodeAs<FieldNode>(m_map.targetList[i])->fieldId;
-		if (auto value = state.result(temp))
+		auto value = work.strategy == Strategy::DISTINCT ? impure->distinct->results[work.slot] :
+			impure->states[offset + work.slot].result(temp);
+		if (value)
 		{
 			auto to = m_format->fmt_desc[id];
 			to.dsc_address = record->getData() + (IPTR) to.dsc_address;
@@ -486,8 +642,8 @@ void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 		else
 			record->setNull(id);
 
-		if (last)
-			state.finish();
+		if (last && work.strategy != Strategy::DISTINCT)
+			impure->states[offset + work.slot].finish();
 	}
 
 	if (last)
@@ -562,11 +718,13 @@ void RollupStream::close(thread_db* tdbb) const
 	delete impure->sort;
 	impure->sort = nullptr;
 	// A cursor can close in the middle of emitting a chain of subtotals.
-	const unsigned active = (impure->level + 1) * m_map.sourceList.getCount();
+	const unsigned active = (impure->level + 1) * m_plan.stateCount();
 	for (unsigned i = 0; i < active; ++i)
 		impure->states[i].finish();
 	delete[] impure->states;
 	impure->states = nullptr;
+	delete impure->distinct;
+	impure->distinct = nullptr;
 	if (impure->keys)
 	{
 		for (unsigned i = 0; i < 2 * m_grouping.keys.getCount(); ++i)
@@ -625,8 +783,18 @@ void RollupStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 	unsigned level, bool recurse) const
 {
 	planEntry.className = "RollupStream";
-	planEntry.lines.add().text.printf("Aggregate (grouping sets: %u, single-pass rollup%s)",
-		unsigned(m_grouping.setCount), m_plan.mergeStates ? ", state merge" : "");
+	auto& line = planEntry.lines.add().text;
+	line.printf("Aggregate (grouping sets: %u, single-pass rollup", unsigned(m_grouping.setCount));
+	if (m_plan.distinctFormat)
+	{
+		string details;
+		details.printf(", merged: %u, per level: %u, buffered distinct: %u", m_plan.mergeCount,
+			m_plan.stateCount() - m_plan.mergeCount, unsigned(m_plan.distinct.getCount()));
+		line += details;
+	}
+	else if (m_plan.mergeCount)
+		line += ", state merge";
+	line += ")";
 	printOptInfo(planEntry.lines);
 	if (!m_ordered)
 	{
