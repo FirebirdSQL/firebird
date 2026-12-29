@@ -300,10 +300,10 @@ namespace
 		{
 		}
 
-		AutoActivateResetStreams(CompilerScratch* csb, const RseNode* rse)
+		AutoActivateResetStreams(CompilerScratch* csb, const RecordSourceNode* node)
 			: m_csb(csb), m_streams(getPool()), m_flags(getPool())
 		{
-			add(rse);
+			add(node);
 		}
 
 		~AutoActivateResetStreams()
@@ -315,10 +315,10 @@ namespace
 				m_csb->csb_rpt[stream].csb_flags = m_flags[pos++];
 		}
 
-		void add(const RseNode* rse)
+		void add(const RecordSourceNode* node)
 		{
 			StreamList streams;
-			rse->computeRseStreams(streams);
+			node->computeRseStreams(streams);
 
 			FB_SIZE_T pos = m_streams.getCount();
 			m_streams.join(streams);
@@ -3149,8 +3149,10 @@ bool WindowSourceNode::computable(CompilerScratch* csb, StreamType stream,
 		return false;
 
 	// The underlying RSE is already known to be computable, so we may activate its sub-streams
-	// to allow references from mappings also be treated as computable
+	// to allow references from mappings also be treated as computable. Also activate the window
+	// streams themselves so window.regroup (which references window.stream) is treated as local.
 	AutoActivateResetStreams activator(csb, rse);
+	activator.add(this);
 
 	// Window expressions live in each window's map->sourceList, which is not
 	// a part of RSE and therefore is not checked above
