@@ -971,6 +971,76 @@ BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_FIXTURE_TEST_SUITE(GroupingStateSuite, GroupingStateTest)
 
+BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+
+	auto& grouping = *source->groupingSets;
+	const auto supported = [&]() { return RollupStream::isSupported(context, grouping, *source->map); };
+	BOOST_REQUIRE(supported());
+	grouping.masks[1] = 5;	// (a, c) instead of (a, b)
+	BOOST_CHECK(!supported());
+	grouping.masks[1] = 1;	// repeated (a)
+	BOOST_CHECK(!supported());
+	grouping.masks[1] = 3;
+	--grouping.setCount;	// missing grand total
+	BOOST_CHECK(!supported());
+}
+
+BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
+{
+	const auto grouping = descriptor(rollup);
+	MapNode map(*pool, 0);
+	const auto supported = [&]() { return RollupStream::isSupported(context, *grouping, map); };
+	BOOST_CHECK(supported());	// grouping keys only
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, false, false));
+	BOOST_CHECK(supported());
+	auto arg = MAKE_const_slong(1);
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, false, arg));
+	BOOST_CHECK(!supported());
+	map.sourceList[1] = FB_NEW_POOL(*pool) AvgAggNode(*pool, false, false, arg);
+	BOOST_CHECK(!supported());
+}
+
+BOOST_AUTO_TEST_CASE(SinglePassRollupSortLayout)
+{
+	const auto makePlan = [&](UCHAR aggregateCode, PlanEntry& plan)
+	{
+		// Literal parsing infers the type from the digits. Use a value wider than BIGINT.
+		Bytes map = {blr_map, 1, 0, 4, 0, aggregateCode, blr_literal, blr_int128, 0, 20, 0};
+		map.insert(map.end(), 20, '9');
+		const auto blr = aggregate(withMap(map));
+		AutoPtr<CompilerScratch> csb(parseBlr(blr));
+		auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+		source->pass1(context, csb);
+		source->pass2Rse(context, csb);
+
+		auto input = FB_NEW_POOL(*pool) NestedLoopJoin(csb, JoinType::INNER, 0, nullptr);
+		auto stream = RollupStream::tryCreate(context, csb, source->getStream(),
+			source->groupingSets, source->map, input);
+		if (!stream)
+			return false;
+
+		stream->getPlan(context, plan, 0, false);
+		return true;
+	};
+
+	// Only the null flag is needed, regardless of the argument width.
+	PlanEntry countPlan(*pool);
+	BOOST_REQUIRE(makePlan(blr_agg_count2, countPlan));
+	BOOST_CHECK_GT(countPlan.keyLength, 0u);
+	BOOST_CHECK_LE(countPlan.recordLength, countPlan.keyLength + sizeof(SLONG));
+
+	// The same INT128 state can be accumulated independently, but changing
+	// the input order can cause an intermediate overflow (MAX, -1, 1).
+	PlanEntry sumPlan(*pool);
+	BOOST_CHECK(!makePlan(blr_agg_total, sumPlan));
+}
+
 BOOST_AUTO_TEST_CASE(CompiledAggregateStates)
 {
 	// Use the SUM(4) from the BLR map, after the compiler has assigned a request slot.

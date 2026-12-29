@@ -57,6 +57,9 @@
     <ClCompile Include="..\..\..\src\jrd\recsrc\GroupingSetsStream.cpp">
       <Filter>JRD files\Data Access</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\jrd\recsrc\RollupStream.cpp">
+      <Filter>JRD files\Data Access</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\jrd\recsrc\BitmapTableScan.cpp">
       <Filter>JRD files\Data Access</Filter>
     </ClCompile>

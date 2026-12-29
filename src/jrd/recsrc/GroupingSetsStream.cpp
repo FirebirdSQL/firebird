@@ -23,8 +23,8 @@ using namespace Firebird;
 using namespace Jrd;
 
 
-// Aggregate fields are assigned by evaluateGroup. The first row of the next
-// group may already be pending, so use the cached keys of the completed group.
+// The first row of the next group may already be pending. Use the completed
+// group's keys, in logical order unless a physical permutation is supplied.
 void GroupingOutput::emit(thread_db* tdbb, Record* record, const GroupingSetsDesc& grouping,
 	unsigned occurrence, const impure_value* values, const UCHAR* positions)
 {
@@ -37,7 +37,7 @@ void GroupingOutput::emit(thread_db* tdbb, Record* record, const GroupingSetsDes
 			continue;
 		}
 
-		auto from = values[positions[output.keyId]].vlu_desc;
+		auto from = values[positions ? positions[output.keyId] : output.keyId].vlu_desc;
 		if (!from.dsc_address)
 			record->setNull(output.fieldId);
 		else

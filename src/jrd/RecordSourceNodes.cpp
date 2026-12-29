@@ -2562,6 +2562,9 @@ RecordSource* AggregateSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool
 	if (isGroupingSets())
 	{
 		const auto input = opt->compile(rse, nullptr);
+		if (auto rollup = RollupStream::tryCreate(tdbb, csb, stream, groupingSets, map, input))
+			return rollup;
+
 		opt->generateAggregateDistincts(map);
 		return FB_NEW_POOL(csb->csb_pool) GroupingSetsStream(tdbb, csb, stream,
 			groupingSets, map, input);

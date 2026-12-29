@@ -40,6 +40,7 @@ namespace Jrd
 	class Request;
 	class jrd_prc;
 	class AggNode;
+	class AggregateState;
 	class BoolExprNode;
 	class DeclareLocalTableNode;
 	class Sort;
@@ -1175,6 +1176,54 @@ namespace Jrd
 		void startSet(thread_db* tdbb, Request* request, Impure* impure, unsigned occurrence) const;
 
 		const GroupingSetsDesc& m_grouping;
+	};
+
+	// A full sequence of prefixes, with one active state per aggregate and level.
+	class RollupStream final : public RecordStream
+	{
+		struct Impure : public RecordSource::Impure
+		{
+			Sort* sort;
+			AggregateState* states;
+			impure_value* keys;
+			impure_value* pendingKeys;
+			UCHAR* pending;
+			int level;		// deepest open prefix, -1 if none
+			int common;		// deepest prefix shared with the pending row, -1 at EOF
+			bool eof;
+		};
+
+	public:
+		static bool isSupported(thread_db* tdbb, const GroupingSetsDesc& grouping, const MapNode& map);
+		static RollupStream* tryCreate(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next);
+
+		void close(thread_db* tdbb) const override;
+		bool refetchRecord(thread_db* tdbb) const override;
+		WriteLockResult lockRecord(thread_db* tdbb) const override;
+		void markRecursive() override;
+		void invalidateRecords(Request* request) const override;
+		void findUsedStreams(StreamList& streams, bool expandAll = false) const override;
+		bool isDependent(const StreamList& streams) const override;
+		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+
+	protected:
+		void internalOpen(thread_db* tdbb) const override;
+		bool internalGetRecord(thread_db* tdbb) const override;
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+
+	private:
+		RollupStream(CompilerScratch* csb, StreamType stream, const GroupingSetsDesc& grouping,
+			const MapNode& map, RecordSource* next, const SortedStream::SortMap& sortMap);
+		void sortInput(thread_db* tdbb, Request* request, Impure* impure) const;
+		void openLevel(Impure* impure) const;
+		void consume(thread_db* tdbb, Impure* impure) const;
+		void emit(thread_db* tdbb, Impure* impure, Record* record) const;
+
+		const GroupingSetsDesc& m_grouping;
+		const MapNode& m_map;
+		NestConst<RecordSource> m_next;
+		const SortedStream::SortMap& m_sortMap;
 	};
 
 	class WindowedStream : public RecordSource
