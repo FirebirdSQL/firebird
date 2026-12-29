@@ -755,6 +755,12 @@ void Jrd::Attachment::initLocks(thread_db* tdbb)
 			Lock(tdbb, 0, LCK_repl_tables, this, blockingAstReplSet);
 		att_repl_lock = lock;
 
+		// The replication set lock is not taken yet, so the first call of
+		// checkReplSetLock() must take it. Otherwise this attachment caches
+		// the replication state of relations without the lock and never gets
+		// the AST when another attachment changes the replication set.
+		att_flags |= ATT_repl_reset;
+
 		lock = FB_NEW_RPT(*att_pool, 0)
 			Lock(tdbb, sizeof(AttNumber), LCK_profiler_listener, this, ProfilerManager::blockingAst);
 		att_profiler_listener_lock = lock;
@@ -1154,30 +1160,34 @@ void Attachment::checkReplSetLock(thread_db* tdbb)
 
 void Attachment::invalidateReplSet(thread_db* tdbb, bool broadcast)
 {
+	if (!(att_flags & ATT_repl_reset))
+	{
+		att_flags |= ATT_repl_reset;
+
+		if (att_relations)
+		{
+			for (auto relation : *att_relations)
+			{
+				if (relation)
+					relation->rel_repl_state.invalidate();
+			}
+		}
+
+		LCK_release(tdbb, att_repl_lock);
+	}
+
 	if (broadcast)
 	{
+		fb_assert(att_repl_lock->lck_logical == LCK_none);
+
 		// Signal other attachments about the changed state
-		if (att_repl_lock->lck_logical == LCK_none)
-			LCK_lock(tdbb, att_repl_lock, LCK_EX, LCK_WAIT);
-		else
-			LCK_convert(tdbb, att_repl_lock, LCK_EX, LCK_WAIT);
+		ThreadStatusGuard temp_status(tdbb);
+
+		Lock tempLock(tdbb, 0, LCK_repl_tables);
+
+		if (LCK_lock(tdbb, &tempLock, LCK_EX, LCK_WAIT))
+			LCK_release(tdbb, &tempLock);
 	}
-
-	if (att_flags & ATT_repl_reset)
-		return;
-
-	att_flags |= ATT_repl_reset;
-
-	if (att_relations)
-	{
-		for (auto relation : *att_relations)
-		{
-			if (relation)
-				relation->rel_repl_state.invalidate();
-		}
-	}
-
-	LCK_release(tdbb, att_repl_lock);
 }
 
 int Attachment::blockingAstReplSet(void* ast_object)
