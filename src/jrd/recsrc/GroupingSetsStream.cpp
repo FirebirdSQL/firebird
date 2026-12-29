@@ -16,6 +16,8 @@
 #include "../jrd/jrd.h"
 #include "../dsql/AggNodes.h"
 #include "../dsql/ExprNodes.h"
+#include "../jrd/btr.h"
+#include "../jrd/Database.h"
 #include "../jrd/intl_proto.h"
 #include "../jrd/Statement.h"
 #include "../jrd/cmp_proto.h"
@@ -71,9 +73,178 @@ void GroupingOutput::emit(thread_db* tdbb, Record* record, const GroupingSetsDes
 }
 
 
+// Use prefix statistics only when all preceding index segments also belong
+// to the grouping key. Partial and expression indexes describe other domains.
+void GroupingSetsStream::Graph::considerIndex(const index_desc& index, StreamType stream)
+{
+	if (index.idx_flags & (idx_condition | idx_expression))
+		return;
+
+	const unsigned keys = grouping.keys.getCount();
+	for (unsigned i = 0; i < index.idx_count; ++i)
+	{
+		const auto& segment = index.idx_rpt[i];
+		bool found = false;
+		for (const auto& key : grouping.keys)
+		{
+			const auto field = nodeAs<FieldNode>(key);
+			if (field && field->fieldStream == stream && field->fieldId == segment.idx_field)
+			{
+				found = true;
+				break;
+			}
+		}
+
+		if (!found)
+			break;
+
+		if (i + 1 == index.idx_count && (index.idx_flags & idx_unique))
+			unique = true;
+
+		const auto selectivity = segment.idx_selectivity;
+		if (selectivity > 0 && selectivity <= 1)
+		{
+			const auto distinct = 1.0 / selectivity;
+			if (i + 1 == keys)
+			{
+				if (!completeStats || distinct > indexedGroups)
+					indexedGroups = distinct;
+				completeStats = true;
+			}
+			else if (!completeStats)
+				indexedGroups = MAX(indexedGroups, distinct);
+		}
+	}
+}
+
+namespace
+{
+	// Append each difference starting at the shortest prefix. Use the same
+	// physical positions for navigation, permutation and execution.
+	template <typename Add>
+	void visitChainKeys(const GroupingSetsDesc& grouping, const GroupingSetsStream::Graph* graph,
+		unsigned first, unsigned end, UCHAR* positions, Add add)
+	{
+		const unsigned keys = grouping.keys.getCount();
+		memset(positions, MAX_UCHAR, keys);
+		unsigned pos = 0;
+		while (end > first)
+		{
+			--end;
+			const auto occurrence = graph ? graph->steps[end].occurrence : end;
+			for (unsigned k = 0; k < keys; ++k)
+			{
+				if (positions[k] == MAX_UCHAR && grouping.contains(occurrence, k))
+				{
+					positions[k] = static_cast<UCHAR>(pos);
+					add(k, pos++, end);
+				}
+			}
+		}
+	}
+}
+
+// A complete cube is closed under permutation. Map the entire schedule to
+// the selected index, including the multiplicity of each SQL occurrence.
+// Sparse families instead require the original chain's prefix boundaries.
+void GroupingSetsStream::Graph::useIndex(const index_desc& index)
+{
+	if (!cube)
+		return;
+
+	const unsigned keys = grouping.keys.getCount();
+	unsigned order[MAX_SORT_ITEMS] = {};
+	unsigned count = 0;
+	for (unsigned i = 0; i < index.idx_count && count < keys; ++i)
+	{
+		for (unsigned j = 0; j < keys; ++j)
+		{
+			const auto field = nodeAs<FieldNode>(grouping.keys[j]);
+			if (field && field->fieldId == index.idx_rpt[i].idx_field)
+			{
+				order[count++] = j;
+				break;
+			}
+		}
+	}
+	fb_assert(count == keys);
+
+	UCHAR positions[MAX_SORT_ITEMS];
+	unsigned mapping[MAX_SORT_ITEMS] = {};
+	bool identity = true;
+	visitChainKeys(grouping, this, 0, keys + 1, positions,
+		[&](unsigned key, unsigned pos, unsigned)
+		{
+			mapping[key] = order[pos];
+			identity &= key == order[pos];
+		});
+
+	if (identity)
+		return;
+
+	const auto number = [&](const Step& step, bool permute)
+	{
+		unsigned result = 0;
+		for (unsigned i = 0; i < keys; ++i)
+		{
+			if (grouping.contains(step.occurrence, i))
+				result |= 1u << (permute ? mapping[i] : i);
+		}
+		return result;
+	};
+
+	struct Occurrence
+	{
+		USHORT id, copies;
+	};
+	Array<Occurrence> masks;
+	masks.resize(steps.getCount());
+	for (const auto& step : steps)
+		masks[number(step, false)] = {step.occurrence, step.copies};
+
+	for (auto& step : steps)
+	{
+		const auto& original = masks[number(step, true)];
+		step.occurrence = original.id;
+		step.copies = original.copies;
+	}
+}
+
+GroupingSetsStream::Estimate GroupingSetsStream::Graph::estimate(double rows, bool firstRows) const
+{
+	Estimate result;
+	rows = MAX(rows, MINIMUM_CARDINALITY);
+	result.rows = rows;
+
+	// An incomplete prefix provides a lower bound. Without full statistics
+	// use a sublinear estimate, capped by the filtered input cardinality.
+	result.groups = unique ? rows : MIN(rows, completeStats ? indexedGroups :
+		MAX(indexedGroups, std::sqrt(rows)));
+
+	result.sortCost = Optimizer::estimateSortCost(rows);
+	if (!hashCapacity || unique || rows <= THRESHOLD_CARDINALITY)
+		return result;
+
+	// Once the working set exceeds capacity, even a small excess can
+	// repeatedly evict every group in cyclic input. Assume no reduction.
+	const double partials = result.groups <= hashCapacity ? result.groups : rows;
+	// Account for copies of wide partials in cache-line sized units.
+	const double copies = 1.0 + format->fmt_length / 64.0;
+	result.hashCost = rows * COST_FACTOR_HASHING + Optimizer::estimateSortCost(partials) +
+		partials * COST_FACTOR_MEMCOPY * copies;
+
+	// Hashing evaluates all aggregates before returning the first row.
+	// A buffered sort defers this work until each group is consumed.
+	if (firstRows)
+		result.hashCost += (rows - rows / result.groups) *
+			map.sourceList.getCount() * COST_FACTOR_MEMCOPY;
+
+	return result;
+}
+
 // Choose one complete source per unique mask. A missing full set can leave
 // several roots, all reading the same buffered input. Never synthesize a group.
-const GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
+GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 	CompilerScratch* csb, const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input)
 {
 	const unsigned keys = grouping.keys.getCount();
@@ -231,7 +402,8 @@ const GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 	if (roots == grouping.setCount)
 		return nullptr;
 
-	auto graph = FB_NEW_POOL(pool) Graph(pool, map);
+	auto graph = FB_NEW_POOL(pool) Graph(pool, grouping, map);
+	graph->cube = cube.hasData();
 	graph->roots = roots;
 	graph->subqueries = subqueries;
 	graph->steps.ensureCapacity(count);
@@ -353,49 +525,138 @@ namespace
 		return format;
 	}
 
-	BufferedStream* makeInput(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
-		NestValueArray& keys, const GroupingSetsStream::Graph* graph)
+	SortNode* makeOrder(MemoryPool& pool, GroupingSetsStream::Graph& graph, RseNode* rse)
 	{
-		auto& pool = csb->csb_pool;
-
-		// One full-key root isolates the hash table from all other masks.
-		// The graph has already checked that every state can be merged.
-		if (graph && graph->roots == 1 && graph->steps[0].length == keys.getCount() &&
-			!csb->csb_resources->functions.hasData() && !csb->csb_resources->procedures.hasData())
+		if (rse->rse_sorted || rse->rse_projection || rse->rse_aggregate ||
+			rse->rse_first || rse->rse_skip || rse->rse_relations.getCount() != 1 ||
+			!nodeIs<RelationSourceNode>(rse->rse_relations[0]))
 		{
-			bool supported = true;
-			const auto format = makePartialFormat(pool, keys.getCount(), graph->map,
-				[&](unsigned i, dsc& desc)
-				{
-					keys[i]->getDesc(tdbb, csb, &desc);
-					if (!HashAggregateStream::supportsKey(desc) || !keys[i]->deterministic(tdbb))
-						supported = false;
-				});
-
-			if (supported)
-				return FB_NEW_POOL(pool) HashAggregateStream(tdbb, csb, next, format, keys, graph->map);
+			return nullptr;
 		}
 
-		return FB_NEW_POOL(pool) BufferedStream(tdbb, csb, next, &keys);
+		const auto& grouping = graph.grouping;
+		const unsigned keys = grouping.keys.getCount();
+		for (const auto& key : grouping.keys)
+		{
+			if (!nodeIs<FieldNode>(key))
+				return nullptr;
+		}
+
+		// Only the first chain can stream directly from the relation. The
+		// remaining chains still sort their parent buffers independently.
+		auto order = FB_NEW_POOL(pool) SortNode(pool);
+		order->unique = true;
+		auto ends = FB_NEW_POOL(pool) UCHAR[keys];
+		order->groupingEnds = ends;
+		unsigned end = 1;
+		while (end < graph.steps.getCount() && graph.steps[end].chained)
+			++end;
+
+		UCHAR positions[MAX_SORT_ITEMS];
+		visitChainKeys(grouping, &graph, 0, end, positions,
+			[&](unsigned key, unsigned pos, unsigned step)
+			{
+				ends[pos] = graph.cube ? static_cast<UCHAR>(keys) : graph.steps[step].length;
+				order->expressions.add(grouping.keys[key]);
+				order->direction.add(ORDER_ANY);
+				order->nullOrder.add(NULLS_DEFAULT);
+			});
+
+		return order;
 	}
 }
 
+GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt, StreamType stream,
+	GroupingSetsDesc* grouping, MapNode* map, RseNode* rse)
+{
+	const auto csb = opt->getCompilerScratch();
+	auto& pool = csb->csb_pool;
+	auto graph = makeGraph(tdbb, csb, *grouping, *map, rse);
+	auto& keys = grouping->keys;
+	SortNode* order = nullptr;
+
+	// Only a single full-key root can replace the rewindable input.
+	if (graph && graph->roots == 1 && graph->steps.front().length == keys.getCount() &&
+		!csb->csb_resources->functions.hasData() && !csb->csb_resources->procedures.hasData())
+	{
+		bool hashable = true;
+		graph->format = makePartialFormat(pool, keys.getCount(), *map,
+			[&](unsigned i, dsc& desc)
+			{
+				keys[i]->getDesc(tdbb, csb, &desc);
+				if (!HashAggregateStream::supportsKey(desc) || !keys[i]->deterministic(tdbb))
+					hashable = false;
+			});
+
+		if (hashable)
+		{
+			const unsigned aggregates = map->sourceList.getCount();
+			const unsigned keyLength = graph->format->fmt_length - aggregates * sizeof(AggregateState::Partial);
+			graph->hashBudget = HashAggregateStream::getBudget(
+				tdbb->getDatabase()->dbb_config->getTempCacheLimit());
+			graph->hashCapacity = HashAggregateStream::getCapacity(graph->hashBudget, keyLength, aggregates);
+		}
+
+		order = makeOrder(pool, *graph, rse);
+		if (order)
+			rse->rse_aggregate = order;
+	}
+
+	const auto next = opt->compile(rse, nullptr, order ? graph : nullptr);
+	if (order)
+	{
+		graph->ordered = rse->rse_aggregate != nullptr;
+		rse->rse_aggregate = nullptr;
+	}
+	opt->generateAggregateDistincts(map);
+
+	BufferedStream* buffer = nullptr;
+	if (graph && graph->format)
+	{
+		graph->costs = graph->estimate(next->getCardinality(), opt->favorFirstRows());
+		if (!graph->ordered && graph->costs.useHash())
+		{
+			buffer = FB_NEW_POOL(pool) HashAggregateStream(tdbb, csb, next, graph->format,
+				keys, *map, graph->hashBudget);
+		}
+	}
+
+	if (!buffer && !(graph && graph->ordered))
+		buffer = FB_NEW_POOL(pool) BufferedStream(tdbb, csb, next, &keys);
+
+	return FB_NEW_POOL(pool) GroupingSetsStream(tdbb, csb, stream, grouping, map, next, buffer, graph);
+}
 
 GroupingSetsStream::GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
-	GroupingSetsDesc* grouping, MapNode* map, RecordSource* next, const Graph* graph)
+	GroupingSetsDesc* grouping, MapNode* map, RecordSource* next, BufferedStream* buffer, const Graph* graph)
 	: BaseAggWinStream(tdbb, csb, stream, &grouping->keys, graph ? nullptr : map, false,
-		makeInput(tdbb, csb, next, grouping->keys, graph)),
+		buffer ? buffer : next),
 	  m_grouping(*grouping),
 	  m_graph(graph),
-	  m_partialFormat(m_next->getPartialFormat())
+	  m_buffer(buffer),
+	  m_partialFormat(buffer ? buffer->getPartialFormat() : graph->format)
 {
 	if (graph && graph->buffers && !m_partialFormat)
 	{
 		m_partialFormat = makePartialFormat(csb->csb_pool, grouping->keys.getCount(), *map,
-			[&](unsigned i, dsc& desc) { desc = m_next->getProjectedDesc(i); });
+			[&](unsigned i, dsc& desc) { desc = buffer->getProjectedDesc(i); });
 	}
 
 	m_cardinality = 0;
+	if (graph && graph->costs.rows)
+	{
+		// Interpolate the cardinalities of shorter prefixes. More keys
+		// cannot produce fewer groups, and duplicates are emitted in full.
+		const auto factor = std::pow(graph->costs.groups, 1.0 / grouping->keys.getCount());
+		double counts[MAX_SORT_ITEMS + 1];
+		counts[0] = MINIMUM_CARDINALITY;
+		for (unsigned i = 1; i <= grouping->keys.getCount(); ++i)
+			counts[i] = counts[i - 1] * factor;
+		for (const auto& step : graph->steps)
+			m_cardinality += step.copies * counts[step.length];
+		return;
+	}
+
 	for (unsigned i = 0; i < grouping->setCount; ++i)
 	{
 		double estimate = next->getCardinality();
@@ -473,32 +734,20 @@ void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* i
 		}
 	}
 
-	// Extend the shortest prefix by each difference. Build the permutation
-	// only for the current sort, keeping the compiled plan linear in set count.
-	const unsigned keys = m_grouping.keys.getCount();
-	memset(impure->positions, MAX_UCHAR, keys);
-	for (unsigned i = impure->nextSet; i > first; )
-	{
-		--i;
-		const auto occurrence = m_graph ? m_graph->steps[i].occurrence : i;
-		for (unsigned k = 0; k < keys; ++k)
+	visitChainKeys(m_grouping, m_graph, first, impure->nextSet, impure->positions,
+		[&](unsigned key, unsigned pos, unsigned)
 		{
-			if (impure->positions[k] == MAX_UCHAR && m_grouping.contains(occurrence, k))
-			{
-				impure->positions[k] = static_cast<UCHAR>(group.getCount());
-				impure->keyIds[group.getCount()] = static_cast<UCHAR>(k);
-				group.add(m_grouping.keys[k]);
-			}
-		}
-	}
+			impure->keyIds[pos] = static_cast<UCHAR>(key);
+			group.add(m_grouping.keys[key]);
+		});
 
 	// Only roots rewind the original input. Descendants read partial states.
 	const bool rewind = first && (!partials || !partials->source);
 	if (rewind)
-		m_next->locate(tdbb, 0);
+		m_buffer->locate(tdbb, 0);
 
 	impure->state = STATE_GROUPING;
-	if (group.isEmpty() || (rewind && !m_next->getCount(tdbb)) ||
+	if ((!first && !m_buffer) || group.isEmpty() || (rewind && !m_buffer->getCount(tdbb)) ||
 		(partials && partials->source && !partials->source->getCount()))
 		return;
 
@@ -511,7 +760,8 @@ void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* i
 	for (unsigned i = 0; i < group.getCount(); ++i)
 	{
 		const auto keyId = impure->keyIds[i];
-		map.makeKey(tdbb, i, group[i], m_next->getProjectedDesc(keyId), ORDER_ASC, NULLS_DEFAULT);
+		const auto& desc = m_partialFormat ? m_partialFormat->fmt_desc[keyId] : m_buffer->getProjectedDesc(keyId);
+		map.makeKey(tdbb, i, group[i], desc, ORDER_ASC, NULLS_DEFAULT);
 	}
 
 	impure->positionOffset = map.keyLength;
@@ -541,7 +791,7 @@ void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* i
 }
 
 dsc* GroupingSetsStream::getGroupValue(thread_db* tdbb, Request* request,
-	const ValueExprNode* /*node*/, unsigned index, dsc& temp) const
+	const ValueExprNode* node, unsigned index, dsc& temp) const
 {
 	const auto impure = request->getImpure<Impure>(m_impure);
 	const auto key = impure->keyIds[index];
@@ -553,7 +803,7 @@ dsc* GroupingSetsStream::getGroupValue(thread_db* tdbb, Request* request,
 			INTL_adjust_text_descriptor(tdbb, &temp);
 		return &temp;
 	}
-	return m_next->getProjectedValue(tdbb, request, key, temp);
+	return m_buffer ? m_buffer->getProjectedValue(tdbb, request, key, temp) : EVL_expr(tdbb, request, node);
 }
 
 // The root reads raw rows. Every other step reads the keys and unfinalized
@@ -583,7 +833,7 @@ bool GroupingSetsStream::fetchRecord(thread_db* tdbb, Request* request) const
 
 		memcpy(&position, reinterpret_cast<UCHAR*>(data) + impure->positionOffset, sizeof(position));
 		if (!impure->partials || !impure->partials->source)
-			m_next->locate(tdbb, position);
+			m_buffer->locate(tdbb, position);
 	}
 	else if (impure->partials)
 		position = impure->partials->position++;
@@ -597,7 +847,8 @@ void GroupingSetsStream::groupRecord(thread_db* tdbb, Request* request, bool /*f
 		return;
 
 	const auto partials = request->getImpure<Impure>(m_impure)->partials;
-	const auto row = partials->source ? partials->source->getTempRecord() : m_next->getPartialRecord(request);
+	const auto row = partials->source ? partials->source->getTempRecord() :
+		m_buffer ? m_buffer->getPartialRecord(request) : nullptr;
 	const unsigned count = m_graph->map.sourceList.getCount();
 	const auto data = row ? row->getData() + row->getLength() - count * sizeof(AggregateState::Partial) : nullptr;
 	for (unsigned i = 0; i < count; ++i)
@@ -765,6 +1016,32 @@ void GroupingSetsStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 			"buffers: %u, input sets: %u%s)", unsigned(m_grouping.setCount),
 			unsigned(m_graph->steps.getCount()), m_graph->chains, m_graph->buffers, m_graph->roots,
 			m_graph->subqueries ? ", subquery arguments" : "");
+
+		string details;
+		const auto& costs = m_graph->costs;
+		if (costs.rows)
+		{
+			const char* strategy = m_graph->ordered ? "index" :
+				costs.useHash() ? "hash and sort" : "sort";
+			const char* source = m_graph->unique ? "unique" : m_graph->completeStats ? "index" :
+				m_graph->indexedGroups ? "prefix" : "estimated";
+			details.printf("Grouping input (order: %s, estimated rows: %.0f, groups: %.0f (%s), sorts: %u",
+				strategy, costs.rows, costs.groups, source, m_graph->chains - unsigned(m_graph->ordered));
+			if (costs.hashCost > 0)
+			{
+				string text;
+				text.printf(", sort cost: %.1f, hash cost: %.1f, hash capacity: %u",
+					costs.sortCost, costs.hashCost, m_graph->hashCapacity);
+				details += text;
+			}
+			details += ")";
+		}
+		else
+			details.printf("Buffered input (sort chains: %u)", m_graph->chains);
+
+		auto& detail = planEntry.lines.add();
+		detail.level = 1;
+		detail.text = details;
 	}
 	else
 		line.printf("Aggregate (grouping sets: %u)", unsigned(m_grouping.setCount));

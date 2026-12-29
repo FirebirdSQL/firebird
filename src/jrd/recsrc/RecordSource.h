@@ -1144,7 +1144,7 @@ namespace Jrd
 	bool canShareGroupInputs(thread_db* tdbb, CompilerScratch* csb,
 		const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input, bool& subqueries);
 
-	class GroupingSetsStream final : public BaseAggWinStream<GroupingSetsStream, BufferedStream>
+	class GroupingSetsStream final : public BaseAggWinStream<GroupingSetsStream, RecordSource>
 	{
 		struct Partials;
 
@@ -1160,14 +1160,43 @@ namespace Jrd
 			bool lastChild : 1;
 		};
 
+		// Costs of producing the first, full-key chain. The remaining
+		// chains consume the same partials regardless of this decision.
+		struct Estimate
+		{
+			double rows = 0;
+			double groups = 0;
+			double sortCost = 0;
+			double hashCost = 0;
+
+			bool useHash() const
+			{
+				return hashCost > 0 && hashCost < sortCost;
+			}
+		};
+
 		struct Graph
 		{
-			Graph(MemoryPool& pool, const MapNode& aMap)
-				: steps(pool), map(aMap)
+			Graph(MemoryPool& pool, const GroupingSetsDesc& desc, const MapNode& aMap)
+				: steps(pool), grouping(desc), map(aMap)
 			{}
 
+			void considerIndex(const index_desc& index, StreamType stream);
+			void useIndex(const index_desc& index);
+			Estimate estimate(double rows, bool firstRows) const;
+
 			Firebird::Array<Step> steps;
+			const GroupingSetsDesc& grouping;
 			const MapNode& map;
+			const Format* format = nullptr;
+			Estimate costs;
+			double indexedGroups = 0;
+			unsigned hashCapacity = 0;
+			unsigned hashBudget = 0;
+			bool unique = false;
+			bool completeStats = false;
+			bool cube = false;
+			bool ordered = false;
 			unsigned roots = 0;
 			unsigned chains = 0;
 			unsigned maxLevels = 0;
@@ -1175,7 +1204,7 @@ namespace Jrd
 			bool subqueries = false;
 		};
 
-		static const Graph* makeGraph(thread_db* tdbb, CompilerScratch* csb,
+		static Graph* makeGraph(thread_db* tdbb, CompilerScratch* csb,
 			const GroupingSetsDesc& grouping, const MapNode& map, const RseNode* input);
 
 		struct Impure final : public BaseAggWinStream::Impure
@@ -1189,8 +1218,8 @@ namespace Jrd
 			UCHAR keyIds[MAX_UCHAR];
 		};
 
-		GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
-			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next, const Graph* graph);
+		static GroupingSetsStream* compile(thread_db* tdbb, Optimizer* opt, StreamType stream,
+			GroupingSetsDesc* grouping, MapNode* map, RseNode* rse);
 
 		void close(thread_db* tdbb) const override;
 		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
@@ -1206,6 +1235,10 @@ namespace Jrd
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
 
 	private:
+		GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next,
+			BufferedStream* buffer, const Graph* graph);
+
 		void startChain(thread_db* tdbb, Request* request, Impure* impure) const;
 		bool readInput(thread_db* tdbb, Impure* impure, FB_UINT64 position) const;
 		void saveGroup(thread_db* tdbb, Impure* impure, RecordBuffer* target) const;
@@ -1213,6 +1246,7 @@ namespace Jrd
 
 		const GroupingSetsDesc& m_grouping;
 		const Graph* const m_graph;
+		const BufferedStream* const m_buffer;
 		const Format* m_partialFormat = nullptr;
 	};
 
@@ -1587,7 +1621,10 @@ namespace Jrd
 	{
 	public:
 		HashAggregateStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
-			const Format* format, const NestValueArray& keys, const MapNode& map);
+			const Format* format, const NestValueArray& keys, const MapNode& map, unsigned budget);
+
+		static unsigned getBudget(FB_UINT64 cache);
+		static unsigned getCapacity(unsigned budget, unsigned keyLength, unsigned aggregates);
 
 		static bool supportsKey(const dsc& desc);
 		static bool equalKeys(thread_db* tdbb, const Record& row, const UCHAR* other);
@@ -1604,6 +1641,7 @@ namespace Jrd
 		const NestValueArray& m_keys;
 		const MapNode& m_map;
 		Firebird::Array<USHORT> m_lengths;
+		const unsigned m_budget;
 		USHORT m_scratchLength = 0;
 	};
 

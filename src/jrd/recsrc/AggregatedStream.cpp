@@ -408,7 +408,7 @@ bool BaseAggWinStream<ThisType, NextType>::getNextRecord(thread_db* tdbb, Reques
 }
 
 // Export the template for record sources defined in other translation units.
-template class Jrd::BaseAggWinStream<GroupingSetsStream, BufferedStream>;
+template class Jrd::BaseAggWinStream<GroupingSetsStream, RecordSource>;
 template class Jrd::BaseAggWinStream<WindowedStream::WindowStream, BaseBufferedStream>;
 
 // ------------------------------

@@ -10,6 +10,7 @@
 #include "../dsql/make_proto.h"
 #include "../dsql/pass1_proto.h"
 #include "../jrd/Attachment.h"
+#include "../jrd/btr.h"
 #include "../jrd/RecordSourceNodes.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/mov_proto.h"
@@ -1531,6 +1532,103 @@ BOOST_AUTO_TEST_CASE(IndependentStateEligibility)
 	SumAggNode decimal(*pool, false, false, &arg);
 	decimal.getDesc(context, nullptr, &desc);
 	BOOST_CHECK(!state.init(decimal));
+}
+
+BOOST_AUTO_TEST_CASE(GroupingPlanCosts)
+{
+	constexpr unsigned MB = 1024 * 1024;
+	const auto small = HashAggregateStream::getBudget(MB);
+	const auto large = HashAggregateStream::getBudget(64 * MB);
+	BOOST_CHECK_EQUAL(HashAggregateStream::getBudget(0), 0u);
+	BOOST_CHECK_EQUAL(small, MB / 4);
+	BOOST_CHECK_LT(small, large);
+	BOOST_CHECK_EQUAL(HashAggregateStream::getCapacity(0, 16, 3), 0u);
+	BOOST_CHECK_EQUAL(HashAggregateStream::getCapacity(small, 24000, 3), 0u);
+	BOOST_CHECK_GT(HashAggregateStream::getCapacity(large, 16, 3), 2048u);
+	BOOST_CHECK_LT(HashAggregateStream::getCapacity(large, 16, 10),
+		HashAggregateStream::getCapacity(large, 16, 3));
+
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	auto& grouping = *source->groupingSets;
+	GroupingSetsStream::Graph graph(*pool, grouping, *source->map);
+	auto format = Format::newFormat(*pool, 3);
+	format->fmt_length = 160;
+	graph.format = format;
+	graph.hashCapacity = HashAggregateStream::getCapacity(large, 16, 3);
+	graph.completeStats = true;
+	graph.indexedGroups = 6400;
+	BOOST_CHECK(graph.estimate(100000, false).useHash());
+	BOOST_CHECK(!graph.estimate(1, false).useHash());
+	graph.hashCapacity = HashAggregateStream::getCapacity(small, 16, 3);
+	BOOST_CHECK(!graph.estimate(100000, false).useHash());
+	graph.indexedGroups = 100;
+	BOOST_CHECK(graph.estimate(100000, false).useHash());
+	BOOST_CHECK_GT(graph.estimate(100000, true).hashCost, graph.estimate(100000, false).hashCost);
+	graph.indexedGroups = 99000;
+	BOOST_CHECK(!graph.estimate(100000, false).useHash());
+}
+
+BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	auto& grouping = *source->groupingSets;
+	const UCHAR masks[] = {7, 4, 6, 2, 0, 3, 5, 1, 4, 6, 6};
+	grouping.setCount = sizeof(masks);
+	grouping.masks.clear();
+	grouping.masks.add(masks, grouping.setCount);
+	const auto graph = GroupingSetsStream::makeGraph(context, csb, grouping,
+		*source->map, source->getInputRse());
+	BOOST_REQUIRE(graph && graph->cube);
+	for (unsigned i = 0; i < 3; ++i)
+		grouping.keys[i] = FB_NEW_POOL(*pool) FieldNode(*pool, 1, static_cast<USHORT>(i), true);
+
+	index_desc index = {};
+	index.idx_count = 3;
+	for (unsigned i = 0; i < 3; ++i)
+	{
+		index.idx_rpt[i].idx_field = 2 - i;
+		index.idx_rpt[i].idx_selectivity = 1.0f / (4u << i);
+	}
+
+	index.idx_flags = idx_condition;
+	graph->considerIndex(index, 1);
+	BOOST_CHECK_EQUAL(graph->indexedGroups, 0);
+	index.idx_flags = 0;
+	graph->considerIndex(index, 2);
+	BOOST_CHECK_EQUAL(graph->indexedGroups, 0);
+	index.idx_count = 2;
+	graph->considerIndex(index, 1);
+	BOOST_CHECK_EQUAL(graph->indexedGroups, 8);
+	BOOST_CHECK(!graph->completeStats);
+	index.idx_count = 3;
+	graph->considerIndex(index, 1);
+	BOOST_CHECK_EQUAL(graph->indexedGroups, 16);
+	BOOST_CHECK(graph->completeStats);
+
+	graph->useIndex(index);
+	BOOST_REQUIRE_EQUAL(graph->steps.getCount(), 8u);
+	BOOST_CHECK_EQUAL(grouping.masks[graph->steps[1].occurrence], 6u);
+	BOOST_CHECK_EQUAL(grouping.masks[graph->steps[2].occurrence], 4u);
+	unsigned seen = 0;
+	for (const auto& step : graph->steps)
+	{
+		const auto mask = grouping.masks[step.occurrence];
+		BOOST_CHECK_EQUAL(step.copies, mask == 6 ? 3u : mask == 4 ? 2u : 1u);
+		seen |= 1u << mask;
+		if (step.parent != MAX_USHORT)
+			BOOST_CHECK_EQUAL(grouping.masks[graph->steps[step.parent].occurrence] & mask, mask);
+	}
+	BOOST_CHECK_EQUAL(seen, 255u);
+	index.idx_flags = idx_unique;
+	graph->considerIndex(index, 1);
+	BOOST_CHECK(graph->unique);
+	BOOST_CHECK_EQUAL(graph->estimate(100000, false).groups, 100000);
 }
 
 BOOST_AUTO_TEST_CASE(HashGroupingKeys)

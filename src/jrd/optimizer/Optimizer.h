@@ -493,6 +493,12 @@ public:
 		return selectivity;
 	}
 
+	// Copy records into and out of the sort buffer and charge for quicksort.
+	static double estimateSortCost(double rows)
+	{
+		return rows * (2 * COST_FACTOR_MEMCOPY + std::log2(rows) * COST_FACTOR_QUICKSORT);
+	}
+
 	static RecordSource* compile(thread_db* tdbb, CompilerScratch* csb, RseNode* rse)
 	{
 		bool firstRows = false;
@@ -512,7 +518,14 @@ public:
 
 	~Optimizer();
 
-	RecordSource* compile(RseNode* subRse, BoolExprNodeStack* parentStack);
+	RecordSource* compile(RseNode* subRse, BoolExprNodeStack* parentStack,
+		GroupingSetsStream::Graph* grouping = nullptr);
+
+	GroupingSetsStream::Graph* getGroupingGraph() const
+	{
+		return groupingGraph;
+	}
+
 	void compileLocalTable(StreamType stream);
 	void compileRelation(StreamType stream);
 	unsigned decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& stack, bool transformed = false);
@@ -636,6 +649,7 @@ private:
 	CompilerScratch* const csb;
 	RseNode* const rse;
 
+	GroupingSetsStream::Graph* groupingGraph = nullptr;
 	bool firstRows = false;					// optimize for first rows
 	double cardinality = 0;					// self or parent cardinality
 

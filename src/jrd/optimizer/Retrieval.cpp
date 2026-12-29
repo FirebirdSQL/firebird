@@ -425,6 +425,9 @@ IndexTableScan* Retrieval::getNavigation()
 	const auto scratch = navigationCandidate->scratch;
 	scratch->index->idx_runtime_flags |= idx_navigate;
 
+	if (const auto graph = optimizer->getGroupingGraph())
+		graph->useIndex(*scratch->index);
+
 	const auto indexNode = makeIndexScanNode(scratch);
 
 	const auto relationForKey = localTable ? localTable->getRelation(tdbb, nullptr) : relation(tdbb);
@@ -749,11 +752,16 @@ void Retrieval::applyNavigation(InversionCandidate* candidate)
 		const auto matchCardinality = streamCardinality * candidate->matchSelectivity;
 
 		// We optimistically assume that records will be cached during sorting
-		const auto sortCost =
-			// record copying (to the sort buffer and back)
-			cardinality * COST_FACTOR_MEMCOPY * 2 +
-			// quicksort algorithm is O(n*log(n)) in average
-			cardinality * log2(cardinality) * COST_FACTOR_QUICKSORT;
+		auto sortCost = Optimizer::estimateSortCost(cardinality);
+
+		// A full-key chain may reduce the input before sorting. Compare
+		// navigation with the cheaper alternative, including that reduction.
+		if (const auto graph = optimizer->getGroupingGraph())
+		{
+			const auto costs = graph->estimate(cardinality, optimizer->favorFirstRows());
+			if (costs.useHash())
+				sortCost = MIN(sortCost, costs.hashCost);
+		}
 
 		// If we have any matches, the index retrieval cost will be accounted in candidate->cost,
 		// so we ignore it in the calculations below

@@ -949,7 +949,10 @@ void RollupStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 		line += ", state merge";
 	if (m_plan.subqueryArguments)
 		line += ", subquery arguments";
-	line += ")";
+	string order;
+	order.printf(", levels: %u, order: %s)", unsigned(m_plan.levels.getCount()),
+		m_ordered ? "index" : "sort");
+	line += order;
 	printOptInfo(planEntry.lines);
 	if (!m_ordered)
 	{

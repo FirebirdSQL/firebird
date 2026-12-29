@@ -674,13 +674,15 @@ Optimizer::~Optimizer()
 // Compile and optimize a record selection expression into a set of record source blocks
 //
 
-RecordSource* Optimizer::compile(RseNode* subRse, BoolExprNodeStack* parentStack)
+RecordSource* Optimizer::compile(RseNode* subRse, BoolExprNodeStack* parentStack,
+	GroupingSetsStream::Graph* grouping)
 {
 	// dimitr:	it makes no sense to optimize sub-RSE for first rows
 	//			if we're going to sort/aggregate the resultset afterwards
 	const bool subFirstRows = firstRows && !rse->rse_sorted && !rse->rse_aggregate;
 
 	Optimizer subOpt(tdbb, csb, subRse, subFirstRows);
+	subOpt.groupingGraph = grouping;
 	const auto rsb = subOpt.compile(parentStack);
 
 	if (parentStack && !subRse->isFullJoin())
@@ -1359,6 +1361,12 @@ void Optimizer::compileRelation(StreamType stream)
 
 		if (idxList.hasData())
 			tail->csb_idx = FB_NEW_POOL(getPool()) IndexDescList(getPool(), idxList);
+
+		if (groupingGraph)
+		{
+			for (const auto& index : idxList)
+				groupingGraph->considerIndex(index, stream);
+		}
 
 		if (tail->csb_plan)
 			markIndices(tail, relation()->getId());

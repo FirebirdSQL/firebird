@@ -30,11 +30,13 @@ using namespace Jrd;
 
 
 HashAggregateStream::HashAggregateStream(thread_db* tdbb, CompilerScratch* csb,
-	RecordSource* next, const Format* format, const NestValueArray& keys, const MapNode& map)
+	RecordSource* next, const Format* format, const NestValueArray& keys, const MapNode& map,
+	unsigned budget)
 	: BufferedStream(csb, next, format),
 	  m_keys(keys),
 	  m_map(map),
-	  m_lengths(csb->csb_pool)
+	  m_lengths(csb->csb_pool),
+	  m_budget(budget)
 {
 	for (unsigned i = 0; i < format->fmt_count; ++i)
 	{
@@ -136,8 +138,7 @@ bool HashAggregateStream::equalKeys(thread_db* tdbb, const Record& row, const UC
 class HashAggregateStream::Table
 {
 	static constexpr unsigned PARTITIONS = 16;
-	static constexpr unsigned BUCKETS = 257;
-	static constexpr unsigned MAX_GROUPS = 128;
+	static constexpr unsigned BUCKETS = 1021;
 
 	struct Partition
 	{
@@ -165,13 +166,29 @@ class HashAggregateStream::Table
 	};
 
 public:
-	Table(thread_db* tdbb, RecordBuffer* buffer, const MapNode& map)
+	// Include the slot directory (up to twice its used length while growing).
+	static FB_UINT64 slotSize(unsigned keyLength, unsigned aggregates)
+	{
+		return sizeof(Slot) + 2 * sizeof(Slot*) + PARTITIONS *
+			(FB_ALIGN(keyLength, FB_ALIGNMENT) + sizeof(AggregateState) * aggregates);
+	}
+
+	static unsigned capacityFor(unsigned budget, unsigned keyLength, unsigned aggregates)
+	{
+		const auto fixed = PARTITIONS * sizeof(Partition);
+		if (budget <= fixed)
+			return 0;
+
+		const auto count = (budget - fixed) / slotSize(keyLength, aggregates);
+		return PARTITIONS * static_cast<unsigned>(MIN(count, MAX_USHORT));
+	}
+
+	Table(thread_db* tdbb, RecordBuffer* buffer, const MapNode& map, unsigned budget)
 		: pool(*tdbb->getDefaultPool()), dbb(tdbb->getDatabase()),
-		  limit(MIN(dbb->dbb_config->getTempCacheLimit() / 4, 8u * 1024 * 1024)),
-		  output(buffer), sources(map.sourceList),
+		  limit(budget), output(buffer), sources(map.sourceList),
 		  aggregates(sources.getCount()),
 		  keyLength(output->getTempRecord()->getLength() - aggregates * sizeof(AggregateState::Partial)),
-		  stride(FB_ALIGN(keyLength, FB_ALIGNMENT))
+		  stride(FB_ALIGN(keyLength, FB_ALIGNMENT)), slots(pool)
 	{}
 
 	~Table()
@@ -247,11 +264,10 @@ private:
 	// correlated opens should not pay for thousands of unused states.
 	bool grow()
 	{
-		if (capacity == MAX_GROUPS || full)
+		if (capacity == MAX_USHORT || full)
 			return false;
 
-		const FB_UINT64 size = sizeof(Slot) + PARTITIONS *
-			(stride + sizeof(AggregateState) * aggregates + (capacity ? 0 : sizeof(Partition)));
+		const auto size = slotSize(keyLength, aggregates) + (capacity ? 0 : PARTITIONS * sizeof(Partition));
 		if (reserved + size > limit || !dbb->incTempCacheUsage(static_cast<FB_SIZE_T>(size)))
 		{
 			full = true;
@@ -262,6 +278,7 @@ private:
 		if (!capacity)
 			partitions = FB_NEW_POOL(pool) Partition[PARTITIONS]();
 
+		slots.add(nullptr);
 		auto slot = FB_NEW_POOL(pool) Slot();
 		slots[capacity++] = slot;
 		slot->keys = FB_NEW_POOL(pool) UCHAR[PARTITIONS * stride];
@@ -308,9 +325,21 @@ private:
 	FB_SIZE_T reserved = 0;
 	unsigned capacity = 0;
 	Partition* partitions = nullptr;
-	Slot* slots[MAX_GROUPS];
+	Array<Slot*> slots;
 	bool full = false;
 };
+
+unsigned HashAggregateStream::getBudget(FB_UINT64 cache)
+{
+	// Leave room for concurrent requests, partial buffers and their sorts.
+	// This is an upper bound, not a reservation at prepare time.
+	return static_cast<unsigned>(MIN(cache / 4, 32u * 1024 * 1024));
+}
+
+unsigned HashAggregateStream::getCapacity(unsigned budget, unsigned keyLength, unsigned aggregates)
+{
+	return Table::capacityFor(budget, keyLength, aggregates);
+}
 
 void HashAggregateStream::build(thread_db* tdbb, Request* request, RecordBuffer* buffer) const
 {
@@ -318,7 +347,7 @@ void HashAggregateStream::build(thread_db* tdbb, Request* request, RecordBuffer*
 		return;
 
 	auto& pool = *tdbb->getDefaultPool();
-	Table table(tdbb, buffer, m_map);
+	Table table(tdbb, buffer, m_map, m_budget);
 	Record row(pool, m_format);
 	HalfStaticArray<UCHAR, 256> scratch(pool);
 	scratch.resize(m_scratchLength);
@@ -358,7 +387,7 @@ void HashAggregateStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 	unsigned level, bool recurse) const
 {
 	planEntry.className = "HashAggregateStream";
-	planEntry.lines.add().text = "Hash Aggregate (partial)";
+	planEntry.lines.add().text.printf("Hash Aggregate (partial, budget: %u bytes)", m_budget);
 	planEntry.recordLength = m_format->fmt_length;
 	printOptInfo(planEntry.lines);
 
