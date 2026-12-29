@@ -64,14 +64,19 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 
 	// Each row contributes the same argument to every level, including
 	// repeated occurrences of a set. Keep observable evaluations on replay.
+	bool canMerge = aggregates != 0;
 	for (const auto& source : map->sourceList)
 	{
 		const auto agg = nodeAs<AggNode>(source);
-		if (!agg || !agg->getIndependentAgg() ||
+		const auto independent = agg ? agg->getIndependentAgg() : nullptr;
+		if (!independent ||
 			(agg->arg && (hasSubquery(agg->arg) || !agg->arg->deterministic(tdbb))))
 		{
 			return nullptr;
 		}
+
+		if (!independent->supportsMerge())
+			canMerge = false;
 	}
 
 	// In a chain, sets of equal size must coincide. Bucket by size rather
@@ -135,6 +140,7 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 
 	auto& pool = csb->csb_pool;
 	auto plan = FB_NEW_POOL(pool) Plan(pool);
+	plan->mergeStates = canMerge && levelCount > 1;
 	plan->positions.add(positions, keys);
 	for (unsigned length = 0; length <= keys; ++length)
 	{
@@ -418,6 +424,8 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 	while (impure->level + 1 < int(levels))
 		openLevel(impure);
 
+	// With merging, only the deepest level consumes input rows.
+	const unsigned first = m_plan.mergeStates ? levels - 1 : 0;
 	for (unsigned i = 0; i < aggregates; ++i)
 	{
 		const auto& item = m_plan.sortMap.items[2 * keys + i];
@@ -435,7 +443,7 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 			}
 		}
 
-		for (unsigned j = 0; j < levels; ++j)
+		for (unsigned j = first; j < levels; ++j)
 			impure->states[j * aggregates + i].accumulate(tdbb, value);
 	}
 }
@@ -443,14 +451,28 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 
 void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 {
+	const unsigned aggregates = m_map.sourceList.getCount();
+	const unsigned offset = impure->level * aggregates;
+
+	// Transfer the unfinalized group to its nearest requested parent before
+	// HAVING can discard it. Duplicate output rows contribute only once.
+	if (m_plan.mergeStates && impure->level > 0 && !impure->emitted)
+	{
+		auto parent = impure->states + offset - aggregates;
+		for (unsigned i = 0; i < aggregates; ++i)
+		{
+			if (!parent[i].merge(tdbb, impure->states[offset + i]))
+				fatal_exception::raise("Incompatible aggregate states in ROLLUP");
+		}
+	}
+
 	record->reset();
 	const auto& level = m_plan.levels[impure->level];
 	const bool last = ++impure->emitted == level.copies;
 	GroupingOutput::emit(tdbb, record, m_grouping, level.occurrence, impure->keys, m_plan.positions.begin());
 
 	impure_value temp = {};
-	const unsigned offset = impure->level * m_map.sourceList.getCount();
-	for (unsigned i = 0; i < m_map.sourceList.getCount(); ++i)
+	for (unsigned i = 0; i < aggregates; ++i)
 	{
 		auto& state = impure->states[offset + i];
 		const auto id = nodeAs<FieldNode>(m_map.targetList[i])->fieldId;
@@ -603,8 +625,8 @@ void RollupStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 	unsigned level, bool recurse) const
 {
 	planEntry.className = "RollupStream";
-	planEntry.lines.add().text.printf("Aggregate (grouping sets: %u, single-pass rollup)",
-		unsigned(m_grouping.setCount));
+	planEntry.lines.add().text.printf("Aggregate (grouping sets: %u, single-pass rollup%s)",
+		unsigned(m_grouping.setCount), m_plan.mergeStates ? ", state merge" : "");
 	printOptInfo(planEntry.lines);
 	if (!m_ordered)
 	{

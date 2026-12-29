@@ -986,6 +986,7 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
 	const auto full = makePlan();
 	BOOST_REQUIRE(full);
 	BOOST_REQUIRE_EQUAL(full->levels.getCount(), 4u);
+	BOOST_CHECK(full->mergeStates);
 	for (unsigned i = 0; i < 4; ++i)
 	{
 		BOOST_CHECK_EQUAL(full->levels[i].length, i);
@@ -1011,11 +1012,19 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupPrefixes)
 	BOOST_CHECK_EQUAL(sparse->levels[0].length, 1u);
 	BOOST_CHECK_EQUAL(sparse->levels[0].copies, 2u);
 	BOOST_CHECK_EQUAL(sparse->levels[1].length, 3u);
+	BOOST_CHECK(sparse->mergeStates);
 
 	grouping.masks[1] = 1;	// (a) and (c) are incomparable
 	BOOST_CHECK(!makePlan());
 	grouping.masks[1] = 3;	// (a,b) does not contain (c)
 	BOOST_CHECK(!makePlan());
+
+	// Repeating the only set does not create a parent.
+	grouping.masks[1] = grouping.masks[2] = 7;
+	const auto repeated = makePlan();
+	BOOST_REQUIRE(repeated);
+	BOOST_CHECK_EQUAL(repeated->levels.getCount(), 1u);
+	BOOST_CHECK(!repeated->mergeStates);
 }
 
 BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
@@ -1026,15 +1035,37 @@ BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)
 	source->pass1(context, csb);
 	source->pass2Rse(context, csb);
 	MapNode map(*pool, 0);
-	const auto supported = [&]() { return RollupStream::makePlan(context, csb, source->groupingSets, &map); };
-	BOOST_CHECK(supported());	// grouping keys only
+	const auto makePlan = [&]() { return RollupStream::makePlan(context, csb, source->groupingSets, &map); };
+
+	const auto keysOnly = makePlan();
+	BOOST_REQUIRE(keysOnly);
+	BOOST_CHECK(!keysOnly->mergeStates);
+
 	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, false, false));
-	BOOST_CHECK(supported());
+	const auto count = makePlan();
+	BOOST_REQUIRE(count);
+	BOOST_CHECK(count->mergeStates);
+
 	auto arg = MAKE_const_slong(1);
+	auto avg = FB_NEW_POOL(*pool) AvgAggNode(*pool, false, false, arg);
+	map.sourceList.add(avg);
+	BOOST_CHECK(!makePlan());	// AVG needs a resolved argument type.
+
+	dsc desc;
+	avg->getDesc(context, csb, &desc);
+	map.sourceList.add(source->map->sourceList[0]);	// SUM from the BLR map
+	for (auto type : {MaxMinAggNode::TYPE_MIN, MaxMinAggNode::TYPE_MAX})
+	{
+		auto node = FB_NEW_POOL(*pool) MaxMinAggNode(*pool, type, arg);
+		node->getDesc(context, csb, &desc);
+		map.sourceList.add(node);
+	}
+	const auto mixed = makePlan();
+	BOOST_REQUIRE(mixed);
+	BOOST_CHECK(mixed->mergeStates);
+
 	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, false, arg));
-	BOOST_CHECK(!supported());
-	map.sourceList[1] = FB_NEW_POOL(*pool) AvgAggNode(*pool, false, false, arg);
-	BOOST_CHECK(!supported());
+	BOOST_CHECK(!makePlan());
 }
 
 BOOST_AUTO_TEST_CASE(SinglePassRollupSortLayout)

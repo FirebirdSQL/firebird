@@ -1212,6 +1212,7 @@ namespace Jrd
 			Firebird::Array<Level> levels;		// shortest prefix first
 			Firebird::Array<UCHAR> positions;	// logical key id -> physical position
 			SortedStream::SortMap sortMap;
+			bool mergeStates = false;
 		};
 
 		static Plan* makePlan(thread_db* tdbb, CompilerScratch* csb,
