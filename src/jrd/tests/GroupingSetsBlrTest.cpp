@@ -1052,6 +1052,9 @@ BOOST_AUTO_TEST_CASE(GroupingSetDependencies)
 	BOOST_REQUIRE(graph);
 	BOOST_CHECK_EQUAL(graph->roots, 1u);
 	BOOST_REQUIRE_EQUAL(graph->steps.getCount(), 8u);
+	BOOST_CHECK_EQUAL(graph->chains, 3u);
+	BOOST_CHECK_EQUAL(graph->maxLevels, 4u);
+	BOOST_CHECK_EQUAL(graph->buffers, 1u);
 	bool live[8] = {};
 	unsigned seen = 0;
 	for (unsigned i = 0; i < graph->steps.getCount(); ++i)
@@ -1070,12 +1073,15 @@ BOOST_AUTO_TEST_CASE(GroupingSetDependencies)
 		}
 
 		BOOST_REQUIRE(step.parent < i);
-		BOOST_CHECK(live[step.parent]);
+		if (step.chained)
+			BOOST_CHECK_EQUAL(step.parent + 1u, i);
+		else
+			BOOST_CHECK(live[step.parent]);
 		const auto parent = grouping.masks[graph->steps[step.parent].occurrence];
 		BOOST_CHECK_EQUAL(mask & parent, mask);
 		const auto delta = parent ^ mask;
 		BOOST_CHECK(delta && !(delta & (delta - 1)));
-		if (step.lastChild)
+		if (!step.chained && step.lastChild)
 			live[step.parent] = false;
 	}
 	for (bool saved : live)
@@ -1087,6 +1093,8 @@ BOOST_AUTO_TEST_CASE(GroupingSetDependencies)
 	BOOST_REQUIRE(sparse);
 	BOOST_CHECK_EQUAL(sparse->roots, 2u);
 	BOOST_CHECK_EQUAL(sparse->steps.getCount(), 4u);
+	BOOST_CHECK_EQUAL(sparse->chains, 2u);
+	BOOST_CHECK_EQUAL(sparse->buffers, 0u);
 	BOOST_CHECK(!plan({3, 4}));
 
 	auto one = MAKE_const_slong(1);
@@ -1095,6 +1103,76 @@ BOOST_AUTO_TEST_CASE(GroupingSetDependencies)
 	auto gen = FB_NEW_POOL(*pool) GenIdNode(*pool, false, QualifiedName(), one, false, false);
 	source->map->sourceList[0] = FB_NEW_POOL(*pool) CountAggNode(*pool, false, false, gen);
 	BOOST_CHECK(!plan({7, 3, 6, 0}));
+}
+
+BOOST_AUTO_TEST_CASE(GroupingSetChainSchedule)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	auto& grouping = *source->groupingSets;
+
+	// Each chain covers at most one set of each cardinality. A complete
+	// four-key cube needs at least six chains, a twelve-key cube at least 924.
+	for (unsigned keys : {4u, 12u})
+	{
+		while (grouping.keys.getCount() < keys)
+			grouping.keys.add(MAKE_const_slong(grouping.keys.getCount()));
+
+		const unsigned width = (keys + 7) / 8;
+		grouping.setCount = static_cast<USHORT>(1u << keys);
+		grouping.masks.clear();
+		for (unsigned mask = 0; mask < grouping.setCount; ++mask)
+		{
+			for (unsigned b = 0; b < width; ++b)
+				grouping.masks.add(static_cast<UCHAR>(mask >> (8 * b)));
+		}
+
+		const auto graph = GroupingSetsStream::makeGraph(context, csb, grouping,
+			*source->map, source->getInputRse());
+		BOOST_REQUIRE(graph);
+		BOOST_REQUIRE_EQUAL(graph->steps.getCount(), grouping.setCount);
+		BOOST_CHECK_EQUAL(graph->roots, 1u);
+		BOOST_CHECK_EQUAL(graph->chains, keys == 4 ? 6u : 924u);
+		BOOST_CHECK_EQUAL(graph->maxLevels, keys + 1);
+
+		// Slots are reused by key count. Check that the previous owner was
+		// released and that each chain reads its own parent's states.
+		USHORT owners[13] = {};
+		unsigned saved = 0;
+		for (unsigned i = 0; i < graph->steps.getCount(); ++i)
+		{
+			const auto& step = graph->steps[i];
+			BOOST_REQUIRE(step.length <= keys);
+			if (i)
+			{
+				BOOST_REQUIRE(step.parent < i);
+				const auto& parent = graph->steps[step.parent];
+				BOOST_CHECK_EQUAL(step.occurrence & parent.occurrence, step.occurrence);
+				BOOST_CHECK_EQUAL(step.length + 1, parent.length);
+				if (step.chained)
+					BOOST_CHECK_EQUAL(step.parent + 1u, i);
+				else
+				{
+					BOOST_CHECK_EQUAL(owners[parent.length], step.parent + 1u);
+					if (step.lastChild)
+						owners[parent.length] = 0;
+				}
+			}
+			if (step.save)
+			{
+				BOOST_CHECK_EQUAL(owners[step.length], 0);
+				owners[step.length] = static_cast<USHORT>(i + 1);
+				++saved;
+			}
+		}
+
+		BOOST_CHECK_EQUAL(saved, graph->buffers);
+		for (auto owner : owners)
+			BOOST_CHECK_EQUAL(owner, 0);
+	}
 }
 
 BOOST_AUTO_TEST_CASE(SinglePassRollupAggregates)

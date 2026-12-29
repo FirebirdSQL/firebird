@@ -158,7 +158,7 @@ bool BaseAggWinStream<ThisType, NextType>::isDependent(const StreamList& streams
 // Compute the next aggregated record of a value group.
 template <typename ThisType, typename NextType>
 bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb,
-	const NestValueArray* group, bool oneRowWhenEmpty) const
+	const NestValueArray* group, bool oneRowWhenEmpty, unsigned* commonPrefix) const
 {
 	Request* const request = tdbb->getRequest();
 
@@ -190,7 +190,9 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb,
 		}
 		else
 		{
-			cacheValues(tdbb, request, group, impure->groupValues, DummyAdjustFunctor());
+			// A chain keeps the representative value of each still-open prefix.
+			cacheValues(tdbb, request, group, impure->groupValues, DummyAdjustFunctor(),
+				commonPrefix ? *commonPrefix : 0);
 			static_cast<const ThisType*>(this)->groupRecord(tdbb, request, true);
 		}
 
@@ -205,7 +207,7 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb,
 				// In the case of a group by, look for a change in value of any of
 				// the columns; if we find one, stop aggregating and return what we have.
 
-				if (lookForChange(tdbb, request, group, NULL, impure->groupValues))
+				if (lookForChange(tdbb, request, group, NULL, impure->groupValues, commonPrefix))
 					impure->state = STATE_FETCHED;
 				else
 					static_cast<const ThisType*>(this)->groupRecord(tdbb, request, false);
@@ -370,7 +372,7 @@ unsigned Jrd::firstChangedKey(thread_db* tdbb, unsigned count,
 
 template <typename ThisType, typename NextType>
 int BaseAggWinStream<ThisType, NextType>::lookForChange(thread_db* tdbb, Request* request,
-	const NestValueArray* group, const SortNode* sort, impure_value* values) const
+	const NestValueArray* group, const SortNode* sort, impure_value* values, unsigned* commonPrefix) const
 {
 	if (!group)
 		return 0;
@@ -381,7 +383,11 @@ int BaseAggWinStream<ThisType, NextType>::lookForChange(thread_db* tdbb, Request
 		const auto value = static_cast<const ThisType*>(this)->getGroupValue(
 			tdbb, request, (*group)[i], i, temp);
 		if (const int order = compareKey(tdbb, value, values[i].vlu_desc, sort, i))
+		{
+			if (commonPrefix)
+				*commonPrefix = i;
 			return order;
+		}
 	}
 
 	return 0;

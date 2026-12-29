@@ -17,6 +17,7 @@
 #include "../dsql/AggNodes.h"
 #include "../dsql/ExprNodes.h"
 #include "../jrd/intl_proto.h"
+#include "../jrd/Statement.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/mov_proto.h"
 #include "../jrd/optimizer/Optimizer.h"
@@ -95,6 +96,7 @@ const GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 	{
 		USHORT occurrence;
 		USHORT copies;
+		USHORT chain;
 		USHORT child;
 		USHORT sibling;
 		unsigned size;
@@ -114,7 +116,7 @@ const GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 		for (unsigned k = 0; k < keys; ++k)
 			size += grouping.contains(i, k);
 
-		sets.add({static_cast<USHORT>(i), 1, MAX_USHORT, MAX_USHORT, size});
+		sets.add({static_cast<USHORT>(i), 1, MAX_USHORT, MAX_USHORT, MAX_USHORT, size});
 	}
 
 	std::sort(sets.begin(), sets.end(), [&](const Candidate& a, const Candidate& b)
@@ -134,41 +136,61 @@ const GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 			sets[count++] = set;
 	}
 
-	// Search successively larger supersets. Skip peers of equal size and
-	// bound the work for sparse families with many incomparable masks.
+	// Process each cardinality in the same mask order. Prefer extending an
+	// unused chain at the nearest larger cardinality. A second child of the
+	// same parent starts a new sort, so prefer a buffer already being saved.
 	unsigned budget = MAX_GROUPING_SETS * 512;
 	USHORT root = MAX_USHORT;
 	unsigned roots = 0;
 	unsigned larger = 0;
+	unsigned starts[MAX_SORT_ITEMS + 1] = {};
 	for (unsigned i = 0; i < count; ++i)
 	{
 		auto& set = sets[i];
 		if (i && set.size != sets[i - 1].size)
 			larger = i;
+		starts[set.size] = larger;
 
-		auto link = &root;
-		for (unsigned j = larger; j; )
+		Candidate* parent = nullptr;
+		for (unsigned end = larger; end && !parent; )
 		{
-			if (!budget--)
-				return nullptr;
-
-			auto& parent = sets[--j];
-			const auto a = mask(set);
-			const auto b = mask(parent);
-			unsigned k = 0;
-			while (k < width && !(a[k] & ~b[k]))
-				++k;
-			if (k == width)
+			const auto begin = starts[sets[end - 1].size];
+			for (unsigned j = begin; j < end; ++j)
 			{
-				link = &parent.child;
-				break;
+				if (!budget--)
+					return nullptr;
+
+				auto& candidate = sets[j];
+				const auto a = mask(set);
+				const auto b = mask(candidate);
+				unsigned k = 0;
+				while (k < width && !(a[k] & ~b[k]))
+					++k;
+				if (k != width)
+					continue;
+
+				if (candidate.chain == MAX_USHORT)
+				{
+					parent = &candidate;
+					break;
+				}
+
+				if (!parent || candidate.child != MAX_USHORT)
+					parent = &candidate;
 			}
+			end = begin;
 		}
 
-		if (link == &root)
-			++roots;
-		set.sibling = *link;
-		*link = static_cast<USHORT>(i);
+		if (parent && parent->chain == MAX_USHORT)
+			parent->chain = static_cast<USHORT>(i);
+		else
+		{
+			if (!parent)
+				++roots;
+			auto& head = parent ? parent->child : root;
+			set.sibling = head;
+			head = static_cast<USHORT>(i);
+		}
 	}
 
 	if (roots == grouping.setCount)
@@ -177,50 +199,99 @@ const GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 	auto graph = FB_NEW_POOL(pool) Graph(pool, map);
 	graph->roots = roots;
 	graph->subqueries = subqueries;
+	graph->steps.ensureCapacity(count);
 
-	// Depth-first order retains only ancestors of the current set. The
-	// last child releases its source as soon as it finishes reading it.
-	const auto schedule = [&](const auto& self, USHORT first, USHORT parent) -> void
+	// Emit the entire chain first, then its side branches from the shortest
+	// prefix back to the longest. No two live buffers have the same key count.
+	const auto schedule = [&](const auto& self, USHORT first, USHORT parent, unsigned depth) -> void
 	{
 		fb_utils::checkThreadStackDepth();
 		for (auto i = first; i != MAX_USHORT; i = sets[i].sibling)
 		{
 			const auto& set = sets[i];
 			const USHORT index = static_cast<USHORT>(graph->steps.getCount());
-			graph->steps.add({set.occurrence, set.copies, parent,
-				set.child != MAX_USHORT, set.sibling == MAX_USHORT});
+			graph->steps.add({set.occurrence, set.copies, parent, static_cast<UCHAR>(set.size),
+				depth > 1, set.child != MAX_USHORT, set.sibling == MAX_USHORT});
+			if (depth == 1)
+				++graph->chains;
+			graph->maxLevels = MAX(graph->maxLevels, depth);
+
+			if (set.chain != MAX_USHORT)
+				self(self, set.chain, index, depth + 1);
 			if (set.child != MAX_USHORT)
-				self(self, set.child, index);
+			{
+				++graph->buffers;
+				self(self, set.child, index, 1);
+			}
 		}
 	};
-	schedule(schedule, root, MAX_USHORT);
+	schedule(schedule, root, MAX_USHORT, 1);
+
+	if (map.sourceList.getCount() > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / graph->maxLevels)
+		return nullptr;
+
 	return graph;
 }
 
 
 struct GroupingSetsStream::Partials
 {
-	Partials(MemoryPool& pool, const Graph& graph)
-		: buffers(pool)
+	Partials(MemoryPool& pool, const Graph& plan, unsigned keys)
+		: graph(plan), buffers(pool)
 	{
-		buffers.resize(graph.steps.getCount(), nullptr);
+		if (graph.buffers)
+			buffers.resize(keys + 1, nullptr);
 		if (graph.map.sourceList.hasData())
-			states = FB_NEW_POOL(pool) AggregateState[graph.map.sourceList.getCount()];
+			states = FB_NEW_POOL(pool) AggregateState[graph.maxLevels * graph.map.sourceList.getCount()];
 	}
 
 	~Partials()
 	{
+		while (level < end)
+			closeLevel();
 		for (auto buffer : buffers)
 			delete buffer;
 		delete[] states;
 	}
 
-	Array<RecordBuffer*> buffers;
+	AggregateState& state(unsigned index, unsigned slot) const
+	{
+		return states[(index - first) * graph.map.sourceList.getCount() + slot];
+	}
+
+	// Only reopen the levels that closed on the preceding key change.
+	void openLevels()
+	{
+		while (level > first)
+		{
+			--level;
+			for (unsigned i = 0; i < graph.map.sourceList.getCount(); ++i)
+			{
+				const auto agg = nodeAs<AggNode>(graph.map.sourceList[i]);
+				const bool initialized = state(level, i).init(*agg);
+				fb_assert(initialized);
+			}
+		}
+	}
+
+	void closeLevel()
+	{
+		for (unsigned i = 0; i < graph.map.sourceList.getCount(); ++i)
+			state(level, i).finish();
+		++level;
+	}
+
+	const Graph& graph;
+	Array<RecordBuffer*> buffers;	// indexed by the number of keys, not by set
 	RecordBuffer* source = nullptr;
-	RecordBuffer* target = nullptr;
 	AggregateState* states = nullptr;
 	FB_UINT64 position = 0;
+	unsigned first = 0;
+	unsigned end = 0;
+	unsigned level = 0;		// first active step in [first, end)
+	unsigned common = 0;
 	USHORT emitted = 0;
+	bool pending = false;
 };
 
 
@@ -231,7 +302,7 @@ GroupingSetsStream::GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, St
 	  m_grouping(*grouping),
 	  m_graph(graph)
 {
-	if (graph)
+	if (graph && graph->buffers)
 	{
 		// Null bitmap, fixed-size partial states, then the original key values.
 		auto format = Format::newFormat(csb->csb_pool, grouping->keys.getCount());
@@ -275,7 +346,7 @@ void GroupingSetsStream::internalOpen(thread_db* tdbb) const
 	MemoryPool& pool = *tdbb->getDefaultPool();
 	impure->group = FB_NEW_POOL(pool) NestValueArray(pool);
 	if (m_graph)
-		impure->partials = FB_NEW_POOL(pool) Partials(pool, *m_graph);
+		impure->partials = FB_NEW_POOL(pool) Partials(pool, *m_graph, m_grouping.keys.getCount());
 }
 
 void GroupingSetsStream::close(thread_db* tdbb) const
@@ -292,38 +363,61 @@ void GroupingSetsStream::close(thread_db* tdbb) const
 	BaseAggWinStream::close(tdbb);
 }
 
-void GroupingSetsStream::startSet(thread_db* tdbb, Request* request, Impure* impure,
-	unsigned occurrence) const
+void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* impure) const
 {
 	auto& group = *impure->group;
 	group.clear();
-	for (unsigned i = 0; i < m_grouping.keys.getCount(); ++i)
-	{
-		if (m_grouping.contains(occurrence, i))
-		{
-			impure->positions[i] = static_cast<UCHAR>(group.getCount());
-			impure->keyIds[group.getCount()] = static_cast<UCHAR>(i);
-			group.add(m_grouping.keys[i]);
-		}
-	}
-
+	const auto first = impure->nextSet++;
 	const auto partials = impure->partials;
 	if (partials)
 	{
-		const auto index = impure->nextSet - 1;
-		const auto& step = m_graph->steps[index];
+		const auto& steps = m_graph->steps;
+		const auto& head = steps[first];
+		fb_assert(!head.chained);
+		while (impure->nextSet < steps.getCount() && steps[impure->nextSet].chained)
+			++impure->nextSet;
+
+		partials->first = first;
+		partials->level = partials->end = impure->nextSet;
 		partials->position = 0;
-		partials->source = step.parent == MAX_USHORT ? nullptr : partials->buffers[step.parent];
-		partials->target = nullptr;
-		if (step.save)
+		partials->common = 0;
+		partials->source = head.parent == MAX_USHORT ? nullptr :
+			partials->buffers[steps[head.parent].length];
+		fb_assert(head.parent == MAX_USHORT || partials->source);
+
+		for (unsigned i = first; i < partials->end; ++i)
 		{
-			auto& pool = *tdbb->getDefaultPool();
-			partials->target = partials->buffers[index] = FB_NEW_POOL(pool) RecordBuffer(pool, m_partialFormat);
+			if (steps[i].save)
+			{
+				auto& buffer = partials->buffers[steps[i].length];
+				fb_assert(!buffer);
+				auto& pool = *tdbb->getDefaultPool();
+				buffer = FB_NEW_POOL(pool) RecordBuffer(pool, m_partialFormat);
+			}
+		}
+	}
+
+	// Extend the shortest prefix by each difference. Build the permutation
+	// only for the current sort, keeping the compiled plan linear in set count.
+	const unsigned keys = m_grouping.keys.getCount();
+	memset(impure->positions, MAX_UCHAR, keys);
+	for (unsigned i = impure->nextSet; i > first; )
+	{
+		--i;
+		const auto occurrence = m_graph ? m_graph->steps[i].occurrence : i;
+		for (unsigned k = 0; k < keys; ++k)
+		{
+			if (impure->positions[k] == MAX_UCHAR && m_grouping.contains(occurrence, k))
+			{
+				impure->positions[k] = static_cast<UCHAR>(group.getCount());
+				impure->keyIds[group.getCount()] = static_cast<UCHAR>(k);
+				group.add(m_grouping.keys[k]);
+			}
 		}
 	}
 
 	// Only roots rewind the original input. Descendants read partial states.
-	const bool rewind = impure->nextSet > 1 && (!partials || !partials->source);
+	const bool rewind = first && (!partials || !partials->source);
 	if (rewind)
 		m_next->locate(tdbb, 0);
 
@@ -438,12 +532,12 @@ void GroupingSetsStream::groupRecord(thread_db* tdbb, Request* request, bool /*f
 	}
 }
 
-void GroupingSetsStream::saveGroup(thread_db* tdbb, Impure* impure) const
+void GroupingSetsStream::saveGroup(thread_db* tdbb, Impure* impure, RecordBuffer* target) const
 {
 	const auto partials = impure->partials;
-	auto row = partials->target->getTempRecord();
+	auto row = target->getTempRecord();
 	row->nullify();
-	for (unsigned i = 0; i < impure->group->getCount(); ++i)
+	for (unsigned i = 0; i < m_graph->steps[partials->level].length; ++i)
 	{
 		auto& from = impure->groupValues[i].vlu_desc;
 		if (from.dsc_address)
@@ -458,24 +552,40 @@ void GroupingSetsStream::saveGroup(thread_db* tdbb, Impure* impure) const
 
 	const auto data = row->getData() + FLAG_BYTES(m_partialFormat->fmt_count);
 	for (unsigned i = 0; i < m_graph->map.sourceList.getCount(); ++i)
-		partials->states[i].storePartial(data + i * sizeof(AggregateState::Partial));
+		partials->state(partials->level, i).storePartial(data + i * sizeof(AggregateState::Partial));
 
-	partials->target->store(tdbb, row);
+	target->store(tdbb, row);
 }
 
 void GroupingSetsStream::emitGroup(thread_db* tdbb, Impure* impure, Record* record) const
 {
-	const auto partials = impure->partials;
-	const auto& step = m_graph->steps[impure->nextSet - 1];
-	if (!partials->emitted && partials->target)
-		saveGroup(tdbb, impure);
+	auto& partials = *impure->partials;
+	const auto& step = m_graph->steps[partials.level];
+	const unsigned aggregates = m_graph->map.sourceList.getCount();
 
-	const bool last = ++partials->emitted == step.copies;
+	// Transfer each complete group once, before finalization, HAVING or
+	// emission of duplicate occurrences. Side chains read the same state.
+	if (!partials.emitted)
+	{
+		if (partials.level + 1 < partials.end)
+		{
+			for (unsigned i = 0; i < aggregates; ++i)
+			{
+				auto& target = partials.state(partials.level + 1, i);
+				if (!target.merge(tdbb, partials.state(partials.level, i)))
+					fatal_exception::raise("Incompatible aggregate states in GROUPING SETS");
+			}
+		}
+
+		if (step.save)
+			saveGroup(tdbb, impure, partials.buffers[step.length]);
+	}
+
 	impure_value temp = {};
-	for (unsigned i = 0; i < m_graph->map.sourceList.getCount(); ++i)
+	for (unsigned i = 0; i < aggregates; ++i)
 	{
 		const auto id = nodeAs<FieldNode>(m_graph->map.targetList[i])->fieldId;
-		if (auto value = partials->states[i].result(temp))
+		if (auto value = partials.state(partials.level, i).result(temp))
 		{
 			auto to = m_format->fmt_desc[id];
 			to.dsc_address = record->getData() + (IPTR) to.dsc_address;
@@ -484,13 +594,15 @@ void GroupingSetsStream::emitGroup(thread_db* tdbb, Impure* impure, Record* reco
 		}
 		else
 			record->setNull(id);
-
-		if (last)
-			partials->states[i].finish();
 	}
 
-	if (last)
-		partials->emitted = 0;
+	if (++partials.emitted == step.copies)
+	{
+		partials.emitted = 0;
+		partials.closeLevel();
+		partials.pending = partials.level < partials.end &&
+			(impure->state == STATE_EOF || m_graph->steps[partials.level].length > partials.common);
+	}
 }
 
 bool GroupingSetsStream::internalGetRecord(thread_db* tdbb) const
@@ -504,18 +616,17 @@ bool GroupingSetsStream::internalGetRecord(thread_db* tdbb) const
 	const unsigned count = m_graph ? m_graph->steps.getCount() : m_grouping.setCount;
 	while (impure->irsb_flags & irsb_open)
 	{
-		const bool repeat = partials && partials->emitted;
-		if (!repeat && impure->state == STATE_EOF)
+		if (impure->state == STATE_EOF && !(partials && partials->pending))
 		{
 			delete impure->sort;
 			impure->sort = nullptr;
 			if (partials && partials->source)
 			{
-				const auto& previous = m_graph->steps[impure->nextSet - 1];
-				if (previous.lastChild)
+				const auto& head = m_graph->steps[partials->first];
+				if (head.lastChild)
 				{
 					delete partials->source;
-					partials->buffers[previous.parent] = nullptr;
+					partials->buffers[m_graph->steps[head.parent].length] = nullptr;
 				}
 				partials->source = nullptr;
 			}
@@ -524,37 +635,33 @@ bool GroupingSetsStream::internalGetRecord(thread_db* tdbb) const
 				return false;
 
 			JRD_reschedule(tdbb);
-			const auto index = impure->nextSet++;
-			startSet(tdbb, request, impure, m_graph ? m_graph->steps[index].occurrence : index);
+			startChain(tdbb, request, impure);
 		}
 
 		rpb.rpb_record->reset();
-		if (partials && !repeat)
-		{
-			for (unsigned i = 0; i < m_graph->map.sourceList.getCount(); ++i)
-			{
-				const bool initialized = partials->states[i].init(*nodeAs<AggNode>(m_graph->map.sourceList[i]));
-				fb_assert(initialized);
-			}
-		}
-
-		const bool found = repeat || evaluateGroup(tdbb, impure->group, impure->group->isEmpty());
-		if (!found)
-		{
-			if (partials)
-			{
-				for (unsigned i = 0; i < m_graph->map.sourceList.getCount(); ++i)
-					partials->states[i].finish();
-			}
-			continue;
-		}
-
 		unsigned occurrence = impure->nextSet - 1;
 		if (partials)
 		{
+			if (!partials->pending)
+			{
+				partials->openLevels();
+				if (!evaluateGroup(tdbb, impure->group, false, &partials->common))
+				{
+					// Only () produces a result on an empty input.
+					while (partials->level < partials->end && m_graph->steps[partials->level].length)
+						partials->closeLevel();
+					if (partials->level == partials->end)
+						continue;
+				}
+				partials->pending = true;
+			}
+
+			occurrence = m_graph->steps[partials->level].occurrence;
 			emitGroup(tdbb, impure, rpb.rpb_record);
-			occurrence = m_graph->steps[occurrence].occurrence;
 		}
+		else if (!evaluateGroup(tdbb, impure->group, impure->group->isEmpty()))
+			continue;
+
 		GroupingOutput::emit(tdbb, rpb.rpb_record, m_grouping, occurrence,
 			impure->groupValues, impure->positions);
 		rpb.rpb_number.setValid(true);
@@ -576,8 +683,9 @@ void GroupingSetsStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 	auto& line = planEntry.lines.add().text;
 	if (m_graph)
 	{
-		line.printf("Aggregate (grouping sets: %u, shared states, unique sets: %u, input sets: %u%s)",
-			unsigned(m_grouping.setCount), unsigned(m_graph->steps.getCount()), m_graph->roots,
+		line.printf("Aggregate (grouping sets: %u, shared states, unique sets: %u, chains: %u, "
+			"buffers: %u, input sets: %u%s)", unsigned(m_grouping.setCount),
+			unsigned(m_graph->steps.getCount()), m_graph->chains, m_graph->buffers, m_graph->roots,
 			m_graph->subqueries ? ", subquery arguments" : "");
 	}
 	else

@@ -1051,7 +1051,8 @@ namespace Jrd
 			return evaluateGroup(tdbb, m_group, m_oneRowWhenEmpty);
 		}
 
-		bool evaluateGroup(thread_db* tdbb, const NestValueArray* group, bool oneRowWhenEmpty) const;
+		bool evaluateGroup(thread_db* tdbb, const NestValueArray* group, bool oneRowWhenEmpty,
+			unsigned* commonPrefix = nullptr) const;
 
 		bool fetchRecord(thread_db* tdbb, Request* /*request*/) const
 		{
@@ -1075,20 +1076,17 @@ namespace Jrd
 		template <typename AdjustFunctor>
 		void cacheValues(thread_db* tdbb, Request* request,
 			const NestValueArray* group, impure_value* values,
-			AdjustFunctor adjustFunctor) const
+			AdjustFunctor adjustFunctor, unsigned start = 0) const
 		{
 			if (!group)
 				return;
 
-			for (const NestConst<ValueExprNode>* ptrValue = group->begin(), *endValue = group->end();
-				 ptrValue != endValue;
-				 ++ptrValue)
+			for (unsigned index = start; index < group->getCount(); ++index)
 			{
-				const unsigned index = ptrValue - group->begin();
 				impure_value* target = &values[index];
 				dsc temp;
 				const auto desc = static_cast<const ThisType*>(this)->getGroupValue(
-					tdbb, request, *ptrValue, index, temp);
+					tdbb, request, (*group)[index], index, temp);
 
 				if (!desc)
 					target->vlu_desc.dsc_address = nullptr;
@@ -1101,7 +1099,8 @@ namespace Jrd
 		}
 
 		int lookForChange(thread_db* tdbb, Request* request,
-			const NestValueArray* group, const SortNode* sort, impure_value* values) const;
+			const NestValueArray* group, const SortNode* sort, impure_value* values,
+			unsigned* commonPrefix = nullptr) const;
 
 	private:
 		bool getNextRecord(thread_db* tdbb, Request* request) const;
@@ -1155,8 +1154,10 @@ namespace Jrd
 			USHORT occurrence;
 			USHORT copies;
 			USHORT parent;		// earlier step or MAX_USHORT for the input buffer
-			bool save;
-			bool lastChild;
+			UCHAR length;		// prefix length in the current chain
+			bool chained : 1;	// merge the preceding level without a sort
+			bool save : 1;		// a different chain needs this level
+			bool lastChild : 1;
 		};
 
 		struct Graph
@@ -1168,6 +1169,9 @@ namespace Jrd
 			Firebird::Array<Step> steps;
 			const MapNode& map;
 			unsigned roots = 0;
+			unsigned chains = 0;
+			unsigned maxLevels = 0;
+			unsigned buffers = 0;
 			bool subqueries = false;
 		};
 
@@ -1202,9 +1206,9 @@ namespace Jrd
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
 
 	private:
-		void startSet(thread_db* tdbb, Request* request, Impure* impure, unsigned occurrence) const;
+		void startChain(thread_db* tdbb, Request* request, Impure* impure) const;
 		bool readInput(thread_db* tdbb, Impure* impure, FB_UINT64 position) const;
-		void saveGroup(thread_db* tdbb, Impure* impure) const;
+		void saveGroup(thread_db* tdbb, Impure* impure, RecordBuffer* target) const;
 		void emitGroup(thread_db* tdbb, Impure* impure, Record* record) const;
 
 		const GroupingSetsDesc& m_grouping;
