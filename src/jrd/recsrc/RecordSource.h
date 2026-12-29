@@ -1235,7 +1235,9 @@ namespace Jrd
 			{}
 
 			void considerIndexes(const index_desc* indexes, unsigned count, StreamType stream);
-			void useIndex(const index_desc& index);
+			unsigned chainEnd(unsigned first) const;
+			void setOrder(SortNode& order, UCHAR* ends, unsigned first) const;
+			void useIndex(const index_desc& index, unsigned first = 0);
 			Estimate estimate(double rows, bool firstRows) const;
 
 			Firebird::Array<Step> steps;
@@ -1250,7 +1252,7 @@ namespace Jrd
 			bool unique = false;
 			bool completeStats = false;
 			bool cube = false;
-			bool ordered = false;
+			unsigned orderedRoot = MAX_USHORT;	// step whose input is in index order
 			unsigned roots = 0;
 			unsigned chains = 0;
 			unsigned maxLevels = 0;

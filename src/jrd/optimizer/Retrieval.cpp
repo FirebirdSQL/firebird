@@ -426,7 +426,7 @@ IndexTableScan* Retrieval::getNavigation()
 	scratch->index->idx_runtime_flags |= idx_navigate;
 
 	if (const auto graph = optimizer->getGroupingGraph())
-		graph->useIndex(*scratch->index);
+		graph->useIndex(*scratch->index, navigationRoot);
 
 	const auto indexNode = makeIndexScanNode(scratch);
 
@@ -446,7 +446,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 	HalfStaticArray<InversionCandidate*, OPT_STATIC_ITEMS> tempCandidates;
 	InversionCandidate* bestCandidate = nullptr;
 
-	for (auto& indexScratch : indexScratches)
+	const auto matchesOrder = [&](const IndexScratch& indexScratch, SortNode* order)
 	{
 		auto idx = indexScratch.index;
 
@@ -455,23 +455,15 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 		// sort--note that in the case where the first field is unique, this
 		// could be optimized, since the sort will be performed correctly by
 		// navigating on a unique index on the first field--deej
-		if (sort->expressions.getCount() > idx->idx_count)
-			continue;
-
-		// if the user-specified access plan for this request didn't
-		// mention this index, forget it
-		if ((idx->idx_runtime_flags & idx_plan_dont_use) &&
-			!(idx->idx_runtime_flags & idx_plan_navigate))
-		{
-			continue;
-		}
+		if (order->expressions.getCount() > idx->idx_count)
+			return false;
 
 		// only a single-column ORDER BY clause can be mapped to
 		// an expression index
 		if (idx->idx_flags & idx_expression)
 		{
-			if (sort->expressions.getCount() != 1)
-				continue;
+			if (order->expressions.getCount() != 1)
+				return false;
 		}
 
 		// check to see if the fields in the sort match the fields in the index
@@ -490,35 +482,34 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			}
 		}
 
-		bool usableIndex = true;
 		const index_desc::idx_repeat* idx_tail = idx->idx_rpt;
 		const index_desc::idx_repeat* const idx_end = idx_tail + idx->idx_count;
-		NestConst<ValueExprNode>* ptr = sort->expressions.begin();
-		const SortDirection* direction = sort->direction.begin();
-		const NullsPlacement* nullOrder = sort->nullOrder.begin();
+		NestConst<ValueExprNode>* ptr = order->expressions.begin();
+		const SortDirection* direction = order->direction.begin();
+		const NullsPlacement* nullOrder = order->nullOrder.begin();
 
 		unsigned groupStart = 0;
 		std::bitset<MAX_SORT_ITEMS> matchedKeys;
 
-		for (const NestConst<ValueExprNode>* const end = sort->expressions.end();
+		for (const NestConst<ValueExprNode>* const end = order->expressions.end();
 			 ptr != end;
 			 ++ptr, ++direction, ++nullOrder, ++idx_tail)
 		{
 			ValueExprNode* orgNode = *ptr;
-			if (sort->groupingEnds && !(idx->idx_flags & idx_expression))
+			if (order->groupingEnds && !(idx->idx_flags & idx_expression))
 			{
 				// A rollup requires each prefix to stay contiguous. Segments within
 				// a single step can be permuted without changing any boundary.
-				const auto pos = ptr - sort->expressions.begin();
-				if (!pos || sort->groupingEnds[pos - 1] == pos)
+				const auto pos = ptr - order->expressions.begin();
+				if (!pos || order->groupingEnds[pos - 1] == pos)
 					groupStart = pos;
 
 				orgNode = nullptr;
 				while (idx_tail < idx_end)
 				{
-					for (unsigned i = groupStart; i < sort->groupingEnds[pos]; ++i)
+					for (unsigned i = groupStart; i < order->groupingEnds[pos]; ++i)
 					{
-						const auto field = nodeAs<FieldNode>(sort->expressions[i]);
+						const auto field = nodeAs<FieldNode>(order->expressions[i]);
 						if (!matchedKeys[i] && field && field->fieldStream == stream &&
 							field->fieldId == idx_tail->idx_field)
 						{
@@ -534,10 +525,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 				}
 
 				if (!orgNode)
-				{
-					usableIndex = false;
-					break;
-				}
+					return false;
 			}
 
 			FieldNode* fieldNode;
@@ -549,7 +537,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			nodes.add(orgNode);
 
 			for (auto iter = optimizer->getConjuncts(outerFlag, innerFlag);
-				!sort->groupingEnds && iter.hasData(); ++iter)
+				!order->groupingEnds && iter.hasData(); ++iter)
 			{
 				const auto cmpNode = nodeAs<ComparativeBoolNode>(*iter);
 
@@ -621,7 +609,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 						// ASF: We currently can't use non-unique index for GROUP BY and DISTINCT with
 						// multi-level and insensitive collation. In NAV, keys are verified with memcmp
 						// but there we don't know length of each level.
-						if (sort->unique && (tt->getFlags() & TEXTTYPE_SEPARATE_UNIQUE))
+						if (order->unique && (tt->getFlags() & TEXTTYPE_SEPARATE_UNIQUE))
 							continue;
 					}
 				}
@@ -631,14 +619,50 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			}
 
 			if (!nodeMatched)
-			{
-				usableIndex = false;
-				break;
-			}
+				return false;
 		}
 
-		if (!usableIndex)
+		return true;
+	};
+
+	const auto graph = optimizer->getGroupingGraph();
+	for (auto& indexScratch : indexScratches)
+	{
+		auto idx = indexScratch.index;
+
+		// if the user-specified access plan for this request didn't
+		// mention this index, forget it
+		if ((idx->idx_runtime_flags & idx_plan_dont_use) &&
+			!(idx->idx_runtime_flags & idx_plan_navigate))
+		{
 			continue;
+		}
+
+		unsigned root = 0;
+		if (!matchesOrder(indexScratch, sort))
+		{
+			// A forced index may match a later independent chain. Its input
+			// buffer replays rows in scan order, unlike a partial-state buffer.
+			if (!(idx->idx_runtime_flags & idx_plan_navigate) || !graph || graph->cube || graph->roots < 2)
+				continue;
+
+			SortNode other(getPool());
+			UCHAR ends[MAX_SORT_ITEMS];
+			for (++root; root < graph->steps.getCount(); ++root)
+			{
+				const auto& step = graph->steps[root];
+				if (step.parent != MAX_USHORT || !step.length || step.length > idx->idx_count)
+					continue;
+
+				graph->setOrder(other, ends, root);
+				if (matchesOrder(indexScratch, &other))
+					break;
+			}
+			if (root == graph->steps.getCount())
+				continue;
+		}
+
+		bool usableIndex = true;
 
 		// Lookup the inversion candidate matching our navigational index
 
@@ -704,6 +728,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			betterInversion(candidate, bestCandidate, false))
 		{
 			bestCandidate = candidate;
+			navigationRoot = root;
 		}
 	}
 

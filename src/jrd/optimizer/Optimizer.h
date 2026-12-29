@@ -839,6 +839,7 @@ private:
 	InversionCandidateList inversionCandidates;
 	Firebird::AutoPtr<InversionCandidate> finalCandidate;
 	Firebird::AutoPtr<InversionCandidate> navigationCandidate;
+	unsigned navigationRoot = 0;
 };
 
 

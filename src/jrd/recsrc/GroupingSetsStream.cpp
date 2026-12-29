@@ -77,6 +77,19 @@ void GroupingOutput::emit(thread_db* tdbb, Record* record, const GroupingSetsDes
 
 namespace
 {
+	bool hasNavigationPlan(CompilerScratch* csb, const RseNode* input)
+	{
+		if (!input || input->rse_relations.getCount() != 1)
+			return false;
+
+		const auto relation = nodeAs<RelationSourceNode>(input->rse_relations[0]);
+		if (!relation)
+			return false;
+
+		const auto plan = csb->csb_rpt[relation->getStream()].csb_plan;
+		return plan && plan->accessType && plan->accessType->type == PlanNode::AccessType::TYPE_NAVIGATIONAL;
+	}
+
 	// Adding or subtracting an exact numeric literal preserves distinctness
 	// for an exact result. Use the field only for statistics, never for order
 	// or evaluation. In particular, keep the original overflow checks.
@@ -108,6 +121,10 @@ namespace
 void GroupingSetsStream::Graph::considerIndexes(const index_desc* indexes, unsigned count,
 	StreamType stream)
 {
+	// Buffered roots can use navigation but never pre-aggregate the input.
+	if (!format)
+		return;
+
 	indexedGroups = combinedBase = 0;
 	unique = completeStats = false;
 
@@ -231,8 +248,10 @@ namespace
 // A complete cube is closed under permutation. Map the entire schedule to
 // the selected index, including the multiplicity of each SQL occurrence.
 // Sparse families instead require the original chain's prefix boundaries.
-void GroupingSetsStream::Graph::useIndex(const index_desc& index)
+void GroupingSetsStream::Graph::useIndex(const index_desc& index, unsigned first)
 {
+	fb_assert(first < steps.getCount() && steps[first].parent == MAX_USHORT);
+	orderedRoot = first;
 	if (!cube)
 		return;
 
@@ -256,7 +275,8 @@ void GroupingSetsStream::Graph::useIndex(const index_desc& index)
 	UCHAR positions[MAX_SORT_ITEMS];
 	unsigned mapping[MAX_SORT_ITEMS] = {};
 	bool identity = true;
-	visitChainKeys(grouping, this, 0, keys + 1, positions,
+	fb_assert(!first);
+	visitChainKeys(grouping, this, 0, chainEnd(0), positions,
 		[&](unsigned key, unsigned pos, unsigned)
 		{
 			mapping[key] = order[pos];
@@ -503,7 +523,8 @@ GroupingSetsStream::Graph* GroupingSetsStream::makeGraph(thread_db* tdbb,
 		}
 	}
 
-	if (roots == grouping.setCount)
+	// Even disjoint sets can use an explicitly requested index for one root.
+	if (roots == grouping.setCount && !hasNavigationPlan(csb, input))
 		return nullptr;
 
 	graph->cube = cube.hasData();
@@ -642,39 +663,36 @@ namespace
 		format->fmt_length += map.sourceList.getCount() * sizeof(AggregateState::Partial);
 		return format;
 	}
+}
 
-	SortNode* makeOrder(MemoryPool& pool, GroupingSetsStream::Graph& graph)
-	{
-		const auto& grouping = graph.grouping;
-		const unsigned keys = grouping.keys.getCount();
-		for (const auto& key : grouping.keys)
+unsigned GroupingSetsStream::Graph::chainEnd(unsigned first) const
+{
+	unsigned end = first + 1;
+	while (end < steps.getCount() && steps[end].chained)
+		++end;
+	return end;
+}
+
+// Only raw input roots can use the relation's order. Each boundary must
+// stay contiguous, except in a complete cube where useIndex remaps all masks.
+void GroupingSetsStream::Graph::setOrder(SortNode& order, UCHAR* ends, unsigned first) const
+{
+	fb_assert(steps[first].parent == MAX_USHORT && steps[first].length);
+	order.unique = true;
+	order.groupingEnds = ends;
+	order.expressions.clear();
+	order.direction.clear();
+	order.nullOrder.clear();
+
+	UCHAR positions[MAX_SORT_ITEMS];
+	visitChainKeys(grouping, this, first, chainEnd(first), positions,
+		[&](unsigned key, unsigned pos, unsigned step)
 		{
-			if (!nodeIs<FieldNode>(key))
-				return nullptr;
-		}
-
-		// Only the first chain can stream directly from the relation. The
-		// remaining chains still sort their parent buffers independently.
-		auto order = FB_NEW_POOL(pool) SortNode(pool);
-		order->unique = true;
-		auto ends = FB_NEW_POOL(pool) UCHAR[keys];
-		order->groupingEnds = ends;
-		unsigned end = 1;
-		while (end < graph.steps.getCount() && graph.steps[end].chained)
-			++end;
-
-		UCHAR positions[MAX_SORT_ITEMS];
-		visitChainKeys(grouping, &graph, 0, end, positions,
-			[&](unsigned key, unsigned pos, unsigned step)
-			{
-				ends[pos] = graph.cube ? static_cast<UCHAR>(keys) : graph.steps[step].length;
-				order->expressions.add(grouping.keys[key]);
-				order->direction.add(ORDER_ANY);
-				order->nullOrder.add(NULLS_DEFAULT);
-			});
-
-		return order;
-	}
+			ends[pos] = cube ? steps[first].length : steps[step].length;
+			order.expressions.add(grouping.keys[key]);
+			order.direction.add(ORDER_ANY);
+			order.nullOrder.add(NULLS_DEFAULT);
+		});
 }
 
 GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt, StreamType stream,
@@ -684,13 +702,13 @@ GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt,
 	auto& pool = csb->csb_pool;
 	auto graph = makeGraph(tdbb, csb, *grouping, *map, rse);
 	auto& keys = grouping->keys;
-	Graph* statistics = nullptr;
-	SortNode* order = nullptr;
+	Graph* inputGraph = nullptr;
+	const bool canOptimize = graph && !csb->csb_resources->functions.hasData() &&
+		!csb->csb_resources->procedures.hasData();
 
-	// Only a single full-key root can replace the rewindable input.
-	if (graph && graph->sharePartials && graph->roots == 1 &&
-		graph->steps.front().length == keys.getCount() &&
-		!csb->csb_resources->functions.hasData() && !csb->csb_resources->procedures.hasData())
+	// Hash reduction is safe only when every other chain reads partials.
+	if (canOptimize && graph->sharePartials && graph->roots == 1 &&
+		graph->steps.front().length == keys.getCount())
 	{
 		bool hashable = true;
 		graph->format = makePartialFormat(pool, keys.getCount(), *map,
@@ -709,24 +727,30 @@ GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt,
 				tdbb->getDatabase()->dbb_config->getTempCacheLimit());
 			graph->hashCapacity = HashAggregateStream::getCapacity(graph->hashBudget, keyLength, aggregates);
 		}
+	}
 
-		// Expression keys can use statistics even when no index can
-		// provide the order. Uniqueness applies only to a single input.
-		if (!rse->rse_sorted && !rse->rse_projection && !rse->rse_aggregate &&
-			!rse->rse_first && !rse->rse_skip && rse->rse_relations.getCount() == 1 &&
-			nodeIs<RelationSourceNode>(rse->rse_relations[0]))
+	// For buffered input, avoiding one sort does not necessarily pay for
+	// a full index walk. Offer it for explicit navigation or early output.
+	if (canOptimize && (graph->format || opt->favorFirstRows() || hasNavigationPlan(csb, rse)) &&
+		!rse->rse_sorted && !rse->rse_projection && !rse->rse_aggregate &&
+		!rse->rse_first && !rse->rse_skip && rse->rse_relations.getCount() == 1 &&
+		nodeIs<RelationSourceNode>(rse->rse_relations[0]))
+	{
+		inputGraph = graph;
+		if (graph->steps.front().length && std::all_of(keys.begin(), keys.end(),
+			[](const auto& key) { return nodeIs<FieldNode>(key); }))
 		{
-			statistics = graph;
-			order = makeOrder(pool, *graph);
-			if (order)
-				rse->rse_aggregate = order;
+			auto order = FB_NEW_POOL(pool) SortNode(pool);
+			graph->setOrder(*order, FB_NEW_POOL(pool) UCHAR[keys.getCount()], 0);
+			rse->rse_aggregate = order;
 		}
 	}
 
-	const auto next = opt->compile(rse, nullptr, statistics);
-	if (order)
+	const auto next = opt->compile(rse, nullptr, inputGraph);
+	if (inputGraph)
 	{
-		graph->ordered = rse->rse_aggregate != nullptr;
+		if (!rse->rse_aggregate)
+			graph->orderedRoot = MAX_USHORT;
 		rse->rse_aggregate = nullptr;
 	}
 	opt->generateAggregateDistincts(map);
@@ -735,14 +759,16 @@ GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt,
 	if (graph && graph->format)
 	{
 		graph->costs = graph->estimate(next->getCardinality(), opt->favorFirstRows());
-		if (!graph->ordered && graph->costs.useHash())
+		if (graph->orderedRoot == MAX_USHORT && graph->costs.useHash())
 		{
 			buffer = FB_NEW_POOL(pool) HashAggregateStream(tdbb, csb, next, graph->format,
 				keys, *map, graph->hashBudget);
 		}
 	}
 
-	if (!buffer && !(graph && graph->ordered))
+	// Later roots rewind the original rows even if one chain avoids sorting.
+	const bool direct = graph && graph->roots == 1 && graph->orderedRoot == 0;
+	if (!buffer && !direct)
 		buffer = FB_NEW_POOL(pool) BufferedStream(tdbb, csb, next, &keys);
 
 	return FB_NEW_POOL(pool) GroupingSetsStream(tdbb, csb, stream, grouping, map, next, buffer, graph);
@@ -832,8 +858,7 @@ void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* i
 		const auto& steps = m_graph->steps;
 		const auto& head = steps[first];
 		fb_assert(!head.chained);
-		while (impure->nextSet < steps.getCount() && steps[impure->nextSet].chained)
-			++impure->nextSet;
+		impure->nextSet = m_graph->chainEnd(first);
 
 		partials->first = first;
 		partials->level = partials->end = impure->nextSet;
@@ -868,7 +893,8 @@ void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* i
 		m_buffer->locate(tdbb, 0);
 
 	impure->state = STATE_GROUPING;
-	if ((!first && !m_buffer) || group.isEmpty() || (rewind && !m_buffer->getCount(tdbb)) ||
+	if ((m_graph && first == m_graph->orderedRoot) || group.isEmpty() ||
+		(rewind && !m_buffer->getCount(tdbb)) ||
 		(partials && partials->source && !partials->source->getCount()))
 		return;
 
@@ -1177,16 +1203,17 @@ void GroupingSetsStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 			m_graph->subqueryArguments ? ", subquery arguments" : "");
 
 		string details;
+		const bool ordered = m_graph->orderedRoot != MAX_USHORT;
 		const auto& costs = m_graph->costs;
 		if (costs.rows)
 		{
-			const char* strategy = m_graph->ordered ? "index" :
+			const char* strategy = ordered ? "index" :
 				costs.useHash() ? "hash and sort" : "sort";
 			const char* source = m_graph->unique ? "unique" :
 				m_graph->combinedBase ? (m_graph->completeStats ? "combined" : "combined prefix") :
 				m_graph->completeStats ? "index" : m_graph->indexedGroups ? "prefix" : "estimated";
 			details.printf("Grouping input (order: %s, estimated rows: %.0f, groups: %.0f (%s), sorts: %u",
-				strategy, costs.rows, costs.groups, source, m_graph->chains - unsigned(m_graph->ordered));
+				strategy, costs.rows, costs.groups, source, m_graph->chains - unsigned(ordered));
 			if (costs.hashCost > 0)
 			{
 				string text;
@@ -1196,6 +1223,8 @@ void GroupingSetsStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 			}
 			details += ")";
 		}
+		else if (ordered)
+			details.printf("Buffered input (order: index, sort chains: %u)", m_graph->chains - 1);
 		else
 			details.printf("Buffered input (sort chains: %u)", m_graph->chains);
 

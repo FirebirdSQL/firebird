@@ -1824,6 +1824,64 @@ BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
 	BOOST_CHECK_EQUAL(graph->estimate(100000, false).groups, 100000);
 }
 
+BOOST_AUTO_TEST_CASE(BufferedGroupingIndexOrder)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	auto& grouping = *source->groupingSets;
+	for (unsigned i = 0; i < 3; ++i)
+		grouping.keys[i] = FB_NEW_POOL(*pool) FieldNode(*pool, 1, static_cast<USHORT>(i), true);
+
+	MapNode map(*pool, 0);
+	map.sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, true, false, MAKE_const_slong(2)));
+	const auto plan = [&](const Bytes& masks)
+	{
+		grouping.setCount = static_cast<USHORT>(masks.size());
+		grouping.masks.clear();
+		grouping.masks.add(masks.data(), grouping.setCount);
+		return GroupingSetsStream::makeGraph(context, csb, grouping, map, source->getInputRse());
+	};
+
+	// CUBE with a repeated subtotal. The index permutes the masks of all
+	// chains, including independent ones that must still sort buffered rows.
+	auto graph = plan({0, 1, 2, 3, 4, 5, 6, 7, 4});
+	BOOST_REQUIRE(graph && graph->cube && !graph->sharePartials);
+	BOOST_CHECK_EQUAL(graph->roots, 3u);
+	SortNode order(*pool);
+	UCHAR ends[3];
+	graph->setOrder(order, ends, 0);
+	BOOST_REQUIRE_EQUAL(order.expressions.getCount(), 3u);
+	BOOST_CHECK_EQUAL(ends[0], 3u);
+	index_desc index = {};
+	index.idx_count = 3;
+	for (unsigned i = 0; i < 3; ++i)
+		index.idx_rpt[i].idx_field = 2 - i;
+	graph->useIndex(index);
+	BOOST_CHECK_EQUAL(graph->orderedRoot, 0u);
+	BOOST_CHECK_EQUAL(grouping.masks[graph->steps[1].occurrence], 6u);
+	BOOST_CHECK_EQUAL(grouping.masks[graph->steps[2].occurrence], 4u);
+	BOOST_CHECK_EQUAL(graph->steps[2].copies, 2u);
+
+	// GROUPING SETS ((a, b), (a), (c), ()). Only the second root can
+	// use an index on c. The first root still requires a before b.
+	graph = plan({3, 1, 4, 0});
+	BOOST_REQUIRE(graph && !graph->cube && graph->roots == 2);
+	graph->setOrder(order, ends, 0);
+	BOOST_REQUIRE_EQUAL(order.expressions.getCount(), 2u);
+	BOOST_CHECK_EQUAL(ends[0], 1u);
+	BOOST_CHECK_EQUAL(ends[1], 2u);
+	const auto other = graph->steps.getCount() - 1;
+	graph->setOrder(order, ends, other);
+	BOOST_REQUIRE_EQUAL(order.expressions.getCount(), 1u);
+	BOOST_CHECK(order.expressions[0] == grouping.keys[2]);
+	index.idx_count = 1;
+	graph->useIndex(index, other);
+	BOOST_CHECK_EQUAL(graph->orderedRoot, other);
+}
+
 BOOST_AUTO_TEST_CASE(GroupingSeparateIndexes)
 {
 	const auto blr = aggregate(rollup);
