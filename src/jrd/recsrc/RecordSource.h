@@ -993,6 +993,10 @@ namespace Jrd
 		bool moved = false;
 	};
 
+	// Length of the shared prefix, or count if all cached keys match.
+	unsigned firstChangedKey(thread_db* tdbb, unsigned count,
+		const impure_value* previous, const impure_value* current);
+
 	template <typename ThisType, typename NextType>
 	class BaseAggWinStream : public RecordStream
 	{

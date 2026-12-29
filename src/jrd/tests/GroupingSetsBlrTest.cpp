@@ -9,10 +9,12 @@
 #include "../dsql/dsql.h"
 #include "../dsql/make_proto.h"
 #include "../dsql/pass1_proto.h"
+#include "../jrd/Attachment.h"
 #include "../jrd/RecordSourceNodes.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/par_proto.h"
 #include "../jrd/recsrc/RecordSource.h"
+#include "../jrd/trace/TraceManager.h"
 #include "../yvalve/gds_proto.h"
 
 #include <limits>
@@ -152,6 +154,51 @@ struct GroupingSetsCompiler : GroupingSetsParser
 	}
 
 	ValueListNode* output = nullptr;
+};
+
+// Creating the first attachment starts a process-wide trace timer. The unit test
+// executable has no provider shutdown to stop it after the last test.
+struct TraceCleanup
+{
+	inline static bool started = false;
+
+	~TraceCleanup()
+	{
+		if (started)
+			TraceManager::shutdown();
+	}
+};
+
+BOOST_TEST_GLOBAL_FIXTURE(TraceCleanup);
+
+// MOV_compare and the arithmetic conversions use the attachment's decimal status.
+struct GroupingStateTest : GroupingSetsCompiler
+{
+	StableAttachmentPart stable{Attachment::create(context->getDatabase(), nullptr)};
+
+	GroupingStateTest()
+	{
+		TraceCleanup::started = true;
+		auto attachment = stable.getHandle();
+		attachment->setStable(&stable);
+		stable.manualLock(attachment->att_flags);
+		context->setAttachment(attachment);
+	}
+
+	~GroupingStateTest()
+	{
+		context->setAttachment(nullptr);
+		Attachment::destroy(stable.getHandle());
+	}
+
+	static SINT64 readInt64(AggregateState& state, SCHAR scale = 0)
+	{
+		const auto result = state.result();
+		BOOST_REQUIRE(result);
+		BOOST_REQUIRE_EQUAL(result->dsc_dtype, dtype_int64);
+		BOOST_CHECK_EQUAL(result->dsc_scale, scale);
+		return *reinterpret_cast<const SINT64*>(result->dsc_address);
+	}
 };
 
 int printBlr(const Bytes& blr, std::string& output)
@@ -918,6 +965,204 @@ BOOST_AUTO_TEST_CASE(InvalidIndicatorKey)
 	auto group = clause()->addElement(Type::ROLLUP, nullptr, units);
 	BOOST_CHECK_EXCEPTION(compile(projection, group), status_exception, [](const status_exception& ex)
 		{ return fb_utils::containsErrorCode(ex.value(), isc_dsql_command_err); });
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_FIXTURE_TEST_SUITE(GroupingStateSuite, GroupingStateTest)
+
+BOOST_AUTO_TEST_CASE(CompiledAggregateStates)
+{
+	// Use the SUM(4) from the BLR map, after the compiler has assigned a request slot.
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	const auto sum = nodeAs<AggNode>(source->map->sourceList[0]);
+	BOOST_REQUIRE(sum);
+	const auto offset = sum->impureOffset;
+	AggregateState detail, total;
+	BOOST_REQUIRE(total.init(*sum));
+	for (unsigned i = 0; i < 3; ++i)
+	{
+		BOOST_REQUIRE(detail.init(*sum));
+		detail.pass(context, nullptr);
+		total.pass(context, nullptr);
+		BOOST_CHECK_EQUAL(readInt64(detail), 4);
+		detail.finish();
+		BOOST_CHECK_EQUAL(readInt64(total), 4 * (i + 1));
+	}
+	total.finish();
+	BOOST_CHECK_EQUAL(sum->impureOffset, offset);
+}
+
+BOOST_AUTO_TEST_CASE(IndependentCounts)
+{
+	CountAggNode count(*pool, false, false);
+	AggregateState detail, total;
+	BOOST_REQUIRE(detail.init(count));
+	BOOST_REQUIRE(total.init(count));
+	BOOST_CHECK_EQUAL(readInt64(detail), 0);
+	total.pass(context, nullptr);
+	detail.pass(context, nullptr);
+	total.pass(context, nullptr);
+	BOOST_CHECK_EQUAL(readInt64(detail), 1);
+	BOOST_CHECK_EQUAL(readInt64(total), 2);
+	detail.finish();
+
+	// COUNT(expr) ignores NULL, unlike the argument-less COUNT(*).
+	auto arg = MAKE_const_slong(0);
+	CountAggNode countExpr(*pool, false, false, arg);
+	BOOST_REQUIRE(detail.init(countExpr));
+	detail.accumulate(context, nullptr);
+	BOOST_CHECK_EQUAL(readInt64(detail), 0);
+	detail.pass(context, nullptr);
+	total.finish();
+	BOOST_CHECK_EQUAL(readInt64(detail), 1);
+	detail.finish();
+
+	CountAggNode countNull(*pool, false, false, NullNode::instance());
+	BOOST_REQUIRE(detail.init(countNull));
+	detail.pass(context, nullptr);
+	BOOST_CHECK_EQUAL(readInt64(detail), 0);
+	detail.finish();
+}
+
+BOOST_AUTO_TEST_CASE(IndependentScaledSums)
+{
+	SLONG value = 125;
+	LiteralNode arg(*pool);
+	arg.litDesc.makeLong(-2, &value);
+	SumAggNode sum(*pool, false, false, &arg);
+	dsc desc;
+	sum.getDesc(context, nullptr, &desc);
+	BOOST_CHECK_EQUAL(desc.dsc_dtype, dtype_int64);
+
+	AggregateState detail, total;
+	BOOST_REQUIRE(total.init(sum));
+	BOOST_REQUIRE(detail.init(sum));
+	BOOST_CHECK(!detail.result());
+	detail.accumulate(context, nullptr);
+	BOOST_CHECK(!detail.result());
+	total.pass(context, nullptr);
+	detail.pass(context, nullptr);
+	value = -125;
+	detail.accumulate(context, &arg.litDesc);
+	BOOST_CHECK_EQUAL(readInt64(detail, -2), 0);
+	detail.finish();
+
+	BOOST_REQUIRE(detail.init(sum));
+	BOOST_CHECK(!detail.result());
+	value = std::numeric_limits<SLONG>::max();
+	detail.accumulate(context, &arg.litDesc);
+	total.accumulate(context, &arg.litDesc);
+	BOOST_CHECK_EQUAL(readInt64(total, -2), SINT64(value) + 125);
+	total.finish();
+	BOOST_CHECK_EQUAL(readInt64(detail, -2), value);
+	detail.finish();
+}
+
+BOOST_AUTO_TEST_CASE(IndependentWideSums)
+{
+	SINT64 value = std::numeric_limits<SINT64>::max();
+	LiteralNode arg(*pool);
+	arg.litDesc.makeInt64(-3, &value);
+	SumAggNode sum(*pool, false, false, &arg);
+	dsc desc;
+	sum.getDesc(context, nullptr, &desc);
+	AggregateState state;
+	BOOST_REQUIRE(state.init(sum));
+	state.accumulate(context, &arg.litDesc);
+	state.accumulate(context, &arg.litDesc);
+	const auto result = state.result();
+	BOOST_REQUIRE(result);
+	BOOST_REQUIRE_EQUAL(result->dsc_dtype, dtype_int128);
+	BOOST_CHECK_EQUAL(result->dsc_scale, -3);
+	const auto wide = reinterpret_cast<const Int128*>(result->dsc_address);
+	BOOST_CHECK(*wide == CInt128(value).add(CInt128(value)));
+	state.finish();
+
+	// Overflow in one level must not affect a second level or a subsequent group.
+	arg.litDesc.makeInt128(0, &MAX_Int128);
+	SumAggNode large(*pool, false, false, &arg);
+	large.getDesc(context, nullptr, &desc);
+	AggregateState other;
+	BOOST_REQUIRE(other.init(large));
+	BOOST_REQUIRE(state.init(large));
+	state.accumulate(context, &arg.litDesc);
+	CInt128 one(1);
+	arg.litDesc.makeInt128(0, &one);
+	other.accumulate(context, &arg.litDesc);
+	BOOST_CHECK_EXCEPTION(state.accumulate(context, &arg.litDesc), status_exception,
+		[](const status_exception& ex)
+		{ return fb_utils::containsErrorCode(ex.value(), isc_exception_integer_overflow); });
+	state.finish();
+	BOOST_REQUIRE(state.init(large));
+	BOOST_CHECK(!state.result());
+	BOOST_REQUIRE(other.result());
+	BOOST_CHECK(*reinterpret_cast<const Int128*>(other.result()->dsc_address) == one);
+	other.finish();
+	state.finish();
+}
+
+BOOST_AUTO_TEST_CASE(IndependentStateEligibility)
+{
+	LiteralNode arg(*pool);
+	arg.litDesc.makeShort(-2);
+	AggregateState state;
+	dsc desc;
+	SumAggNode sum(*pool, false, false, &arg);
+	BOOST_CHECK(!state.init(sum));
+	sum.getDesc(context, nullptr, &desc);
+	BOOST_REQUIRE(state.init(sum));
+	state.finish();
+	sum.sort = FB_NEW_POOL(*pool) SortNode(*pool);
+	BOOST_CHECK(!state.init(sum));
+
+	CountAggNode countDistinct(*pool, true, false, &arg);
+	CountAggNode countDialect1(*pool, false, true);
+	AvgAggNode avg(*pool, false, false, &arg);
+	BOOST_CHECK(!state.init(countDistinct));
+	BOOST_CHECK(!state.init(countDialect1));
+	BOOST_CHECK(!state.init(avg));
+
+	SumAggNode distinctSum(*pool, true, false, &arg);
+	distinctSum.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!state.init(distinctSum));
+	SumAggNode legacySum(*pool, false, true, &arg);
+	legacySum.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!state.init(legacySum));
+	arg.litDesc.makeDouble();
+	SumAggNode floating(*pool, false, false, &arg);
+	floating.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!state.init(floating));
+	arg.litDesc.makeDecimal128();
+	SumAggNode decimal(*pool, false, false, &arg);
+	decimal.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!state.init(decimal));
+}
+
+BOOST_AUTO_TEST_CASE(FirstChangedKey)
+{
+	impure_value previous[3] = {}, current[3] = {};
+	const auto prefix = [&]() { return firstChangedKey(context, 3, previous, current); };
+	BOOST_CHECK_EQUAL(firstChangedKey(context, 0, nullptr, nullptr), 0u);
+	BOOST_CHECK_EQUAL(prefix(), 3u);
+	previous[2].make_long(1);
+	BOOST_CHECK_EQUAL(prefix(), 2u);
+	current[2].make_long(2);
+	BOOST_CHECK_EQUAL(prefix(), 2u);
+	current[1].make_long(5);
+	BOOST_CHECK_EQUAL(prefix(), 1u);
+	previous[0].make_long(-1);
+	current[0].make_long(1);
+	BOOST_CHECK_EQUAL(prefix(), 0u);
+	current[0].make_long(-1);
+	previous[1].make_int64(500, -2);
+	BOOST_CHECK_EQUAL(prefix(), 2u);
+	current[2].make_long(1);
+	BOOST_CHECK_EQUAL(prefix(), 3u);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

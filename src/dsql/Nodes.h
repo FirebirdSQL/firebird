@@ -49,6 +49,7 @@ class OptimizerRetrieval;
 class RecordSource;
 class RseNode;
 class SlidingWindow;
+class StatefulAggNode;
 class TypeClause;
 class ValueExprNode;
 class SortNode;
@@ -1197,6 +1198,13 @@ public:
 	virtual unsigned getCapabilities() const = 0;
 	virtual void aggPass(thread_db* tdbb, Request* request, dsc* desc) const = 0;
 	virtual dsc* aggExecute(thread_db* tdbb, Request* request) const = 0;
+
+	// Available after pass2 when a caller can maintain several live groups
+	// without sharing this node's request slot, sort or other resources.
+	virtual const StatefulAggNode* getIndependentAgg() const
+	{
+		return nullptr;
+	}
 
 	// Inverse of aggPass, removing a value from the aggregation. Used for sliding window frames.
 	// The result must be the same as aggregating again without the removed values, except that

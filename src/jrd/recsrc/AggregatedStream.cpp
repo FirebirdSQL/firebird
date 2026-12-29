@@ -338,45 +338,50 @@ void BaseAggWinStream<ThisType, NextType>::aggFinish(thread_db* tdbb, Request* r
 }
 
 // Look for change in the values of a group/order.
+// A cached SQL NULL has no address. A freshly evaluated SQL NULL has no descriptor.
+static int compareKey(thread_db* tdbb, const dsc* value, const dsc& previous,
+	const SortNode* sort, unsigned index)
+{
+	if (!value || !previous.dsc_address)
+	{
+		if (!value && !previous.dsc_address)
+			return 0;
+
+		const int nullOrder = sort && sort->getEffectiveNullOrder(index) == NULLS_LAST ? -1 : 1;
+		return value ? nullOrder : -nullOrder;
+	}
+
+	const int order = MOV_compare(tdbb, value, &previous);
+	return sort && sort->direction[index] == ORDER_DESC ? -order : order;
+}
+
+unsigned Jrd::firstChangedKey(thread_db* tdbb, unsigned count,
+	const impure_value* previous, const impure_value* current)
+{
+	for (unsigned i = 0; i < count; ++i)
+	{
+		const auto& value = current[i].vlu_desc;
+		if (compareKey(tdbb, value.dsc_address ? &value : nullptr, previous[i].vlu_desc, nullptr, i))
+			return i;
+	}
+
+	return count;
+}
+
 template <typename ThisType, typename NextType>
 int BaseAggWinStream<ThisType, NextType>::lookForChange(thread_db* tdbb, Request* request,
 	const NestValueArray* group, const SortNode* sort, impure_value* values) const
 {
 	if (!group)
-		return false;
+		return 0;
 
-	for (const NestConst<ValueExprNode>* ptrValue = group->begin(), *endValue = group->end();
-		 ptrValue != endValue;
-		 ++ptrValue)
+	for (unsigned i = 0; i < group->getCount(); ++i)
 	{
-		int sortDirection = 1;
-		int nullsPlacement = 1;
-
-		const unsigned index = ptrValue - group->begin();
-		if (sort)
-		{
-			if (sort->direction[index] == ORDER_DESC)
-				sortDirection = -1;
-
-			if (sort->getEffectiveNullOrder(index) == NULLS_LAST)
-				nullsPlacement = -1;
-		}
-
-		impure_value* vtemp = &values[index];
 		dsc temp;
-		const auto desc = static_cast<const ThisType*>(this)->getGroupValue(
-			tdbb, request, *ptrValue, index, temp);
-		int n;
-
-		if (!desc)
-		{
-			if (vtemp->vlu_desc.dsc_address)
-				return -1 * nullsPlacement;
-		}
-		else if (!vtemp->vlu_desc.dsc_address)
-			return 1 * nullsPlacement;
-		else if ((n = MOV_compare(tdbb, desc, &vtemp->vlu_desc)) != 0)
-			return n * sortDirection;
+		const auto value = static_cast<const ThisType*>(this)->getGroupValue(
+			tdbb, request, (*group)[i], i, temp);
+		if (const int order = compareKey(tdbb, value, values[i].vlu_desc, sort, i))
+			return order;
 	}
 
 	return 0;

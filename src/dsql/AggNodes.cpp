@@ -2970,12 +2970,55 @@ AggNode* RankAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
 //--------------------
 
 
+bool AggregateState::init(const AggNode& node)
+{
+	fb_assert(!m_node);
+	m_node = node.getIndependentAgg();
+	if (!m_node)
+		return false;
+
+	m_value.vlux_count = 0;
+	m_node->initState(m_value);
+	return true;
+}
+
+void AggregateState::pass(thread_db* tdbb, Request* request)
+{
+	fb_assert(m_node);
+	// FILTER is part of the argument expression, including for COUNT(*).
+	accumulate(tdbb, m_node->arg ? EVL_expr(tdbb, request, m_node->arg) : nullptr);
+}
+
+void AggregateState::accumulate(thread_db* tdbb, const dsc* value)
+{
+	fb_assert(m_node);
+	if (value || !m_node->arg)
+		m_node->addValue(tdbb, m_value, value);
+}
+
+dsc* AggregateState::result()
+{
+	fb_assert(m_node);
+	return m_node->getResult(m_value);
+}
+
+void AggregateState::finish()
+{
+	// Fixed-size states own no external resources, even on an aborted group.
+	m_node = nullptr;
+	m_value.vlu_desc.clear();
+}
+
+
+//--------------------
+
+
 static RegisterNode<CountAggNode> regCountAggNodeLegacy({blr_agg_count});
 
 static AggNode::Register<CountAggNode> countAggInfo("COUNT", blr_agg_count2, blr_agg_count_distinct);
 
 CountAggNode::CountAggNode(MemoryPool& pool, bool aDistinct, bool aDialect1, ValueExprNode* aArg)
-	: AggNode(pool, countAggInfo, aDistinct, aDialect1, aArg)
+	: StatefulAggNode(pool, countAggInfo, aDistinct, aDialect1, aArg)
 {
 }
 
@@ -3031,22 +3074,38 @@ string CountAggNode::internalPrint(NodePrinter& printer) const
 }
 
 //// TODO: Improve count(*) in local tables.
+const StatefulAggNode* CountAggNode::getIndependentAgg() const
+{
+	return !distinct && !sort && !dialect1 ? this : nullptr;
+}
+
+void CountAggNode::initState(impure_value_ex& state) const
+{
+	state.make_int64(0);
+}
+
+void CountAggNode::addValue(thread_db* /*tdbb*/, impure_value_ex& state, const dsc* /*value*/) const
+{
+	if (dialect1)
+		++state.vlu_misc.vlu_long;
+	else
+		++state.vlu_misc.vlu_int64;
+}
+
+dsc* CountAggNode::getResult(impure_value_ex& state) const
+{
+	return state.vlu_desc.dsc_dtype ? &state.vlu_desc : nullptr;
+}
+
 void CountAggNode::aggInit(thread_db* tdbb, Request* request) const
 {
 	AggNode::aggInit(tdbb, request);
-
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-	impure->make_int64(0);
+	initState(*request->getImpure<impure_value_ex>(impureOffset));
 }
 
-void CountAggNode::aggPass(thread_db* /*tdbb*/, Request* request, dsc* /*desc*/) const
+void CountAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 {
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
-	if (dialect1)
-		++impure->vlu_misc.vlu_long;
-	else
-		++impure->vlu_misc.vlu_int64;
+	addValue(tdbb, *request->getImpure<impure_value_ex>(impureOffset), desc);
 }
 
 bool CountAggNode::supportsAggRemove(bool /*ignoreOrder*/) const
@@ -3066,12 +3125,7 @@ void CountAggNode::aggRemove(thread_db* /*tdbb*/, Request* request, dsc* /*desc*
 
 dsc* CountAggNode::aggExecute(thread_db* /*tdbb*/, Request* request) const
 {
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
-	if (!impure->vlu_desc.dsc_dtype)
-		return NULL;
-
-	return &impure->vlu_desc;
+	return getResult(*request->getImpure<impure_value_ex>(impureOffset));
 }
 
 AggNode* CountAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
@@ -3087,7 +3141,7 @@ AggNode* CountAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
 static AggNode::Register<SumAggNode> sumAggInfo("SUM", blr_agg_total, blr_agg_total_distinct);
 
 SumAggNode::SumAggNode(MemoryPool& pool, bool aDistinct, bool aDialect1, ValueExprNode* aArg)
-	: AggNode(pool, sumAggInfo, aDistinct, aDialect1, aArg)
+	: StatefulAggNode(pool, sumAggInfo, aDistinct, aDialect1, aArg)
 {
 }
 
@@ -3164,6 +3218,7 @@ void SumAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 void SumAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	arg->getDesc(tdbb, csb, desc);
+	m_exact = desc->isExact();
 
 	if (DTYPE_IS_DECFLOAT(desc->dsc_dtype))
 	{
@@ -3299,28 +3354,42 @@ string SumAggNode::internalPrint(NodePrinter& printer) const
 	return "SumAggNode";
 }
 
+const StatefulAggNode* SumAggNode::getIndependentAgg() const
+{
+	return m_exact && !distinct && !sort && !dialect1 ? this : nullptr;
+}
+
+void SumAggNode::initState(impure_value_ex& state) const
+{
+	if (dialect1)
+		state.make_long(0);
+	else
+	{
+		// The first addition promotes the accumulator when required by the argument type.
+		state.make_int64(0, nodScale);
+	}
+}
+
+void SumAggNode::addValue(thread_db* tdbb, impure_value_ex& state, const dsc* value) const
+{
+	++state.vlux_count;
+	ArithmeticNode::add(tdbb, value, &state.vlu_desc, &state, blr_add, dialect1, nodScale, nodFlags);
+}
+
+dsc* SumAggNode::getResult(impure_value_ex& state) const
+{
+	return state.vlux_count ? &state.vlu_desc : nullptr;
+}
+
 void SumAggNode::aggInit(thread_db* tdbb, Request* request) const
 {
 	AggNode::aggInit(tdbb, request);
-
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
-	if (dialect1)
-		impure->make_long(0);
-	else
-	{
-		// Initialize the result area as an int64. If the field being aggregated is approximate
-		// numeric, the first call to add will convert the descriptor to double.
-		impure->make_int64(0, nodScale);
-	}
+	initState(*request->getImpure<impure_value_ex>(impureOffset));
 }
 
 void SumAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 {
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-	++impure->vlux_count;
-
-	ArithmeticNode::add(tdbb, desc, &impure->vlu_desc, impure, blr_add, dialect1, nodScale, nodFlags);
+	addValue(tdbb, *request->getImpure<impure_value_ex>(impureOffset), desc);
 }
 
 bool SumAggNode::supportsAggRemove(bool /*ignoreOrder*/) const
@@ -3339,12 +3408,7 @@ void SumAggNode::aggRemove(thread_db* tdbb, Request* request, dsc* desc) const
 
 dsc* SumAggNode::aggExecute(thread_db* /*tdbb*/, Request* request) const
 {
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
-	if (!impure->vlux_count)
-		return NULL;
-
-	return &impure->vlu_desc;
+	return getResult(*request->getImpure<impure_value_ex>(impureOffset));
 }
 
 AggNode* SumAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/

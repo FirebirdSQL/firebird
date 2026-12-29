@@ -25,6 +25,7 @@
 
 #include "firebird/impl/blr.h"
 #include "../dsql/Nodes.h"
+#include "../jrd/val.h"
 #include "../dsql/NodePrinter.h"
 
 namespace Jrd {
@@ -353,7 +354,42 @@ private:
 	ULONG m_impureOrder = 0;
 };
 
-class CountAggNode final : public AggNode
+// A fixed-size accumulator belongs to one group in one execution. Its descriptor
+// points into its own storage, so a live state must never be copied or moved.
+class AggregateState
+{
+public:
+	AggregateState() = default;
+	AggregateState(const AggregateState&) = delete;
+	AggregateState& operator=(const AggregateState&) = delete;
+
+	bool init(const AggNode& node);
+	void pass(thread_db* tdbb, Request* request);
+	// An evaluated SQL NULL is skipped except for the argument-less COUNT(*).
+	void accumulate(thread_db* tdbb, const dsc* value);
+	dsc* result();
+	void finish();
+
+private:
+	const StatefulAggNode* m_node = nullptr;
+	impure_value_ex m_value = {};
+};
+
+// The same operations implement both the request slot and caller-owned states.
+// Only aggregates with self-contained storage can opt in.
+class StatefulAggNode : public AggNode
+{
+	friend class AggregateState;
+
+protected:
+	using AggNode::AggNode;
+
+	virtual void initState(impure_value_ex& state) const = 0;
+	virtual void addValue(thread_db* tdbb, impure_value_ex& state, const dsc* value) const = 0;
+	virtual dsc* getResult(impure_value_ex& state) const = 0;
+};
+
+class CountAggNode final : public StatefulAggNode
 {
 public:
 	explicit CountAggNode(MemoryPool& pool, bool aDistinct, bool aDialect1, ValueExprNode* aArg = NULL);
@@ -375,14 +411,19 @@ public:
 	void aggPass(thread_db* tdbb, Request* request, dsc* desc) const override;
 	dsc* aggExecute(thread_db* tdbb, Request* request) const override;
 
+	const StatefulAggNode* getIndependentAgg() const override;
 	bool supportsAggRemove(bool ignoreOrder) const override;
 	void aggRemove(thread_db* tdbb, Request* request, dsc* desc) const override;
 
 protected:
+	void initState(impure_value_ex& state) const override;
+	void addValue(thread_db* tdbb, impure_value_ex& state, const dsc* value) const override;
+	dsc* getResult(impure_value_ex& state) const override;
+
 	AggNode* dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/ override;
 };
 
-class SumAggNode final : public AggNode
+class SumAggNode final : public StatefulAggNode
 {
 public:
 	explicit SumAggNode(MemoryPool& pool, bool aDistinct, bool aDialect1, ValueExprNode* aArg = NULL);
@@ -408,11 +449,19 @@ public:
 	void aggPass(thread_db* tdbb, Request* request, dsc* desc) const override;
 	dsc* aggExecute(thread_db* tdbb, Request* request) const override;
 
+	const StatefulAggNode* getIndependentAgg() const override;
 	bool supportsAggRemove(bool ignoreOrder) const override;
 	void aggRemove(thread_db* tdbb, Request* request, dsc* desc) const override;
 
 protected:
+	void initState(impure_value_ex& state) const override;
+	void addValue(thread_db* tdbb, impure_value_ex& state, const dsc* value) const override;
+	dsc* getResult(impure_value_ex& state) const override;
+
 	AggNode* dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/ override;
+
+private:
+	bool m_exact = false;
 };
 
 class MaxMinAggNode final : public AggNode
