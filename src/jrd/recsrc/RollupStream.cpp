@@ -448,12 +448,13 @@ void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 	const bool last = ++impure->emitted == level.copies;
 	GroupingOutput::emit(tdbb, record, m_grouping, level.occurrence, impure->keys, m_plan.positions.begin());
 
+	impure_value temp = {};
 	const unsigned offset = impure->level * m_map.sourceList.getCount();
 	for (unsigned i = 0; i < m_map.sourceList.getCount(); ++i)
 	{
 		auto& state = impure->states[offset + i];
 		const auto id = nodeAs<FieldNode>(m_map.targetList[i])->fieldId;
-		if (auto value = state.result())
+		if (auto value = state.result(temp))
 		{
 			auto to = m_format->fmt_desc[id];
 			to.dsc_address = record->getData() + (IPTR) to.dsc_address;

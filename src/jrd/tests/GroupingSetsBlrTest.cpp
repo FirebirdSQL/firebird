@@ -12,6 +12,7 @@
 #include "../jrd/Attachment.h"
 #include "../jrd/RecordSourceNodes.h"
 #include "../jrd/cmp_proto.h"
+#include "../jrd/mov_proto.h"
 #include "../jrd/par_proto.h"
 #include "../jrd/recsrc/RecordSource.h"
 #include "../jrd/trace/TraceManager.h"
@@ -193,7 +194,8 @@ struct GroupingStateTest : GroupingSetsCompiler
 
 	static SINT64 readInt64(AggregateState& state, SCHAR scale = 0)
 	{
-		const auto result = state.result();
+		impure_value temp = {};
+		const auto result = state.result(temp);
 		BOOST_REQUIRE(result);
 		BOOST_REQUIRE_EQUAL(result->dsc_dtype, dtype_int64);
 		BOOST_CHECK_EQUAL(result->dsc_scale, scale);
@@ -1131,11 +1133,12 @@ BOOST_AUTO_TEST_CASE(IndependentScaledSums)
 	BOOST_CHECK_EQUAL(desc.dsc_dtype, dtype_int64);
 
 	AggregateState detail, total;
+	impure_value temp = {};
 	BOOST_REQUIRE(total.init(sum));
 	BOOST_REQUIRE(detail.init(sum));
-	BOOST_CHECK(!detail.result());
+	BOOST_CHECK(!detail.result(temp));
 	detail.accumulate(context, nullptr);
-	BOOST_CHECK(!detail.result());
+	BOOST_CHECK(!detail.result(temp));
 	total.pass(context, nullptr);
 	detail.pass(context, nullptr);
 	value = -125;
@@ -1144,7 +1147,7 @@ BOOST_AUTO_TEST_CASE(IndependentScaledSums)
 	detail.finish();
 
 	BOOST_REQUIRE(detail.init(sum));
-	BOOST_CHECK(!detail.result());
+	BOOST_CHECK(!detail.result(temp));
 	value = std::numeric_limits<SLONG>::max();
 	detail.accumulate(context, &arg.litDesc);
 	total.accumulate(context, &arg.litDesc);
@@ -1166,7 +1169,8 @@ BOOST_AUTO_TEST_CASE(IndependentWideSums)
 	BOOST_REQUIRE(state.init(sum));
 	state.accumulate(context, &arg.litDesc);
 	state.accumulate(context, &arg.litDesc);
-	const auto result = state.result();
+	impure_value temp = {};
+	const auto result = state.result(temp);
 	BOOST_REQUIRE(result);
 	BOOST_REQUIRE_EQUAL(result->dsc_dtype, dtype_int128);
 	BOOST_CHECK_EQUAL(result->dsc_scale, -3);
@@ -1190,9 +1194,9 @@ BOOST_AUTO_TEST_CASE(IndependentWideSums)
 		{ return fb_utils::containsErrorCode(ex.value(), isc_exception_integer_overflow); });
 	state.finish();
 	BOOST_REQUIRE(state.init(large));
-	BOOST_CHECK(!state.result());
-	BOOST_REQUIRE(other.result());
-	BOOST_CHECK(*reinterpret_cast<const Int128*>(other.result()->dsc_address) == one);
+	BOOST_CHECK(!state.result(temp));
+	BOOST_REQUIRE(other.result(temp));
+	BOOST_CHECK(*reinterpret_cast<const Int128*>(other.result(temp)->dsc_address) == one);
 	other.finish();
 	state.finish();
 }
@@ -1232,6 +1236,286 @@ BOOST_AUTO_TEST_CASE(IndependentStateEligibility)
 	SumAggNode decimal(*pool, false, false, &arg);
 	decimal.getDesc(context, nullptr, &desc);
 	BOOST_CHECK(!state.init(decimal));
+}
+
+BOOST_AUTO_TEST_CASE(MergePartitions)
+{
+	LiteralNode arg(*pool);
+	const auto check = [&](auto& value)
+	{
+		CountAggNode rows(*pool, false, false);
+		CountAggNode count(*pool, false, false, &arg);
+		SumAggNode sum(*pool, false, false, &arg);
+		AvgAggNode avg(*pool, false, false, &arg);
+		MaxMinAggNode minimum(*pool, MaxMinAggNode::TYPE_MIN, &arg);
+		MaxMinAggNode maximum(*pool, MaxMinAggNode::TYPE_MAX, &arg);
+		StatefulAggNode* nodes[] = {&rows, &count, &sum, &avg, &minimum, &maximum};
+
+		// NULL, 125, -411, NULL, 0, 9. Try every split between consecutive rows.
+		const SSHORT input[] = {0, 125, -411, 0, 0, 9};
+		for (auto node : nodes)
+		{
+			dsc desc;
+			node->getDesc(context, nullptr, &desc);
+			BOOST_REQUIRE(node->supportsMerge());
+			AggregateState direct;
+			BOOST_REQUIRE(direct.init(*node));
+			const auto append = [&](AggregateState& state, unsigned index)
+			{
+				value = input[index];
+				state.accumulate(context, index == 0 || index == 3 ? nullptr : &arg.litDesc);
+			};
+			for (unsigned i = 0; i < FB_NELEM(input); ++i)
+				append(direct, i);
+
+			impure_value temp = {};
+			const auto expected = direct.result(temp);
+			BOOST_REQUIRE(expected);
+			for (unsigned cuts = 0; cuts < (1u << (FB_NELEM(input) - 1)); ++cuts)
+			{
+				AggregateState total, part;
+				BOOST_REQUIRE(total.init(*node));
+				BOOST_REQUIRE(part.init(*node));
+				BOOST_REQUIRE(total.merge(context, part));
+				for (unsigned i = 0; i < FB_NELEM(input); ++i)
+				{
+					append(part, i);
+					if (i + 1 == FB_NELEM(input) || (cuts & (1u << i)))
+					{
+						BOOST_REQUIRE(total.merge(context, part));
+						part.finish();
+						BOOST_REQUIRE(part.init(*node));
+					}
+				}
+
+				BOOST_REQUIRE(total.merge(context, part));
+				impure_value output = {};
+				const auto result = total.result(output);
+				BOOST_REQUIRE(result);
+				BOOST_CHECK_EQUAL(result->dsc_dtype, desc.dsc_dtype);
+				BOOST_CHECK_EQUAL(result->dsc_scale, desc.dsc_scale);
+				BOOST_CHECK_EQUAL(MOV_compare(context, result, expected), 0);
+				part.finish();
+				total.finish();
+			}
+			direct.finish();
+		}
+	};
+
+	SSHORT small = 0;
+	SLONG integer = 0;
+	SINT64 big = 0;
+	arg.litDesc.makeShort(-2, &small);
+	check(small);
+	arg.litDesc.makeLong(-2, &integer);
+	check(integer);
+	arg.litDesc.makeInt64(-2, &big);
+	check(big);
+}
+
+BOOST_AUTO_TEST_CASE(MergeWideTotals)
+{
+	SINT64 value = MAX_SINT64;
+	LiteralNode arg(*pool);
+	arg.litDesc.makeInt64(-3, &value);
+	SumAggNode sum(*pool, false, false, &arg);
+	AvgAggNode avg(*pool, false, false, &arg);
+	dsc desc;
+	sum.getDesc(context, nullptr, &desc);
+	avg.getDesc(context, nullptr, &desc);
+	AggregateState left, right;
+	BOOST_REQUIRE(left.init(sum));
+	BOOST_REQUIRE(right.init(sum));
+	left.pass(context, nullptr);
+	right.pass(context, nullptr);
+	BOOST_REQUIRE(left.merge(context, right));
+	right.finish();
+	impure_value temp = {};
+	const auto result = left.result(temp);
+	BOOST_REQUIRE(result);
+	BOOST_CHECK_EQUAL(result->dsc_dtype, dtype_int128);
+	BOOST_CHECK_EQUAL(result->dsc_scale, -3);
+	BOOST_CHECK(*reinterpret_cast<const Int128*>(result->dsc_address) == CInt128(value).add(CInt128(value)));
+	left.finish();
+
+	// Finalizing a partial average must not lose the sum, count or remainder.
+	BOOST_REQUIRE(left.init(avg));
+	BOOST_REQUIRE(right.init(avg));
+	BOOST_REQUIRE(left.merge(context, right));
+	BOOST_CHECK(!left.result(temp));
+	right.pass(context, nullptr);
+	right.pass(context, nullptr);
+	BOOST_CHECK_EQUAL(readInt64(right, -3), MAX_SINT64);
+	value = -MAX_SINT64;
+	left.pass(context, nullptr);
+	BOOST_REQUIRE(left.merge(context, right));
+	BOOST_CHECK_EQUAL(readInt64(right, -3), MAX_SINT64);
+	BOOST_CHECK_EQUAL(readInt64(left, -3), MAX_SINT64 / 3);
+	right.finish();
+	left.pass(context, nullptr);
+	BOOST_CHECK_EQUAL(readInt64(left, -3), 0);
+	left.finish();
+}
+
+BOOST_AUTO_TEST_CASE(MergeCompatibility)
+{
+	CountAggNode count(*pool, false, false), other(*pool, false, false);
+	AggregateState target, source;
+	BOOST_CHECK(!target.merge(context, source));
+	BOOST_REQUIRE(target.init(count));
+	target.pass(context, nullptr);
+	BOOST_CHECK(!target.merge(context, target));
+	BOOST_CHECK(!target.merge(context, source));
+	BOOST_REQUIRE(source.init(other));
+	source.pass(context, nullptr);
+	BOOST_CHECK(!target.merge(context, source));
+	BOOST_CHECK_EQUAL(readInt64(target), 1);
+	source.finish();
+	target.finish();
+
+	LiteralNode arg(*pool);
+	arg.litDesc.makeInt128(0, &MAX_Int128);
+	SumAggNode sum(*pool, false, false, &arg);
+	dsc desc;
+	sum.getDesc(context, nullptr, &desc);
+	BOOST_REQUIRE(target.init(sum));
+	BOOST_REQUIRE(source.init(sum));
+	BOOST_CHECK(!sum.supportsMerge());
+	BOOST_CHECK(!target.merge(context, source));
+	target.finish();
+	source.finish();
+
+	AvgAggNode avg(*pool, false, false, &arg);
+	avg.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!avg.supportsMerge());
+	arg.litDesc.makeDouble();
+	avg.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!avg.supportsMerge());
+	MaxMinAggNode minimum(*pool, MaxMinAggNode::TYPE_MIN, &arg);
+	minimum.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!minimum.supportsMerge());
+	arg.litDesc.makeTimeTz();
+	minimum.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!minimum.supportsMerge());
+}
+
+BOOST_AUTO_TEST_CASE(MergeFixedExtrema)
+{
+	SSHORT small = -123;
+	SINT64 big = MIN_SINT64;
+	UCHAR flag = 1;
+	GDS_DATE date = 60000;
+	GDS_TIME time = 123456;
+	GDS_TIMESTAMP stamp = {date, time};
+	dsc inputs[7];
+	inputs[0].makeShort(-2, &small);
+	inputs[1].makeInt64(-4, &big);
+	inputs[2].makeInt128(-6, &MAX_Int128);
+	inputs[3].makeBoolean(&flag);
+	inputs[4].makeDate(&date);
+	inputs[5].makeTime(&time);
+	inputs[6].makeTimestamp(&stamp);
+	for (const auto& input : inputs)
+	{
+		LiteralNode arg(*pool);
+		arg.litDesc = input;
+		for (auto type : {MaxMinAggNode::TYPE_MIN, MaxMinAggNode::TYPE_MAX})
+		{
+			MaxMinAggNode node(*pool, type, &arg);
+			dsc desc;
+			node.getDesc(context, nullptr, &desc);
+			AggregateState target, source;
+			BOOST_REQUIRE(target.init(node));
+			BOOST_REQUIRE(source.init(node));
+			impure_value temp = {};
+			source.accumulate(context, nullptr);
+			BOOST_REQUIRE(target.merge(context, source));
+			BOOST_CHECK(!target.result(temp));
+			source.accumulate(context, &input);
+			BOOST_REQUIRE(target.merge(context, source));
+			const auto result = target.result(temp);
+			BOOST_REQUIRE(result);
+			BOOST_CHECK(result->dsc_address != source.result(temp)->dsc_address);
+			source.finish();
+			BOOST_CHECK_EQUAL(result->dsc_dtype, desc.dsc_dtype);
+			BOOST_CHECK_EQUAL(result->dsc_scale, desc.dsc_scale);
+			BOOST_CHECK_EQUAL(MOV_compare(context, result, &input), 0);
+			target.finish();
+		}
+	}
+}
+
+BOOST_AUTO_TEST_CASE(MergeOverflow)
+{
+	SLONG value = 1;
+	LiteralNode arg(*pool);
+	arg.litDesc.makeLong(0, &value);
+	CountAggNode count(*pool, false, false);
+	SumAggNode sum(*pool, false, false, &arg);
+	dsc desc;
+	sum.getDesc(context, nullptr, &desc);
+	const auto overflow = [](const status_exception& ex)
+	{
+		return fb_utils::containsErrorCode(ex.value(), isc_exception_integer_overflow);
+	};
+
+	// Build very large groups by doubling a partial state, without a huge input.
+	const auto fill = [&](AggregateState& total, StatefulAggNode& node, unsigned steps)
+	{
+		BOOST_REQUIRE(total.init(node));
+		for (unsigned i = 0; i < steps; ++i)
+		{
+			AggregateState copy;
+			BOOST_REQUIRE(copy.init(node));
+			BOOST_REQUIRE(copy.merge(context, total));
+			BOOST_REQUIRE(total.merge(context, copy));
+			total.pass(context, nullptr);
+			copy.finish();
+		}
+	};
+
+	AggregateState rows, one;
+	fill(rows, count, 63);
+	BOOST_REQUIRE(one.init(count));
+	one.pass(context, nullptr);
+	BOOST_CHECK_EXCEPTION((void) rows.merge(context, one), status_exception, overflow);
+	BOOST_CHECK_EQUAL(readInt64(rows), MAX_SINT64);
+	BOOST_CHECK_EQUAL(readInt64(one), 1);
+	one.finish();
+	rows.finish();
+
+	for (int sign : {1, -1})
+	{
+		AggregateState total, part;
+		value = 4 * sign;
+		fill(total, sum, 61);
+		value = sign > 0 ? 3 : -4;
+		total.pass(context, nullptr);
+		const SINT64 limit = sign > 0 ? MAX_SINT64 : MIN_SINT64;
+		BOOST_CHECK_EQUAL(readInt64(total), limit);
+
+		// The subtotal (-1) + (2 - 1) is zero, but its peak must survive
+		// the first merge and trigger overflow when appended to the limit.
+		AggregateState tail;
+		BOOST_REQUIRE(part.init(sum));
+		BOOST_REQUIRE(tail.init(sum));
+		value = -sign;
+		part.pass(context, nullptr);
+		value = 2 * sign;
+		tail.pass(context, nullptr);
+		value = -sign;
+		tail.pass(context, nullptr);
+		BOOST_REQUIRE(part.merge(context, tail));
+		tail.finish();
+		BOOST_CHECK_EQUAL(readInt64(part), 0);
+		BOOST_CHECK_EXCEPTION((void) total.merge(context, part), status_exception, overflow);
+		BOOST_CHECK_EQUAL(readInt64(total), limit);
+		total.pass(context, nullptr);
+		BOOST_REQUIRE(total.merge(context, part));
+		BOOST_CHECK_EQUAL(readInt64(total), limit - sign);
+		part.finish();
+		total.finish();
+	}
 }
 
 BOOST_AUTO_TEST_CASE(FirstChangedKey)
