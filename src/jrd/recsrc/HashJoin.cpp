@@ -424,7 +424,12 @@ bool HashJoin::internalGetRecord(thread_db* tdbb) const
 	if (!(impure->irsb_flags & irsb_open))
 		return false;
 
-	const auto inner = m_args.front().source;
+	// An empty inner stream was found by a previous call, there are no more rows
+
+	if (impure->irsb_flags & irsb_inner_empty)
+		return false;
+
+	const auto* const inner = m_args.front().source;
 
 	while (true)
 	{
@@ -469,6 +474,18 @@ bool HashJoin::internalGetRecord(thread_db* tdbb) const
 					{
 						const auto hash = computeHash(tdbb, request, m_args[i], keyBuffer);
 						impure->irsb_hash_table->put(i, hash, counter++);
+					}
+
+					// If this inner stream is empty, an inner or semi join has no rows to return.
+					// Stop here, instead of reading the remaining inner streams and then
+					// the rest of the leading stream just to find no matches.
+					// Outer and anti joins still have to return the leading records.
+
+					if (!counter && (m_joinType == INNER_JOIN || m_joinType == SEMI_JOIN))
+					{
+						impure->irsb_flags |= irsb_inner_empty;
+						invalidateRecords(request);
+						return false;
 					}
 				}
 
