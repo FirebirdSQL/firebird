@@ -272,8 +272,14 @@ private:
 		{
 			const auto [block, pos] = locate(slot);
 			const auto& entry = block->entries[pos];
-			if (entry.hash == hash && equalKeys(tdbb, row, block->keys + pos * stride))
-				return {block, pos};
+			if (entry.hash == hash)
+			{
+				// Identical key bytes (including the null bitmap) imply equality.
+				// Different bytes may still compare equal under SQL padding or collation rules.
+				const auto key = block->keys + pos * stride;
+				if (!memcmp(row.getData(), key, keyLength) || equalKeys(tdbb, row, key))
+					return {block, pos};
+			}
 			slot = entry.next;
 		}
 
