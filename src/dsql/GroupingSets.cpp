@@ -223,7 +223,7 @@ namespace
 			if (!items)
 				return;
 
-			AutoSetRestore<GroupingSpec*> binding(&dsqlScratch->activeGroupingSpec, spec);
+			AutoSetRestore<GroupingSpec*> binding(&dsqlScratch->groupingScope.spec, spec);
 			const auto resolved = PASS1_group_by_list(dsqlScratch, items, selectList);
 			for (auto& item : resolved->items)
 				set.dimensions.addUniq(addDimension(effectiveGroupingItem(item)));
@@ -501,7 +501,7 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 
 	// Match the resolved expression before remapping its children. In a
 	// subquery only expressions referencing this outer scope are candidates.
-	const auto spec = dsqlScratch->activeGroupingSpec;
+	const auto spec = dsqlScratch->groupingScope.spec;
 	if (spec && !window && node->getKind() == DmlNode::KIND_VALUE &&
 		!nodeIs<DsqlMapNode>(node) && !nodeIs<AggNode>(node) && !nodeIs<DsqlAliasNode>(node) &&
 		(currentLevel == context->ctx_scope_level ||
@@ -557,37 +557,40 @@ ExprNode* FieldRemapper::remapChildren(ExprNode* node)
 }
 
 
-ValueExprNode* DsqlCompilerScratch::makeGroupingValue(GroupingNode* node)
+ValueExprNode* GroupingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
-	// Leave disallowed calls to GroupingNode::dsqlPass for clause-specific diagnostics.
-	if (!activeGroupingSpec || scopeLevel != activeGroupingScopeLevel ||
-		inWhereClause || inGroupByClause || inAggregateFunction)
-	{
-		return nullptr;
-	}
+	const auto& scope = dsqlScratch->groupingScope;
+	const char* functionName = getDsqlFunctionName();
 
-	const char* functionName = node->getDsqlFunctionName();
+	if (dsqlScratch->inWhereClause > scope.whereDepth)
+		postGroupingValidationError(string(functionName) + " is not allowed in the WHERE clause");
+	if (dsqlScratch->inGroupByClause > scope.groupByDepth)
+		postGroupingValidationError(string(functionName) + " is not allowed in the GROUP BY clause");
+	if (dsqlScratch->inAggregateFunction > scope.aggregateDepth)
+		postGroupingValidationError(string(functionName) + " is not allowed in aggregate function arguments");
+	if (!scope.spec || dsqlScratch->scopeLevel != scope.level)
+		postGroupingValidationError(string(functionName) + " is only allowed with ROLLUP, CUBE or GROUPING SETS");
 
-	if (!node->args || node->args->items.isEmpty())
+	if (!args || args->items.isEmpty())
 		postGroupingValidationError(string(functionName) + " requires at least one argument");
 
-	const FB_SIZE_T count = node->args->items.getCount();
-	if (count > MAX_GROUPING_ARGS)
+	if (args->items.getCount() > MAX_GROUPING_ARGS)
 		postGroupingValidationError(string(functionName) + " supports at most 63 arguments");
 
 	// Resolve arguments once, with the same alias and position rules as GROUP BY.
-	AutoSetRestore<USHORT> inGroupBy(&inGroupByClause, inGroupByClause + 1);
-	const auto args = PASS1_group_by_list(this, node->args, activeGroupingSelectList);
-	for (auto& arg : args->items)
+	AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause, dsqlScratch->inGroupByClause + 1);
+	const auto resolved = PASS1_group_by_list(dsqlScratch, args, scope.selectList);
+	for (auto& arg : resolved->items)
 	{
-		const int keyId = activeGroupingSpec->findKey(this, arg);
+		const int keyId = scope.spec->findKey(dsqlScratch, arg);
 		if (keyId < 0)
 			postGroupingValidationError(string(functionName) + " argument must match a grouping expression");
 
-		arg = activeGroupingSpec->keys->items[keyId];
+		arg = scope.spec->keys->items[keyId];
 	}
 
-	return FB_NEW_POOL(getPool()) GroupingNode(getPool(), args, node->dsqlGroupingIdFunction);
+	auto& pool = dsqlScratch->getPool();
+	return FB_NEW_POOL(pool) GroupingNode(pool, resolved, dsqlGroupingIdFunction);
 }
 
 

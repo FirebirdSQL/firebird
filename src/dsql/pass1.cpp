@@ -1571,7 +1571,7 @@ void PASS1_expand_select_node(DsqlCompilerScratch* dsqlScratch, ExprNode* node, 
 // contexts and prevent it from matching the key during field remapping.
 static ValueExprNode* pass1_select_item(DsqlCompilerScratch* dsqlScratch, NestConst<ValueExprNode>& item)
 {
-	const auto spec = dsqlScratch->activeGroupingSpec;
+	const auto spec = dsqlScratch->groupingScope.spec;
 	if (spec)
 	{
 		if (const auto bound = spec->boundSelectItems.get(item))
@@ -1588,7 +1588,7 @@ static ValueExprNode* pass1_select_item(DsqlCompilerScratch* dsqlScratch, NestCo
 	}
 
 	auto value = Node::doDsqlPass(dsqlScratch, item, false);
-	if (spec && dsqlScratch->inGroupByClause)
+	if (spec && dsqlScratch->inGroupByClause > dsqlScratch->groupingScope.groupByDepth)
 		spec->boundSelectItems.put(item, value);
 
 	return value;
@@ -1688,7 +1688,7 @@ void PASS1_limit(DsqlCompilerScratch* dsqlScratch, NestConst<ValueExprNode> firs
 		descNode.makeInt64(0);
 
 	{
-		AutoSetRestore<GroupingSpec*> disableGrouping(&dsqlScratch->activeGroupingSpec, nullptr);
+		AutoSetRestore<GroupingSpec*> disableGrouping(&dsqlScratch->groupingScope.spec, nullptr);
 
 		rse->dsqlFirst = Node::doDsqlPass(dsqlScratch, firstNode, false);
 		rse->dsqlSkip = Node::doDsqlPass(dsqlScratch, skipNode, false);
@@ -1990,10 +1990,9 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	RseNode* inputRse = nodeAs<RseNode>(input);
 	fb_assert(inputRse);
 
-	AutoSetRestore<GroupingSpec*> autoGroupingSpec(&dsqlScratch->activeGroupingSpec, nullptr);
-	AutoSetRestore<ValueListNode*> autoGroupingSelectList(&dsqlScratch->activeGroupingSelectList, nullptr);
-	AutoSetRestore<USHORT> autoGroupingScopeLevel(&dsqlScratch->activeGroupingScopeLevel,
-		dsqlScratch->scopeLevel);
+	AutoSetRestore<DsqlCompilerScratch::GroupingScope> autoGroupingScope(&dsqlScratch->groupingScope,
+		{dsqlScratch->scopeLevel, dsqlScratch->inWhereClause, dsqlScratch->inGroupByClause,
+			dsqlScratch->inAggregateFunction});
 
 	// Save the original base of the context stack and process relations
 
@@ -2075,8 +2074,8 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	if (inputRse->dsqlGroup && !group)
 	{
 		auto spec = GroupingSets::bind(dsqlScratch, inputRse->dsqlGroup, selectList);
-		dsqlScratch->activeGroupingSpec = spec;
-		dsqlScratch->activeGroupingSelectList = selectList;
+		dsqlScratch->groupingScope.spec = spec;
+		dsqlScratch->groupingScope.selectList = selectList;
 		group = spec->keys;
 	}
 
@@ -2193,7 +2192,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	// Process GROUP BY clause, if any
 	if (group)
 	{
-		if (const auto spec = dsqlScratch->activeGroupingSpec)
+		if (const auto spec = dsqlScratch->groupingScope.spec)
 		{
 			aggregate->dsqlGroupingSets = spec;
 			aggregate->dsqlGroup = group;

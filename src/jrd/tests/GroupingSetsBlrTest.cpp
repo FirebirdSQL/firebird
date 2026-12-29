@@ -142,7 +142,7 @@ struct GroupingSetsCompiler : GroupingSetsParser
 		scratch->clientDialect = SQL_DIALECT_V6;
 		auto result = PASS1_rse(scratch, selectExpr(projection, group), nullptr);
 		output = result->dsqlSelectList;
-		BOOST_REQUIRE(!scratch->activeGroupingSpec);
+		BOOST_REQUIRE(!scratch->groupingScope.spec);
 		BOOST_REQUIRE_EQUAL(result->dsqlStreams->items.getCount(), 1u);
 		auto source = nodeAs<AggregateSourceNode>(result->dsqlStreams->items[0]);
 		BOOST_REQUIRE(source);
@@ -784,7 +784,7 @@ BOOST_AUTO_TEST_CASE(NullableGroupingExpression)
 		if (omit)
 			spec.sets.add(GroupingSpec::Set(*pool));
 
-		scratch->activeGroupingSpec = &spec;
+		scratch->groupingScope.spec = &spec;
 		auto ctx = FB_NEW_POOL(*pool) dsql_ctx(*pool);
 		FieldRemapper remapper(*pool, scratch, ctx, false);
 
@@ -807,7 +807,7 @@ BOOST_AUTO_TEST_CASE(BoundCastKeys)
 {
 	auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
 	GroupingSpec spec(*pool);
-	scratch->activeGroupingSpec = &spec;
+	scratch->groupingScope.spec = &spec;
 
 	// Each explicit CAST in SELECT, GROUPING and GROUP BY gets its own
 	// field object, even if its resolved type and source are identical.
@@ -847,9 +847,9 @@ BOOST_AUTO_TEST_CASE(WindowAggregateGroupingArgument)
 	scratch->inSelectList = 1;
 	GroupingSpec spec(*pool);
 	spec.keys->add(MAKE_const_slong(10));
-	scratch->activeGroupingSpec = &spec;
-	scratch->activeGroupingSelectList = spec.keys;
-	scratch->activeGroupingScopeLevel = scratch->scopeLevel;
+	scratch->groupingScope.spec = &spec;
+	scratch->groupingScope.selectList = spec.keys;
+	scratch->groupingScope.level = scratch->scopeLevel;
 
 	const auto counter = [&]()
 	{
@@ -874,6 +874,47 @@ BOOST_AUTO_TEST_CASE(WindowAggregateGroupingArgument)
 	BOOST_CHECK_THROW(counter()->dsqlPass(scratch), status_exception);
 	BOOST_CHECK(!scratch->windowAggregate);
 	BOOST_CHECK_EQUAL(scratch->inAggregateFunction, 0);
+}
+
+BOOST_AUTO_TEST_CASE(GroupingInNestedQueryBlocks)
+{
+	// SELECT 10 GROUP BY ROLLUP(1) HAVING GROUPING[_ID](1) = 0
+	const auto subquery = [&](bool groupingId)
+	{
+		auto units = clause()->addElement(Type::SIMPLE, list({1}));
+		auto query = selectExpr(list({10}), clause()->addElement(Type::ROLLUP, nullptr, units));
+		auto indicator = FB_NEW_POOL(*pool) GroupingNode(*pool, list({1}), groupingId);
+		nodeAs<RseNode>(query->querySpec)->dsqlHaving =
+			FB_NEW_POOL(*pool) ComparativeBoolNode(*pool, blr_eql, indicator, MAKE_const_slong(0));
+		return query;
+	};
+
+	for (const bool groupingId : {false, true})
+	{
+		const auto scalar = [&]()
+		{
+			auto query = subquery(groupingId);
+			query->dsqlFlags = RecordSourceNode::DFLAG_SINGLETON | RecordSourceNode::DFLAG_VALUE;
+			return FB_NEW_POOL(*pool) SubQueryNode(*pool, blr_via, query);
+		};
+
+		// Each subquery owns its HAVING, even inside a restricted outer clause.
+		auto projection = list({});
+		projection->add(FB_NEW_POOL(*pool) SumAggNode(*pool, false, false, scalar()));
+		auto keys = list({});
+		keys->add(scalar());
+		auto query = selectExpr(projection, clause()->addElement(Type::SIMPLE, keys));
+		nodeAs<RseNode>(query->querySpec)->dsqlWhere =
+			FB_NEW_POOL(*pool) RseBoolNode(*pool, blr_any, subquery(groupingId));
+
+		auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+		scratch->clientDialect = SQL_DIALECT_V6;
+		BOOST_REQUIRE(PASS1_rse(scratch, query, nullptr));
+		BOOST_CHECK(!scratch->groupingScope.spec);
+		BOOST_CHECK_EQUAL(scratch->inWhereClause, 0);
+		BOOST_CHECK_EQUAL(scratch->inGroupByClause, 0);
+		BOOST_CHECK_EQUAL(scratch->inAggregateFunction, 0);
+	}
 }
 
 BOOST_AUTO_TEST_CASE(ScalarSubqueryKey)

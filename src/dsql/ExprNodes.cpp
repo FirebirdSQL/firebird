@@ -3690,7 +3690,7 @@ bool CastNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other
 
 	// Match bound grouping expressions by their resolved target type.
 	// Implicit casts introduced by IN lists only have a field descriptor.
-	if (!dsqlScratch->activeGroupingSpec || !dsqlField || !o->dsqlField)
+	if (!dsqlScratch->groupingScope.spec || !dsqlField || !o->dsqlField)
 		return false;
 
 	auto left = castDesc;
@@ -7929,25 +7929,6 @@ string GroupingNode::internalPrint(NodePrinter& printer) const
 	return "GroupingNode";
 }
 
-ValueExprNode* GroupingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
-{
-	if (ValueExprNode* value = dsqlScratch->makeGroupingValue(this))
-		return value;
-
-	const char* reason = " is only allowed with ROLLUP, CUBE or GROUPING SETS";
-
-	if (dsqlScratch->inWhereClause)
-		reason = " is not allowed in the WHERE clause";
-	else if (dsqlScratch->inGroupByClause)
-		reason = " is not allowed in the GROUP BY clause";
-	else if (dsqlScratch->inAggregateFunction)
-		reason = " is not allowed in aggregate function arguments";
-
-	ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-			  Arg::Gds(isc_dsql_command_err) <<
-			  Arg::Gds(isc_random) << Arg::Str(string(getDsqlFunctionName()) + reason));
-}
-
 void GroupingNode::setParameterName(dsql_par* parameter) const
 {
 	parameter->par_name = parameter->par_alias = getDsqlFunctionName();
@@ -10064,7 +10045,7 @@ ValueExprNode* OverNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		// A window aggregate consumes already grouped rows. Its arguments
 		// and FILTER can reference indicators from the underlying grouping.
 		AutoSetRestore<bool> windowAggregate(&dsqlScratch->windowAggregate,
-			dsqlScratch->activeGroupingSpec != nullptr);
+			dsqlScratch->groupingScope.spec != nullptr);
 		compiledAggExpr = doDsqlPass(dsqlScratch, aggExpr);
 	}
 

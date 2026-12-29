@@ -42,7 +42,6 @@ class LocalDeclarationsNode;
 class DeclareCursorNode;
 class DeclareLocalTableNode;
 class DeclareVariableNode;
-class GroupingNode;
 class GroupingSpec;
 class ParameterClause;
 class RseNode;
@@ -309,7 +308,6 @@ public:
 
 	DeclareSubProcNode* getSubProcedure(const MetaName& name);
 	void putSubProcedure(DeclareSubProcNode* subProc, bool replace = false);
-	ValueExprNode* makeGroupingValue(GroupingNode* node);
 
 private:
 	SelectExprNode* pass1RecursiveCte(SelectExprNode* input);
@@ -355,9 +353,21 @@ public:
 	USHORT inOrderByClause = 0;				// processing "order by clause"
 	USHORT inAggregateFunction = 0;			// processing aggregate function arguments
 	bool windowAggregate = false;			// direct aggregate of an OVER clause
-	GroupingSpec* activeGroupingSpec = nullptr;	// bound once for all native grouping sets
-	ValueListNode* activeGroupingSelectList = nullptr;
-	USHORT activeGroupingScopeLevel = 0;
+
+	// Clause counters span subqueries. Only increases within this query block
+	// restrict the use of its grouping indicators.
+	struct GroupingScope
+	{
+		USHORT level = 0;
+		USHORT whereDepth = 0;
+		USHORT groupByDepth = 0;
+		USHORT aggregateDepth = 0;
+		GroupingSpec* spec = nullptr;
+		ValueListNode* selectList = nullptr;
+	};
+
+	GroupingScope groupingScope;
+
 	USHORT errorHandlers = 0;				// count of active error handlers
 	USHORT clientDialect = 0;				// dialect passed into the API call
 	USHORT inOuterJoin = 0;					// processing inside outer-join part
