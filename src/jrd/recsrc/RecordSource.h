@@ -23,6 +23,7 @@
 #ifndef JRD_RECORD_SOURCE_H
 #define JRD_RECORD_SOURCE_H
 
+#include <bitset>
 #include <optional>
 #include "../common/classes/array.h"
 #include "../common/classes/objects_array.h"
@@ -39,6 +40,7 @@ namespace Jrd
 	class thread_db;
 	class Request;
 	class jrd_prc;
+	class jrd_rel;
 	class AggNode;
 	class AggregateState;
 	class BoolExprNode;
@@ -1197,6 +1199,17 @@ namespace Jrd
 		Firebird::Array<dsc*> results;
 	};
 
+	// Full-key statistics shared by input costing and output cardinality.
+	struct GroupingStatistics
+	{
+		double estimate(double rows) const;
+
+		double indexedGroups = 0;
+		double combinedBase = 0;		// largest contributor to a multi-index estimate
+		bool unique = false;
+		bool completeStats = false;
+	};
+
 	class GroupingSetsStream final : public BaseAggWinStream<GroupingSetsStream, RecordSource>
 	{
 		struct Partials;
@@ -1234,7 +1247,6 @@ namespace Jrd
 				: GroupingAggregatePlan(pool), steps(pool), grouping(desc), map(aMap)
 			{}
 
-			void considerIndexes(const index_desc* indexes, unsigned count, StreamType stream);
 			unsigned chainEnd(unsigned first) const;
 			void setOrder(SortNode& order, UCHAR* ends, unsigned first) const;
 			void useIndex(const index_desc& index, unsigned first = 0);
@@ -1245,12 +1257,9 @@ namespace Jrd
 			const MapNode& map;
 			const Format* format = nullptr;
 			Estimate costs;
-			double indexedGroups = 0;
-			double combinedBase = 0;		// largest contributor to a multi-index estimate
+			GroupingStatistics statistics;
 			unsigned hashCapacity = 0;
 			unsigned hashBudget = 0;
-			bool unique = false;
-			bool completeStats = false;
 			bool cube = false;
 			unsigned orderedRoot = MAX_USHORT;	// step whose input is in index order
 			unsigned roots = 0;
@@ -1292,7 +1301,7 @@ namespace Jrd
 	private:
 		GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
 			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next,
-			BufferedStream* buffer, const Graph* graph);
+			BufferedStream* buffer, const Graph* graph, double cardinality);
 
 		void startChain(thread_db* tdbb, Request* request, Impure* impure) const;
 		bool readInput(thread_db* tdbb, Impure* impure, FB_UINT64 position) const;
@@ -1303,6 +1312,37 @@ namespace Jrd
 		const Graph* const m_graph;
 		const BufferedStream* const m_buffer;
 		const Format* m_partialFormat = nullptr;
+	};
+
+	// Compilation only. Retain the matching index prefixes until the input
+	// cardinality is known, independently of navigation and hash eligibility.
+	class GroupingCardinality
+	{
+		using KeyMask = std::bitset<MAX_SORT_ITEMS>;
+
+		struct Prefix
+		{
+			KeyMask keys;
+			double groups;
+			unsigned length;
+			MetaId indexId;
+		};
+
+	public:
+		explicit GroupingCardinality(const GroupingSetsDesc& desc, GroupingSetsStream::Graph* aGraph = nullptr)
+			: graph(aGraph), grouping(desc), prefixes(desc.getPool())
+		{}
+
+		void considerIndexes(const index_desc* indexes, unsigned count, StreamType stream,
+			const jrd_rel* relation, const Format* format);
+		double estimate(double rows) const;
+
+		GroupingSetsStream::Graph* const graph;
+		GroupingStatistics statistics;
+
+	private:
+		const GroupingSetsDesc& grouping;
+		Firebird::Array<Prefix> prefixes;
 	};
 
 	// A chain of nested sets, with one active state per distinct prefix and aggregate.
@@ -1365,7 +1405,7 @@ namespace Jrd
 
 	private:
 		RollupStream(CompilerScratch* csb, StreamType stream, const GroupingSetsDesc& grouping,
-			const MapNode& map, RecordSource* next, const Plan& plan, bool ordered);
+			const MapNode& map, RecordSource* next, const Plan& plan, bool ordered, double cardinality);
 		void prepareInput(thread_db* tdbb, Request* request, Impure* impure) const;
 		bool fetch(thread_db* tdbb, Request* request, Impure* impure) const;
 		void openLevel(Impure* impure) const;

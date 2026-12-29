@@ -13,7 +13,6 @@
 
 #include "firebird.h"
 #include <algorithm>
-#include <bitset>
 #include <limits>
 #include "../jrd/jrd.h"
 #include "../dsql/AggNodes.h"
@@ -21,8 +20,10 @@
 #include "../jrd/btr.h"
 #include "../jrd/Database.h"
 #include "../jrd/intl_proto.h"
+#include "../jrd/Relation.h"
 #include "../jrd/Statement.h"
 #include "../jrd/cmp_proto.h"
+#include "../jrd/met_proto.h"
 #include "../jrd/mov_proto.h"
 #include "../jrd/optimizer/Optimizer.h"
 #include "RecordSource.h"
@@ -93,13 +94,13 @@ namespace
 	// Adding or subtracting an exact numeric literal preserves distinctness
 	// for an exact result. Use the field only for statistics, never for order
 	// or evaluation. In particular, keep the original overflow checks.
-	const FieldNode* statisticsField(const ValueExprNode* key, const dsc& desc)
+	const FieldNode* statisticsField(const ValueExprNode* key, StreamType stream, const Format* format)
 	{
 		const auto arithmetic = nodeAs<ArithmeticNode>(key);
 		if (!arithmetic)
 			return nodeAs<FieldNode>(key);
 
-		if (!desc.isExact() || arithmetic->dialect1 ||
+		if (arithmetic->dialect1 ||
 			(arithmetic->blrOp != blr_add && arithmetic->blrOp != blr_subtract))
 		{
 			return nullptr;
@@ -107,48 +108,36 @@ namespace
 
 		const auto first = nodeAs<LiteralNode>(arithmetic->arg1);
 		const auto second = nodeAs<LiteralNode>(arithmetic->arg2);
-		if (first && first->litDesc.isExact())
-			return nodeAs<FieldNode>(arithmetic->arg2);
-		if (second && second->litDesc.isExact())
-			return nodeAs<FieldNode>(arithmetic->arg1);
-
-		return nullptr;
+		const auto field = first && first->litDesc.isExact() ? nodeAs<FieldNode>(arithmetic->arg2) :
+			second && second->litDesc.isExact() ? nodeAs<FieldNode>(arithmetic->arg1) : nullptr;
+		return field && field->fieldStream == stream && field->fieldId < format->fmt_count &&
+			format->fmt_desc[field->fieldId].isExact() ? field : nullptr;
 	}
 }
 
 // A joint statistic includes correlations within its prefix. Prefer the
 // longest prefixes, then combine only disjoint sets of grouping keys.
-void GroupingSetsStream::Graph::considerIndexes(const index_desc* indexes, unsigned count,
-	StreamType stream)
+void GroupingCardinality::considerIndexes(const index_desc* indexes, unsigned count,
+	StreamType stream, const jrd_rel* relation, const Format* format)
 {
-	// Buffered roots can use navigation but never pre-aggregate the input.
-	if (!format)
-		return;
-
-	indexedGroups = combinedBase = 0;
-	unique = completeStats = false;
-
-	using KeyMask = std::bitset<MAX_SORT_ITEMS>;
-	struct Prefix
-	{
-		KeyMask keys;
-		double groups;
-		unsigned length;
-		MetaId indexId;
-	};
+	statistics = {};
+	prefixes.clear();
 
 	const unsigned keys = grouping.keys.getCount();
 	const FieldNode* fields[MAX_SORT_ITEMS];
 	for (unsigned i = 0; i < keys; ++i)
-		fields[i] = statisticsField(grouping.keys[i], format->fmt_desc[i]);
+		fields[i] = statisticsField(grouping.keys[i], stream, format);
 
-	HalfStaticArray<Prefix, 16> prefixes;
 	for (unsigned n = 0; n < count; ++n)
 	{
 		const auto& index = indexes[n];
 		if (index.idx_flags & idx_condition)
 			continue;
 
+		// UNIQUE allows repeated NULLs. Only a primary key or a complete
+		// set of NOT NULL columns proves uniqueness for grouping. For
+		// expressions and nullable columns use the measured selectivity.
+		bool nonNull = !(index.idx_flags & idx_expression);
 		KeyMask matched;
 		for (unsigned i = 0; i < index.idx_count; ++i)
 		{
@@ -169,22 +158,25 @@ void GroupingSetsStream::Graph::considerIndexes(const index_desc* indexes, unsig
 			if (matched == previous)
 				break;
 
-			if (i + 1 == index.idx_count && (index.idx_flags & idx_unique))
+			if (nonNull && (index.idx_flags & idx_unique))
 			{
-				unique = true;
-				return;
+				const auto field = MET_get_field(relation, segment.idx_field);
+				nonNull = field && (field->fld_flags & FLD_not_null);
 			}
 
+			const bool unique = i + 1 == index.idx_count && (index.idx_flags & idx_unique) &&
+				(nonNull || (index.idx_flags & idx_primary));
 			const auto selectivity = segment.idx_selectivity;
-			if (selectivity > 0 && selectivity <= 1)
+			if (unique || (selectivity > 0 && selectivity <= 1))
 			{
-				prefixes.add({matched, 1.0 / selectivity,
-					static_cast<unsigned>(matched.count()), index.idx_id});
+				const auto groups = unique ? std::numeric_limits<double>::max() : 1.0 / selectivity;
+				prefixes.add({matched, groups, static_cast<unsigned>(matched.count()), index.idx_id});
+				statistics.unique |= unique;
 			}
 		}
 	}
 
-	if (prefixes.isEmpty())
+	if (prefixes.isEmpty() || statistics.unique)
 		return;
 
 	std::sort(prefixes.begin(), prefixes.end(), [](const Prefix& a, const Prefix& b)
@@ -198,24 +190,99 @@ void GroupingSetsStream::Graph::considerIndexes(const index_desc* indexes, unsig
 
 	KeyMask covered;
 	double groups = 1;
+	double largest = 1;
+	unsigned contributors = 0;
 	for (const auto& prefix : prefixes)
 	{
+		largest = MAX(largest, prefix.groups);
 		if ((covered & prefix.keys).any())
 			continue;
 
-		if (covered.any())
-			combinedBase = MAX(combinedBase ? combinedBase : groups, prefix.groups);
+		++contributors;
 		covered |= prefix.keys;
 		constexpr double limit = std::numeric_limits<double>::max();
 		groups = groups < limit / prefix.groups ? groups * prefix.groups : limit;
-		if (covered.count() == keys)
-		{
-			completeStats = true;
-			break;
-		}
 	}
 
-	indexedGroups = groups;
+	statistics.completeStats = covered.count() == keys;
+	statistics.indexedGroups = MAX(groups, largest);
+	if (contributors > 1)
+		statistics.combinedBase = largest;
+}
+
+double GroupingStatistics::estimate(double rows) const
+{
+	if (unique)
+		return rows;
+
+	// Separate indexes do not measure correlation. For each value of the
+	// most selective prefix, apply the square-root fallback to the
+	// remaining rows. Keep the product if it predicts fewer groups.
+	double groups = indexedGroups;
+	if (combinedBase)
+		groups = MIN(groups, std::sqrt(combinedBase * rows));
+
+	if (!completeStats)
+		groups = MAX(groups, std::sqrt(rows));
+
+	return MIN(rows, groups);
+}
+
+// Estimate output from the logical masks, irrespective of how they are
+// scheduled. Each occurrence contributes its own rows, including every ().
+double GroupingCardinality::estimate(double rows) const
+{
+	const unsigned keys = grouping.keys.getCount();
+	if (!keys)
+		return grouping.setCount;
+
+	const auto full = statistics.estimate(MAX(rows, MINIMUM_CARDINALITY));
+	if (full == MINIMUM_CARDINALITY)
+		return grouping.setCount;
+
+	const auto factor = std::pow(full, 1.0 / keys);
+	double counts[MAX_SORT_ITEMS + 1];
+	counts[0] = MINIMUM_CARDINALITY;
+	for (unsigned i = 1; i < keys; ++i)
+		counts[i] = MIN(full, counts[i - 1] * factor);
+	counts[keys] = full;
+
+	// With no matching prefix only the key count matters. Reuse the
+	// lengths and multiplicities already computed for the sort chains.
+	double total = 0;
+	if (prefixes.isEmpty() && graph)
+	{
+		for (const auto& step : graph->steps)
+			total += step.copies * counts[step.length];
+		return total;
+	}
+
+	for (unsigned i = 0; i < grouping.setCount; ++i)
+	{
+		KeyMask mask;
+		for (unsigned k = 0; k < keys; ++k)
+		{
+			if (grouping.contains(i, k))
+				mask.set(k);
+		}
+
+		// A subset provides a lower bound, a superset an upper bound.
+		// Both bounds are monotone under inclusion. Prefer the lower bound
+		// if statistics collected at different times disagree.
+		double lower = MINIMUM_CARDINALITY, upper = full;
+		for (const auto& prefix : prefixes)
+		{
+			const auto common = mask & prefix.keys;
+			if (common == prefix.keys)
+				lower = MAX(lower, prefix.groups);
+			if (common == mask)
+				upper = MIN(upper, prefix.groups);
+		}
+
+		total += MIN(full, MAX(lower, MIN(upper, counts[mask.count()])));
+	}
+
+	return total;
 }
 
 namespace
@@ -319,21 +386,10 @@ GroupingSetsStream::Estimate GroupingSetsStream::Graph::estimate(double rows, bo
 	Estimate result;
 	rows = MAX(rows, MINIMUM_CARDINALITY);
 	result.rows = rows;
-
-	// Separate indexes do not measure correlation. For each value of the
-	// most selective prefix, apply the usual square-root fallback to
-	// the remaining rows. Keep the product if it predicts fewer groups.
-	double groups = indexedGroups;
-	if (combinedBase)
-		groups = MIN(groups, std::sqrt(combinedBase * rows));
-
-	if (!completeStats)
-		groups = MAX(groups, std::sqrt(rows));
-
-	result.groups = unique ? rows : MIN(rows, groups);
+	result.groups = statistics.estimate(rows);
 
 	result.sortCost = Optimizer::estimateSortCost(rows);
-	if (!hashCapacity || unique || rows <= THRESHOLD_CARDINALITY)
+	if (!hashCapacity || statistics.unique || rows <= THRESHOLD_CARDINALITY)
 		return result;
 
 	// Once the working set exceeds capacity, cyclic input can evict
@@ -350,6 +406,7 @@ GroupingSetsStream::Estimate GroupingSetsStream::Graph::estimate(double rows, bo
 	// If only the independence assumption predicts a spill, the same
 	// statistics also admit fully correlated keys that fit in memory.
 	// Balance the cost of the two extremes against the fixed sort cost.
+	const auto combinedBase = statistics.combinedBase;
 	if (combinedBase && result.groups > hashCapacity && combinedBase <= hashCapacity)
 		result.hashCost = (result.hashCost + hashCost(combinedBase)) / 2;
 
@@ -746,7 +803,8 @@ GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt,
 		}
 	}
 
-	const auto next = opt->compile(rse, nullptr, inputGraph);
+	GroupingCardinality cardinality(*grouping, inputGraph);
+	const auto next = opt->compile(rse, nullptr, &cardinality);
 	if (inputGraph)
 	{
 		if (!rse->rse_aggregate)
@@ -758,6 +816,9 @@ GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt,
 	BufferedStream* buffer = nullptr;
 	if (graph && graph->format)
 	{
+		// When navigation was ineligible the optimizer did not see this graph.
+		if (!inputGraph)
+			graph->statistics = cardinality.statistics;
 		graph->costs = graph->estimate(next->getCardinality(), opt->favorFirstRows());
 		if (graph->orderedRoot == MAX_USHORT && graph->costs.useHash())
 		{
@@ -771,11 +832,13 @@ GroupingSetsStream* GroupingSetsStream::compile(thread_db* tdbb, Optimizer* opt,
 	if (!buffer && !direct)
 		buffer = FB_NEW_POOL(pool) BufferedStream(tdbb, csb, next, &keys);
 
-	return FB_NEW_POOL(pool) GroupingSetsStream(tdbb, csb, stream, grouping, map, next, buffer, graph);
+	return FB_NEW_POOL(pool) GroupingSetsStream(tdbb, csb, stream, grouping, map, next, buffer, graph,
+		cardinality.estimate(next->getCardinality()));
 }
 
 GroupingSetsStream::GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
-	GroupingSetsDesc* grouping, MapNode* map, RecordSource* next, BufferedStream* buffer, const Graph* graph)
+	GroupingSetsDesc* grouping, MapNode* map, RecordSource* next, BufferedStream* buffer, const Graph* graph,
+	double cardinality)
 	: BaseAggWinStream(tdbb, csb, stream, &grouping->keys, graph ? nullptr : map, false,
 		buffer ? buffer : next),
 	  m_grouping(*grouping),
@@ -789,36 +852,7 @@ GroupingSetsStream::GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, St
 			[&](unsigned i, dsc& desc) { desc = buffer->getProjectedDesc(i); });
 	}
 
-	m_cardinality = 0;
-	if (graph && graph->costs.rows)
-	{
-		// Interpolate the cardinalities of shorter prefixes. More keys
-		// cannot produce fewer groups, and duplicates are emitted in full.
-		const auto factor = std::pow(graph->costs.groups, 1.0 / grouping->keys.getCount());
-		double counts[MAX_SORT_ITEMS + 1];
-		counts[0] = MINIMUM_CARDINALITY;
-		for (unsigned i = 1; i <= grouping->keys.getCount(); ++i)
-			counts[i] = counts[i - 1] * factor;
-		for (const auto& step : graph->steps)
-			m_cardinality += step.copies * counts[step.length];
-		return;
-	}
-
-	for (unsigned i = 0; i < grouping->setCount; ++i)
-	{
-		double estimate = next->getCardinality();
-		bool empty = true;
-		for (unsigned k = 0; k < grouping->keys.getCount(); ++k)
-		{
-			if (grouping->contains(i, k))
-			{
-				estimate *= REDUCE_SELECTIVITY_FACTOR_EQUALITY;
-				empty = false;
-			}
-		}
-
-		m_cardinality += empty ? MINIMUM_CARDINALITY : MAX(estimate, MINIMUM_CARDINALITY);
-	}
+	m_cardinality = cardinality;
 }
 
 void GroupingSetsStream::internalOpen(thread_db* tdbb) const
@@ -1209,9 +1243,10 @@ void GroupingSetsStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 		{
 			const char* strategy = ordered ? "index" :
 				costs.useHash() ? "hash and sort" : "sort";
-			const char* source = m_graph->unique ? "unique" :
-				m_graph->combinedBase ? (m_graph->completeStats ? "combined" : "combined prefix") :
-				m_graph->completeStats ? "index" : m_graph->indexedGroups ? "prefix" : "estimated";
+			const auto& statistics = m_graph->statistics;
+			const char* source = statistics.unique ? "unique" :
+				statistics.combinedBase ? (statistics.completeStats ? "combined" : "combined prefix") :
+				statistics.completeStats ? "index" : statistics.indexedGroups ? "prefix" : "estimated";
 			details.printf("Grouping input (order: %s, estimated rows: %.0f, groups: %.0f (%s), sorts: %u",
 				strategy, costs.rows, costs.groups, source, m_graph->chains - unsigned(ordered));
 			if (costs.hashCost > 0)

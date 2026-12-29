@@ -495,7 +495,8 @@ RollupStream* RollupStream::tryCompile(thread_db* tdbb, Optimizer* opt, StreamTy
 		rse->rse_aggregate = order;
 	}
 
-	const auto next = opt->compile(rse, nullptr);
+	GroupingCardinality cardinality(*grouping);
+	const auto next = opt->compile(rse, nullptr, &cardinality);
 	// The optimizer clears the optional order unless navigation satisfied it.
 	const bool ordered = order && rse->rse_aggregate;
 	if (order)
@@ -504,12 +505,13 @@ RollupStream* RollupStream::tryCompile(thread_db* tdbb, Optimizer* opt, StreamTy
 	if (plan->distinctFormat)
 		opt->generateAggregateDistincts(map);
 
-	return FB_NEW_POOL(csb->csb_pool) RollupStream(csb, stream, *grouping, *map, next, *plan, ordered);
+	return FB_NEW_POOL(csb->csb_pool) RollupStream(csb, stream, *grouping, *map, next, *plan, ordered,
+		cardinality.estimate(next->getCardinality()));
 }
 
 
 RollupStream::RollupStream(CompilerScratch* csb, StreamType stream, const GroupingSetsDesc& grouping,
-		const MapNode& map, RecordSource* next, const Plan& plan, bool ordered)
+		const MapNode& map, RecordSource* next, const Plan& plan, bool ordered, double cardinality)
 	: RecordStream(csb, stream),
 	  m_grouping(grouping),
 	  m_map(map),
@@ -518,18 +520,7 @@ RollupStream::RollupStream(CompilerScratch* csb, StreamType stream, const Groupi
 	  m_ordered(ordered)
 {
 	m_impure = csb->allocImpure<Impure>();
-	m_cardinality = 0;
-	double estimate = next->getCardinality();
-	unsigned keys = 0;
-	for (const auto& level : plan.levels)
-	{
-		while (keys < level.length)
-		{
-			estimate *= REDUCE_SELECTIVITY_FACTOR_EQUALITY;
-			++keys;
-		}
-		m_cardinality += level.copies * (keys ? MAX(estimate, MINIMUM_CARDINALITY) : MINIMUM_CARDINALITY);
-	}
+	m_cardinality = cardinality;
 }
 
 

@@ -675,14 +675,20 @@ Optimizer::~Optimizer()
 //
 
 RecordSource* Optimizer::compile(RseNode* subRse, BoolExprNodeStack* parentStack,
-	GroupingSetsStream::Graph* grouping)
+	GroupingCardinality* grouping)
 {
 	// dimitr:	it makes no sense to optimize sub-RSE for first rows
 	//			if we're going to sort/aggregate the resultset afterwards
 	const bool subFirstRows = firstRows && !rse->rse_sorted && !rse->rse_aggregate;
 
 	Optimizer subOpt(tdbb, csb, subRse, subFirstRows);
-	subOpt.groupingGraph = grouping;
+	// Only a single base relation can contribute index statistics directly.
+	// A join may duplicate a unique key or introduce NULLs.
+	if (grouping && subRse->rse_relations.getCount() == 1 &&
+		nodeIs<RelationSourceNode>(subRse->rse_relations[0]))
+	{
+		subOpt.groupingCardinality = grouping;
+	}
 	const auto rsb = subOpt.compile(parentStack);
 
 	if (parentStack && !subRse->isFullJoin())
@@ -1301,7 +1307,7 @@ void Optimizer::compileRelation(StreamType stream)
 	// use an index to optimize them; retrieve the current format of
 	// all indices at this time so we can determine if it's possible
 
-	const bool needIndices = conjuncts.hasData() || rse->rse_sorted || rse->rse_aggregate || groupingGraph;
+	const bool needIndices = conjuncts.hasData() || rse->rse_sorted || rse->rse_aggregate || groupingCardinality;
 
 	const auto tail = &csb->csb_rpt[stream];
 
@@ -1362,8 +1368,13 @@ void Optimizer::compileRelation(StreamType stream)
 		if (idxList.hasData())
 			tail->csb_idx = FB_NEW_POOL(getPool()) IndexDescList(getPool(), idxList);
 
-		if (groupingGraph && idxList.hasData())
-			groupingGraph->considerIndexes(idxList.begin(), idxList.getCount(), stream);
+		if (groupingCardinality && idxList.hasData())
+		{
+			groupingCardinality->considerIndexes(idxList.begin(), idxList.getCount(), stream,
+				relation(tdbb), format);
+			if (auto graph = getGroupingGraph())
+				graph->statistics = groupingCardinality->statistics;
+		}
 
 		if (tail->csb_plan)
 			markIndices(tail, relation()->getId());

@@ -1770,8 +1770,8 @@ BOOST_AUTO_TEST_CASE(GroupingPlanCosts)
 	format->fmt_length = 160;
 	graph.format = format;
 	graph.hashCapacity = HashAggregateStream::getCapacity(large, 16, 3);
-	graph.completeStats = true;
-	graph.indexedGroups = 6400;
+	graph.statistics.completeStats = true;
+	graph.statistics.indexedGroups = 6400;
 	BOOST_CHECK(graph.estimate(100000, false).useHash());
 	BOOST_CHECK(!graph.estimate(1, false).useHash());
 	graph.hashCapacity = HashAggregateStream::getCapacity(small, 16, 3);
@@ -1779,17 +1779,17 @@ BOOST_AUTO_TEST_CASE(GroupingPlanCosts)
 	// The same marginals can describe very different pairs. Only
 	// discount a possible spill when the measured prefix still fits.
 	const auto spill = graph.estimate(100000, false).hashCost;
-	graph.combinedBase = 500;
+	graph.statistics.combinedBase = 500;
 	const auto uncertain = graph.estimate(100000, false);
 	BOOST_CHECK_EQUAL(uncertain.groups, 6400);
 	BOOST_CHECK_LT(uncertain.hashCost, spill);
-	graph.combinedBase = 2000;
+	graph.statistics.combinedBase = 2000;
 	BOOST_CHECK_EQUAL(graph.estimate(100000, false).hashCost, spill);
-	graph.combinedBase = 0;
-	graph.indexedGroups = 100;
+	graph.statistics.combinedBase = 0;
+	graph.statistics.indexedGroups = 100;
 	BOOST_CHECK(graph.estimate(100000, false).useHash());
 	BOOST_CHECK_GT(graph.estimate(100000, true).hashCost, graph.estimate(100000, false).hashCost);
-	graph.indexedGroups = 99000;
+	graph.statistics.indexedGroups = 99000;
 	BOOST_CHECK(!graph.estimate(100000, false).useHash());
 }
 
@@ -1833,6 +1833,10 @@ BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
 	const auto graph = GroupingSetsStream::makeGraph(context, csb, grouping,
 		*source->map, source->getInputRse());
 	BOOST_REQUIRE(graph && graph->cube);
+	const GroupingCardinality planned(grouping, graph);
+	const GroupingCardinality unplanned(grouping);
+	BOOST_CHECK_CLOSE(planned.estimate(4096), unplanned.estimate(4096), 0.00001);
+	BOOST_CHECK_EQUAL(planned.estimate(1), grouping.setCount);
 	graph->format = Format::newFormat(*pool, 3);
 	for (unsigned i = 0; i < 3; ++i)
 		grouping.keys[i] = FB_NEW_POOL(*pool) FieldNode(*pool, 1, static_cast<USHORT>(i), true);
@@ -1845,20 +1849,21 @@ BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
 		index.idx_rpt[i].idx_selectivity = 1.0f / (4u << i);
 	}
 
+	GroupingCardinality cardinality(grouping);
 	index.idx_flags = idx_condition;
-	graph->considerIndexes(&index, 1, 1);
-	BOOST_CHECK_EQUAL(graph->indexedGroups, 0);
+	cardinality.considerIndexes(&index, 1, 1, nullptr, graph->format);
+	BOOST_CHECK_EQUAL(cardinality.statistics.indexedGroups, 0);
 	index.idx_flags = 0;
-	graph->considerIndexes(&index, 1, 2);
-	BOOST_CHECK_EQUAL(graph->indexedGroups, 0);
+	cardinality.considerIndexes(&index, 1, 2, nullptr, graph->format);
+	BOOST_CHECK_EQUAL(cardinality.statistics.indexedGroups, 0);
 	index.idx_count = 2;
-	graph->considerIndexes(&index, 1, 1);
-	BOOST_CHECK_EQUAL(graph->indexedGroups, 8);
-	BOOST_CHECK(!graph->completeStats);
+	cardinality.considerIndexes(&index, 1, 1, nullptr, graph->format);
+	BOOST_CHECK_EQUAL(cardinality.statistics.indexedGroups, 8);
+	BOOST_CHECK(!cardinality.statistics.completeStats);
 	index.idx_count = 3;
-	graph->considerIndexes(&index, 1, 1);
-	BOOST_CHECK_EQUAL(graph->indexedGroups, 16);
-	BOOST_CHECK(graph->completeStats);
+	cardinality.considerIndexes(&index, 1, 1, nullptr, graph->format);
+	BOOST_CHECK_EQUAL(cardinality.statistics.indexedGroups, 16);
+	BOOST_CHECK(cardinality.statistics.completeStats);
 
 	graph->useIndex(index);
 	BOOST_REQUIRE_EQUAL(graph->steps.getCount(), 8u);
@@ -1875,9 +1880,14 @@ BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
 	}
 	BOOST_CHECK_EQUAL(seen, 255u);
 	index.idx_flags = idx_unique;
-	graph->considerIndexes(&index, 1, 1);
-	BOOST_CHECK(graph->unique);
-	BOOST_CHECK_EQUAL(graph->estimate(100000, false).groups, 100000);
+	cardinality.considerIndexes(&index, 1, 1, nullptr, graph->format);
+	BOOST_CHECK(!cardinality.statistics.unique);
+	BOOST_CHECK_EQUAL(cardinality.statistics.estimate(100000), 16);
+
+	index.idx_flags |= idx_primary;
+	cardinality.considerIndexes(&index, 1, 1, nullptr, graph->format);
+	BOOST_CHECK(cardinality.statistics.unique);
+	BOOST_CHECK_EQUAL(cardinality.statistics.estimate(100000), 100000);
 }
 
 BOOST_AUTO_TEST_CASE(BufferedGroupingIndexOrder)
@@ -1938,6 +1948,80 @@ BOOST_AUTO_TEST_CASE(BufferedGroupingIndexOrder)
 	BOOST_CHECK_EQUAL(graph->orderedRoot, other);
 }
 
+BOOST_AUTO_TEST_CASE(GroupingOutputCardinality)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	auto& grouping = *source->groupingSets;
+	auto format = Format::newFormat(*pool, 3);
+	for (unsigned i = 0; i < 3; ++i)
+		grouping.keys[i] = FB_NEW_POOL(*pool) FieldNode(*pool, 1, static_cast<USHORT>(i), true);
+
+	GroupingCardinality cardinality(grouping);
+	const auto check = [&](double rows)
+	{
+		double estimates[8];
+		grouping.setCount = 1;
+		for (unsigned mask = 0; mask < 8; ++mask)
+		{
+			grouping.masks[0] = mask;
+			estimates[mask] = cardinality.estimate(rows);
+			BOOST_CHECK_GE(estimates[mask], 1);
+			BOOST_CHECK_LE(estimates[mask], MAX(rows, 1.0));
+			for (unsigned subset = 0; subset < mask; ++subset)
+			{
+				if ((subset & mask) == subset)
+					BOOST_CHECK_LE(estimates[subset], estimates[mask]);
+			}
+		}
+
+		BOOST_CHECK_EQUAL(estimates[0], 1);
+		BOOST_CHECK_EQUAL(estimates[7], cardinality.statistics.estimate(MAX(rows, 1.0)));
+		const UCHAR masks[] = {7, 1, 0, 3, 1, 0};
+		grouping.setCount = sizeof(masks);
+		grouping.masks.clear();
+		grouping.masks.add(masks, grouping.setCount);
+		BOOST_CHECK_CLOSE(cardinality.estimate(rows),
+			estimates[7] + 2 * estimates[1] + estimates[3] + 2, 0.00001);
+	};
+
+	check(0);
+	check(4096);
+	index_desc index = {};
+	index.idx_count = 3;
+	index.idx_flags = idx_unique;
+	for (unsigned i = 0; i < 3; ++i)
+	{
+		index.idx_rpt[i].idx_field = i;
+		index.idx_rpt[i].idx_selectivity = 1.0f / (2u << (2 * i));
+	}
+
+	// Nullable UNIQUE uses the statistics for (a), (a,b) and (a,b,c).
+	cardinality.considerIndexes(&index, 1, 1, nullptr, format);
+	check(4);
+	check(4096);
+	BOOST_CHECK_EQUAL(cardinality.estimate(4096), 32 + 2 * 2 + 8 + 2);
+
+	// Conflicting statistics cannot put (a,b) below (a).
+	index.idx_rpt[0].idx_selectivity = 1.0f / 64;
+	cardinality.considerIndexes(&index, 1, 1, nullptr, format);
+	check(4096);
+	BOOST_CHECK_EQUAL(cardinality.estimate(4096), 4 * 64 + 2);
+
+	// A proven unique subset saturates its supersets, even without stats.
+	index.idx_count = 1;
+	index.idx_flags |= idx_primary;
+	index.idx_rpt[0].idx_selectivity = 0;
+	cardinality.considerIndexes(&index, 1, 1, nullptr, format);
+	check(4096);
+	BOOST_CHECK_EQUAL(cardinality.estimate(4096), 4 * 4096 + 2);
+
+	GroupingSetsDesc empty(*pool);
+	empty.setCount = 3;
+	BOOST_CHECK_EQUAL(GroupingCardinality(empty).estimate(0), 3);
+}
+
 BOOST_AUTO_TEST_CASE(GroupingSeparateIndexes)
 {
 	const auto blr = aggregate(rollup);
@@ -1963,18 +2047,17 @@ BOOST_AUTO_TEST_CASE(GroupingSeparateIndexes)
 
 	const auto check = [&](unsigned count, double distinct, bool complete, bool combined)
 	{
-		GroupingSetsStream::Graph graph(*pool, grouping, *source->map);
-		graph.format = format;
-		graph.considerIndexes(indexes, count, 1);
-		BOOST_CHECK_EQUAL(graph.indexedGroups, distinct);
-		BOOST_CHECK_EQUAL(graph.completeStats, complete);
-		BOOST_CHECK_EQUAL(graph.combinedBase > 0, combined);
-		BOOST_CHECK_EQUAL(graph.estimate(4, false).groups, 4);
+		GroupingCardinality cardinality(grouping);
+		cardinality.considerIndexes(indexes, count, 1, nullptr, format);
+		BOOST_CHECK_EQUAL(cardinality.statistics.indexedGroups, distinct);
+		BOOST_CHECK_EQUAL(cardinality.statistics.completeStats, complete);
+		BOOST_CHECK_EQUAL(cardinality.statistics.combinedBase > 0, combined);
+		BOOST_CHECK_EQUAL(cardinality.statistics.estimate(4), 4);
 		if (count == 3)
 		{
 			// A product near the input size does not establish uniqueness.
-			BOOST_CHECK_EQUAL(graph.estimate(1024, false).groups, 128);
-			BOOST_CHECK_EQUAL(graph.estimate(65536, false).groups, 512);
+			BOOST_CHECK_EQUAL(cardinality.statistics.estimate(1024), 128);
+			BOOST_CHECK_EQUAL(cardinality.statistics.estimate(65536), 512);
 		}
 	};
 
@@ -2011,8 +2094,8 @@ BOOST_AUTO_TEST_CASE(GroupingExpressionStatistics)
 	AutoPtr<CompilerScratch> csb(parseBlr(blr));
 	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
 	auto& grouping = *source->groupingSets;
-	auto format = Format::newFormat(*pool, 3);
-	format->fmt_desc[0].makeInt64(0);
+	auto format = Format::newFormat(*pool, 8);
+	format->fmt_desc[7].makeInt64(0);
 
 	FieldNode field(*pool, 1, 7, true);
 	FieldNode indexed(*pool, 0, 7, true);
@@ -2030,10 +2113,9 @@ BOOST_AUTO_TEST_CASE(GroupingExpressionStatistics)
 	index.idx_rpt[0].idx_selectivity = 1.0f / 64;
 	const auto groups = [&](StreamType stream)
 	{
-		GroupingSetsStream::Graph graph(*pool, grouping, *source->map);
-		graph.format = format;
-		graph.considerIndexes(&index, 1, stream);
-		return graph.estimate(1024, false).groups;
+		GroupingCardinality cardinality(grouping);
+		cardinality.considerIndexes(&index, 1, stream, nullptr, format);
+		return cardinality.statistics.estimate(1024);
 	};
 
 	BOOST_CHECK_EQUAL(groups(1), 32);
@@ -2042,7 +2124,8 @@ BOOST_AUTO_TEST_CASE(GroupingExpressionStatistics)
 	BOOST_CHECK_EQUAL(groups(1), 64);
 	BOOST_CHECK_EQUAL(groups(2), 32);
 	index.idx_flags |= idx_unique;
-	BOOST_CHECK_EQUAL(groups(1), 1024);
+	// The indexed expression can return NULL even for a NOT NULL input.
+	BOOST_CHECK_EQUAL(groups(1), 64);
 	index.idx_flags |= idx_condition;
 	BOOST_CHECK_EQUAL(groups(1), 32);
 
@@ -2052,7 +2135,7 @@ BOOST_AUTO_TEST_CASE(GroupingExpressionStatistics)
 	BOOST_CHECK_EQUAL(groups(1), 32);
 	index.idx_flags = 0;
 	BOOST_CHECK_EQUAL(groups(1), 64);
-	format->fmt_desc[0].makeDouble();
+	format->fmt_desc[7].makeDouble();
 	BOOST_CHECK_EQUAL(groups(1), 32);
 }
 

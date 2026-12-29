@@ -519,11 +519,11 @@ public:
 	~Optimizer();
 
 	RecordSource* compile(RseNode* subRse, BoolExprNodeStack* parentStack,
-		GroupingSetsStream::Graph* grouping = nullptr);
+		GroupingCardinality* grouping = nullptr);
 
 	GroupingSetsStream::Graph* getGroupingGraph() const
 	{
-		return groupingGraph;
+		return groupingCardinality ? groupingCardinality->graph : nullptr;
 	}
 
 	void compileLocalTable(StreamType stream);
@@ -649,7 +649,7 @@ private:
 	CompilerScratch* const csb;
 	RseNode* const rse;
 
-	GroupingSetsStream::Graph* groupingGraph = nullptr;
+	GroupingCardinality* groupingCardinality = nullptr;
 	bool firstRows = false;					// optimize for first rows
 	double cardinality = 0;					// self or parent cardinality
 
