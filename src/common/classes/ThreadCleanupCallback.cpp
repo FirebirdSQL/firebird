@@ -52,8 +52,9 @@ ThreadCleanupCallback::~ThreadCleanupCallback()
 {
 	if (flsIndex != FLS_OUT_OF_INDEXES)
 	{
-		FlsFree(flsIndex);
+		const DWORD index = flsIndex;
 		flsIndex = FLS_OUT_OF_INDEXES;
+		FlsFree(index);
 	}
 }
 
@@ -61,13 +62,17 @@ void ThreadCleanupCallback::enable()
 {
 	// Any non-NULL value causes the OS to invoke trampoline for this thread at thread exit
 	// (or FlsFree).
-	if (!FlsSetValue(flsIndex, this))
-		system_call_failed::raise("FlsSetValue");
+	if (flsIndex != FLS_OUT_OF_INDEXES && !FlsGetValue(flsIndex))
+	{
+		if (!FlsSetValue(flsIndex, this))
+			system_call_failed::raise("FlsSetValue");
+	}
 }
 
 void ThreadCleanupCallback::disable()
 {
-	FlsSetValue(flsIndex, nullptr);
+	if (flsIndex != FLS_OUT_OF_INDEXES)
+		FlsSetValue(flsIndex, nullptr);
 }
 
 #else // !WIN_NT
@@ -93,10 +98,13 @@ ThreadCleanupCallback::~ThreadCleanupCallback()
 void ThreadCleanupCallback::enable()
 {
 	// Any non-NULL value causes the OS to invoke trampoline for this thread at thread exit.
-	int err = pthread_setspecific(key, this);
+	if (!pthread_getspecific(key))
+	{
+		int err = pthread_setspecific(key, this);
 
-	if (err)
-		system_call_failed::raise("pthread_setspecific", err);
+		if (err)
+			system_call_failed::raise("pthread_setspecific", err);
+	}
 }
 
 void ThreadCleanupCallback::disable()
