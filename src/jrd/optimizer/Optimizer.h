@@ -793,6 +793,7 @@ public:
 
 	InversionCandidate* getInversion();
 	IndexTableScan* getNavigation();
+	static bool checkIndexExpression(const index_desc* idx, const ValueExprNode* node, StreamType stream);
 
 protected:
 	void analyzeNavigation(const InversionCandidateList& inversions);
@@ -800,7 +801,6 @@ protected:
 	bool betterInversion(const InversionCandidate* inv1, const InversionCandidate* inv2,
 						 bool navigation) const;
 	bool checkIndexCondition(index_desc& idx, BooleanList& matches) const;
-	bool checkIndexExpression(const index_desc* idx, ValueExprNode* node) const;
 	InversionNode* composeInversion(InversionNode* node1, InversionNode* node2,
 		InversionNode::Type node_type) const;
 	const Firebird::string& getAlias();

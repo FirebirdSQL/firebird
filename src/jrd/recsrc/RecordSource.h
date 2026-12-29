@@ -1181,7 +1181,7 @@ namespace Jrd
 				: steps(pool), grouping(desc), map(aMap)
 			{}
 
-			void considerIndex(const index_desc& index, StreamType stream);
+			void considerIndexes(const index_desc* indexes, unsigned count, StreamType stream);
 			void useIndex(const index_desc& index);
 			Estimate estimate(double rows, bool firstRows) const;
 
@@ -1191,6 +1191,7 @@ namespace Jrd
 			const Format* format = nullptr;
 			Estimate costs;
 			double indexedGroups = 0;
+			double combinedBase = 0;		// largest contributor to a multi-index estimate
 			unsigned hashCapacity = 0;
 			unsigned hashBudget = 0;
 			bool unique = false;

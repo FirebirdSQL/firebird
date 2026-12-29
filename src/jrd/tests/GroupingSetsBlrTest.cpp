@@ -1563,6 +1563,16 @@ BOOST_AUTO_TEST_CASE(GroupingPlanCosts)
 	BOOST_CHECK(!graph.estimate(1, false).useHash());
 	graph.hashCapacity = HashAggregateStream::getCapacity(small, 16, 3);
 	BOOST_CHECK(!graph.estimate(100000, false).useHash());
+	// The same marginals can describe very different pairs. Only
+	// discount a possible spill when the measured prefix still fits.
+	const auto spill = graph.estimate(100000, false).hashCost;
+	graph.combinedBase = 500;
+	const auto uncertain = graph.estimate(100000, false);
+	BOOST_CHECK_EQUAL(uncertain.groups, 6400);
+	BOOST_CHECK_LT(uncertain.hashCost, spill);
+	graph.combinedBase = 2000;
+	BOOST_CHECK_EQUAL(graph.estimate(100000, false).hashCost, spill);
+	graph.combinedBase = 0;
 	graph.indexedGroups = 100;
 	BOOST_CHECK(graph.estimate(100000, false).useHash());
 	BOOST_CHECK_GT(graph.estimate(100000, true).hashCost, graph.estimate(100000, false).hashCost);
@@ -1610,6 +1620,7 @@ BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
 	const auto graph = GroupingSetsStream::makeGraph(context, csb, grouping,
 		*source->map, source->getInputRse());
 	BOOST_REQUIRE(graph && graph->cube);
+	graph->format = Format::newFormat(*pool, 3);
 	for (unsigned i = 0; i < 3; ++i)
 		grouping.keys[i] = FB_NEW_POOL(*pool) FieldNode(*pool, 1, static_cast<USHORT>(i), true);
 
@@ -1622,17 +1633,17 @@ BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
 	}
 
 	index.idx_flags = idx_condition;
-	graph->considerIndex(index, 1);
+	graph->considerIndexes(&index, 1, 1);
 	BOOST_CHECK_EQUAL(graph->indexedGroups, 0);
 	index.idx_flags = 0;
-	graph->considerIndex(index, 2);
+	graph->considerIndexes(&index, 1, 2);
 	BOOST_CHECK_EQUAL(graph->indexedGroups, 0);
 	index.idx_count = 2;
-	graph->considerIndex(index, 1);
+	graph->considerIndexes(&index, 1, 1);
 	BOOST_CHECK_EQUAL(graph->indexedGroups, 8);
 	BOOST_CHECK(!graph->completeStats);
 	index.idx_count = 3;
-	graph->considerIndex(index, 1);
+	graph->considerIndexes(&index, 1, 1);
 	BOOST_CHECK_EQUAL(graph->indexedGroups, 16);
 	BOOST_CHECK(graph->completeStats);
 
@@ -1651,9 +1662,127 @@ BOOST_AUTO_TEST_CASE(GroupingIndexStatisticsAndOrder)
 	}
 	BOOST_CHECK_EQUAL(seen, 255u);
 	index.idx_flags = idx_unique;
-	graph->considerIndex(index, 1);
+	graph->considerIndexes(&index, 1, 1);
 	BOOST_CHECK(graph->unique);
 	BOOST_CHECK_EQUAL(graph->estimate(100000, false).groups, 100000);
+}
+
+BOOST_AUTO_TEST_CASE(GroupingSeparateIndexes)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	auto& grouping = *source->groupingSets;
+	auto format = Format::newFormat(*pool, 3);
+	for (unsigned i = 0; i < 3; ++i)
+	{
+		grouping.keys[i] = FB_NEW_POOL(*pool) FieldNode(*pool, 1, static_cast<USHORT>(i), true);
+		format->fmt_desc[i].makeLong(0);
+	}
+
+	index_desc indexes[5] = {};
+	for (unsigned i = 0; i < 5; ++i)
+	{
+		auto& index = indexes[i];
+		index.idx_id = i;
+		index.idx_count = 1;
+		index.idx_rpt[0].idx_field = i % 3;
+		index.idx_rpt[0].idx_selectivity = 1.0f / (4u << (i % 3));
+	}
+
+	const auto check = [&](unsigned count, double distinct, bool complete, bool combined)
+	{
+		GroupingSetsStream::Graph graph(*pool, grouping, *source->map);
+		graph.format = format;
+		graph.considerIndexes(indexes, count, 1);
+		BOOST_CHECK_EQUAL(graph.indexedGroups, distinct);
+		BOOST_CHECK_EQUAL(graph.completeStats, complete);
+		BOOST_CHECK_EQUAL(graph.combinedBase > 0, combined);
+		BOOST_CHECK_EQUAL(graph.estimate(4, false).groups, 4);
+		if (count == 3)
+		{
+			// A product near the input size does not establish uniqueness.
+			BOOST_CHECK_EQUAL(graph.estimate(1024, false).groups, 128);
+			BOOST_CHECK_EQUAL(graph.estimate(65536, false).groups, 512);
+		}
+	};
+
+	// Missing columns keep the fallback. Duplicated indexes add no new keys.
+	check(2, 32, false, true);
+	check(3, 512, true, true);
+	check(5, 512, true, true);
+
+	// Prefer a joint prefix even when its estimate is lower than the product.
+	indexes[3].idx_count = 2;
+	indexes[3].idx_rpt[1].idx_field = 1;
+	indexes[3].idx_rpt[1].idx_selectivity = 1.0f / 8;
+	check(4, 128, true, true);
+
+	// Overlapping (b,c) must not multiply (a,b) by another factor of b.
+	indexes[4].idx_count = 2;
+	indexes[4].idx_rpt[1].idx_field = 2;
+	indexes[4].idx_rpt[1].idx_selectivity = 1.0f / 32;
+	check(5, 128, true, true);
+	std::swap(indexes[4], indexes[0]);
+	check(5, 128, true, true);
+
+	indexes[3].idx_count = 3;
+	indexes[3].idx_rpt[2].idx_field = 2;
+	indexes[3].idx_rpt[2].idx_selectivity = 1.0f / 64;
+	check(5, 64, true, false);
+	indexes[3].idx_flags = idx_condition | idx_unique;
+	check(5, 128, true, true);
+}
+
+BOOST_AUTO_TEST_CASE(GroupingExpressionStatistics)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	auto& grouping = *source->groupingSets;
+	auto format = Format::newFormat(*pool, 3);
+	format->fmt_desc[0].makeInt64(0);
+
+	FieldNode field(*pool, 1, 7, true);
+	FieldNode indexed(*pool, 0, 7, true);
+	SLONG value = 2;
+	LiteralNode literal(*pool);
+	literal.litDesc.makeLong(0);
+	literal.litDesc.dsc_address = reinterpret_cast<UCHAR*>(&value);
+	ArithmeticNode key(*pool, blr_multiply, false, &field, &literal);
+	ArithmeticNode expression(*pool, blr_multiply, false, &indexed, &literal);
+	grouping.keys[0] = &key;
+
+	index_desc index = {};
+	index.idx_count = 1;
+	index.idx_rpt[0].idx_field = 7;
+	index.idx_rpt[0].idx_selectivity = 1.0f / 64;
+	const auto groups = [&](StreamType stream)
+	{
+		GroupingSetsStream::Graph graph(*pool, grouping, *source->map);
+		graph.format = format;
+		graph.considerIndexes(&index, 1, stream);
+		return graph.estimate(1024, false).groups;
+	};
+
+	BOOST_CHECK_EQUAL(groups(1), 32);
+	index.idx_flags = idx_expression;
+	index.idx_expression_node = &expression;
+	BOOST_CHECK_EQUAL(groups(1), 64);
+	BOOST_CHECK_EQUAL(groups(2), 32);
+	index.idx_flags |= idx_unique;
+	BOOST_CHECK_EQUAL(groups(1), 1024);
+	index.idx_flags |= idx_condition;
+	BOOST_CHECK_EQUAL(groups(1), 32);
+
+	ArithmeticNode shifted(*pool, blr_add, false, &field, &literal);
+	grouping.keys[0] = &shifted;
+	index.idx_flags = idx_expression;
+	BOOST_CHECK_EQUAL(groups(1), 32);
+	index.idx_flags = 0;
+	BOOST_CHECK_EQUAL(groups(1), 64);
+	format->fmt_desc[0].makeDouble();
+	BOOST_CHECK_EQUAL(groups(1), 32);
 }
 
 BOOST_AUTO_TEST_CASE(HashGroupingKeys)

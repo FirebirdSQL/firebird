@@ -572,7 +572,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			{
 				if (idx->idx_flags & idx_expression)
 				{
-					if (!checkIndexExpression(idx, node))
+					if (!checkIndexExpression(idx, node, stream))
 						continue;
 				}
 				else if (!(fieldNode = nodeAs<FieldNode>(node)) || fieldNode->fieldStream != stream)
@@ -990,7 +990,7 @@ bool Retrieval::checkIndexCondition(index_desc& idx, BooleanList& matches) const
 	return (matches.getCount() >= conjunctCount);
 }
 
-bool Retrieval::checkIndexExpression(const index_desc* idx, ValueExprNode* node) const
+bool Retrieval::checkIndexExpression(const index_desc* idx, const ValueExprNode* node, StreamType stream)
 {
 	fb_assert(idx && idx->idx_expression_node);
 
@@ -1896,11 +1896,11 @@ bool Retrieval::matchBoolean(IndexScratch* indexScratch,
 	{
 		// see if one side or the other is matchable to the index expression
 
-		if (!checkIndexExpression(idx, match) ||
+		if (!checkIndexExpression(idx, match, stream) ||
 			(value && !value->computable(csb, stream, false)))
 		{
 			if ((!cmpNode || cmpNode->blrOp != blr_starting) && value &&
-				checkIndexExpression(idx, value) &&
+				checkIndexExpression(idx, value, stream) &&
 				match->computable(csb, stream, false))
 			{
 				std::swap(match, value);
@@ -2600,13 +2600,13 @@ bool Retrieval::validateStarts(IndexScratch* indexScratch,
 			return false;
 		}
 
-		if (!(checkIndexExpression(idx, field) ||
+		if (!(checkIndexExpression(idx, field, stream) ||
 			(value && !value->computable(csb, stream, false))))
 		{
 			// AB: Can we swap de left and right sides by a starting with?
 			// X STARTING WITH 'a' that is never the same as 'a' STARTING WITH X
 			if (value &&
-				checkIndexExpression(idx, value) &&
+				checkIndexExpression(idx, value, stream) &&
 				field->computable(csb, stream, false))
 			{
 				field = value;

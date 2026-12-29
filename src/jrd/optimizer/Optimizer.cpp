@@ -1301,7 +1301,7 @@ void Optimizer::compileRelation(StreamType stream)
 	// use an index to optimize them; retrieve the current format of
 	// all indices at this time so we can determine if it's possible
 
-	const bool needIndices = conjuncts.hasData() || (rse->rse_sorted || rse->rse_aggregate);
+	const bool needIndices = conjuncts.hasData() || rse->rse_sorted || rse->rse_aggregate || groupingGraph;
 
 	const auto tail = &csb->csb_rpt[stream];
 
@@ -1362,11 +1362,8 @@ void Optimizer::compileRelation(StreamType stream)
 		if (idxList.hasData())
 			tail->csb_idx = FB_NEW_POOL(getPool()) IndexDescList(getPool(), idxList);
 
-		if (groupingGraph)
-		{
-			for (const auto& index : idxList)
-				groupingGraph->considerIndex(index, stream);
-		}
+		if (groupingGraph && idxList.hasData())
+			groupingGraph->considerIndexes(idxList.begin(), idxList.getCount(), stream);
 
 		if (tail->csb_plan)
 			markIndices(tail, relation()->getId());
