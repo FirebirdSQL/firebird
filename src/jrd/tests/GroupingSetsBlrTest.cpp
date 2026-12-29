@@ -9,6 +9,7 @@
 #include "../jrd/RecordSourceNodes.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/par_proto.h"
+#include "../jrd/recsrc/RecordSource.h"
 #include "../yvalve/gds_proto.h"
 
 #include <limits>
@@ -372,6 +373,80 @@ BOOST_AUTO_TEST_CASE(CompileAndCopyGroupingSets)
 	BOOST_CHECK_EQUAL(format->fmt_desc[3].dsc_dtype, dtype_int64);
 	BOOST_CHECK(!format->fmt_desc[3].isNullable());
 	BOOST_CHECK_NE(format->fmt_desc[4].dsc_dtype, dtype_unknown);
+}
+
+BOOST_AUTO_TEST_CASE(EmitNullGroupingKeys)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	Record record(*pool, csb->csb_rpt[source->getStream()].csb_format);
+	record.nullify();
+
+	// Reuse a record that still holds non-NULL keys from a previous group.
+	const UCHAR positions[] = {0, 1, 2};
+	impure_value values[3] = {};
+	const auto emit = [&](unsigned occurrence)
+	{
+		record.clearNull(0);
+		record.clearNull(1);
+		GroupingOutput::emit(context, &record, *source->groupingSets, occurrence, values, positions);
+		BOOST_CHECK(record.isNull(0));
+		BOOST_CHECK(record.isNull(1));
+		BOOST_CHECK(!record.isNull(4));	// The aggregate field must be left intact.
+	};
+	const auto read = [&](USHORT id) -> SINT64
+	{
+		dsc field;
+		BOOST_REQUIRE(EVL_field(nullptr, &record, id, &field));
+		if (field.dsc_dtype == dtype_long)
+			return *reinterpret_cast<SLONG*>(field.dsc_address);
+		BOOST_REQUIRE_EQUAL(field.dsc_dtype, dtype_int64);
+		return *reinterpret_cast<SINT64*>(field.dsc_address);
+	};
+
+	record.clearNull(4);	// SUM was already assigned by the aggregate.
+	emit(0);
+	BOOST_CHECK_EQUAL(read(2), 0);
+	BOOST_CHECK_EQUAL(read(3), 0);
+
+	emit(1);
+	BOOST_CHECK_EQUAL(read(2), 0);	// Real NULL in b.
+	BOOST_CHECK_EQUAL(read(3), 4);
+
+	emit(2);
+	BOOST_CHECK_EQUAL(read(2), 1);	// Omitted b.
+	BOOST_CHECK_EQUAL(read(3), 5);
+
+	emit(3);
+	BOOST_CHECK_EQUAL(read(3), 7);
+	emit(0);
+	BOOST_CHECK_EQUAL(read(3), 0);
+}
+
+BOOST_AUTO_TEST_CASE(GroupingSortKeyLayout)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	auto& keys = source->groupingSets->keys;
+	SortedStream::SortMap map(*pool);
+	map.items.getBuffer(2);
+	map.keyItems.getBuffer(4);
+	dsc desc;
+	desc.makeLong(0);
+	map.makeKey(context, 0, keys[1], desc, ORDER_ASC, NULLS_DEFAULT);
+	desc.makeVarying(12, CS_NONE);
+	map.makeKey(context, 1, keys[0], desc, ORDER_ASC, NULLS_DEFAULT);
+	map.finish(map.keyLength + sizeof(FB_UINT64));
+
+	BOOST_CHECK_EQUAL(map.items[0].flagOffset, 0u);
+	BOOST_CHECK_GT(map.items[1].flagOffset, map.keyItems[1].getSkdOffset());
+	BOOST_CHECK_EQUAL(map.keyItems[3].skd_vary_offset, map.keyLength + sizeof(FB_UINT64));
+	BOOST_CHECK_EQUAL(map.length, map.keyItems[3].skd_vary_offset + sizeof(USHORT));
+	BOOST_CHECK(map.flags & SortedStream::FLAG_KEY_VARY);
 }
 
 BOOST_AUTO_TEST_CASE(InterleavedGroupingOutputs)

@@ -823,6 +823,11 @@ namespace Jrd
 			{
 			}
 
+			void makeKey(thread_db* tdbb, unsigned index, NestConst<ValueExprNode> node,
+				dsc descriptor, SortDirection direction, NullsPlacement nullOrder);
+			void finish(ULONG size);
+			void putRecord(thread_db* tdbb, Request* request, UCHAR* data) const;
+
 			ULONG length;			// sort record length
 			ULONG keyLength;		// key length
 			USHORT flags;			// misc sort flags
@@ -1035,7 +1040,17 @@ namespace Jrd
 			return request->getImpure<typename ThisType::Impure>(m_impure);
 		}
 
-		bool evaluateGroup(thread_db* tdbb) const;
+		bool evaluateGroup(thread_db* tdbb) const
+		{
+			return evaluateGroup(tdbb, m_group, m_oneRowWhenEmpty);
+		}
+
+		bool evaluateGroup(thread_db* tdbb, const NestValueArray* group, bool oneRowWhenEmpty) const;
+
+		bool fetchRecord(thread_db* tdbb, Request* /*request*/) const
+		{
+			return m_next->getRecord(tdbb);
+		}
 
 		void aggInit(thread_db* tdbb, Request* request, const MapNode* map) const;
 		bool aggPass(thread_db* tdbb, Request* request,
@@ -1103,6 +1118,51 @@ namespace Jrd
 		void groupRecord(thread_db* /*tdbb*/, Request* /*request*/, bool /*first*/) const
 		{
 		}
+	};
+
+	// Key values are cached in physical grouping order. Output bindings and
+	// grouping indicators always refer to logical key IDs.
+	class GroupingOutput
+	{
+	public:
+		static void emit(thread_db* tdbb, Record* record, const GroupingSetsDesc& grouping,
+			unsigned occurrence, const impure_value* values, const UCHAR* positions);
+	};
+
+	class GroupingSetsStream final : public BaseAggWinStream<GroupingSetsStream, BufferedStream>
+	{
+	public:
+		struct Impure final : public BaseAggWinStream::Impure
+		{
+			NestValueArray* group;
+			Sort* sort;
+			ULONG positionOffset;
+			unsigned nextSet;
+			UCHAR positions[MAX_UCHAR];
+		};
+
+		static bool supports(const RseNode& rse, const GroupingSetsDesc& grouping, const MapNode& map);
+
+		GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next);
+
+		void close(thread_db* tdbb) const override;
+		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+		bool fetchRecord(thread_db* tdbb, Request* request) const;
+
+		void groupRecord(thread_db* /*tdbb*/, Request* /*request*/, bool /*first*/) const
+		{}
+
+	protected:
+		void internalOpen(thread_db* tdbb) const override;
+		bool internalGetRecord(thread_db* tdbb) const override;
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+
+	private:
+		void startSet(thread_db* tdbb, Request* request, Impure* impure, unsigned occurrence) const;
+
+		const GroupingSetsDesc& m_grouping;
+		Firebird::Array<dsc> m_keyDescs;
 	};
 
 	class WindowedStream : public RecordSource

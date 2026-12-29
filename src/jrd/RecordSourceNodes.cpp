@@ -2555,15 +2555,23 @@ bool AggregateSourceNode::containsStream(StreamType checkStream) const
 
 RecordSource* AggregateSourceNode::compile(thread_db* tdbb, Optimizer* opt, bool /*innerSubStream*/)
 {
-	// Do not push HAVING predicates or apply the scalar MIN/MAX shortcut
-	// to grouping sets. Omitted keys are NULL only in the output record.
+	const auto csb = opt->getCompilerScratch();
+
+	// Omitted keys become NULL in the output. Do not push HAVING predicates
+	// into the input or apply the scalar MIN/MAX shortcut here.
 	if (isGroupingSets())
 	{
-		ERR_post(Arg::Gds(isc_wish_list) <<
-			Arg::Gds(isc_random) << "Native grouping sets execution");
+		if (!GroupingSetsStream::supports(*rse, *groupingSets, *map))
+		{
+			ERR_post(Arg::Gds(isc_wish_list) <<
+				Arg::Gds(isc_random) << "Native grouping sets execution for this query");
+		}
+
+		const auto input = opt->compile(rse, nullptr);
+		return FB_NEW_POOL(csb->csb_pool) GroupingSetsStream(tdbb, csb, stream,
+			groupingSets, map, input);
 	}
 
-	const auto csb = opt->getCompilerScratch();
 	rse->rse_sorted = group;
 
 	// AB: Try to distribute items from the HAVING CLAUSE to the WHERE CLAUSE.

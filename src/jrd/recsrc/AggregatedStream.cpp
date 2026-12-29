@@ -147,7 +147,8 @@ bool BaseAggWinStream<ThisType, NextType>::isDependent(const StreamList& streams
 
 // Compute the next aggregated record of a value group.
 template <typename ThisType, typename NextType>
-bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
+bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb,
+	const NestValueArray* group, bool oneRowWhenEmpty) const
 {
 	Request* const request = tdbb->getRequest();
 
@@ -170,7 +171,7 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
 		{
 			impure->state = STATE_EOF;
 
-			if (!m_oneRowWhenEmpty)
+			if (!oneRowWhenEmpty)
 			{
 				if (m_groupMap)
 					aggFinish(tdbb, request, m_groupMap);
@@ -179,7 +180,7 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
 		}
 		else
 		{
-			cacheValues(tdbb, request, m_group, impure->groupValues, DummyAdjustFunctor());
+			cacheValues(tdbb, request, group, impure->groupValues, DummyAdjustFunctor());
 			static_cast<const ThisType*>(this)->groupRecord(tdbb, request, true);
 		}
 
@@ -194,7 +195,7 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
 				// In the case of a group by, look for a change in value of any of
 				// the columns; if we find one, stop aggregating and return what we have.
 
-				if (lookForChange(tdbb, request, m_group, NULL, impure->groupValues))
+				if (lookForChange(tdbb, request, group, NULL, impure->groupValues))
 					impure->state = STATE_FETCHED;
 				else
 					static_cast<const ThisType*>(this)->groupRecord(tdbb, request, false);
@@ -374,10 +375,11 @@ bool BaseAggWinStream<ThisType, NextType>::getNextRecord(thread_db* tdbb, Reques
 		return true;
 	}
 	else
-		return m_next->getRecord(tdbb);
+		return static_cast<const ThisType*>(this)->fetchRecord(tdbb, request);
 }
 
-// Export the template for WindowedStream::WindowStream.
+// Export the template for record sources defined in other translation units.
+template class Jrd::BaseAggWinStream<GroupingSetsStream, BufferedStream>;
 template class Jrd::BaseAggWinStream<WindowedStream::WindowStream, BaseBufferedStream>;
 
 // ------------------------------
