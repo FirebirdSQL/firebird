@@ -1830,10 +1830,13 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 			// RSE, even if a different grouping set omits one of them.
 			const int keyId = spec->findKey(dsqlScratch, node);
 			if (keyId < 0)
-				return node->dsqlFieldRemapper(*this);
+				return remapChildren(node);
 
 			auto mapped = PASS1_post_map(dsqlScratch, keys->items[keyId], context, nullptr);
 			mapped->setNullable = spec->canOmit(keyId);
+			if (mapped->setNullable)
+				++nullableGroupingKeys;
+
 			return mapped;
 		}
 
@@ -1848,6 +1851,7 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 
 		if (match == GroupingKeyMatch::OMITTED)
 		{
+			++nullableGroupingKeys;
 			dsc desc;
 			DsqlDescMaker::fromNode(dsqlScratch, &desc, static_cast<ValueExprNode*>(node), true);
 			auto nullValue = makeTypedNull(desc);
@@ -1863,7 +1867,35 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 		}
 	}
 
-	return node->dsqlFieldRemapper(*this);
+	return remapChildren(node);
+}
+
+ExprNode* FieldRemapper::remapChildren(ExprNode* node)
+{
+	const auto previous = nullableGroupingKeys;
+	auto result = node->dsqlFieldRemapper(*this);
+
+	// Descriptors cached before grouping still describe the input row.
+	// Refresh only ancestors of omitted keys, using each expression's own
+	// NULL rules (e.g. COALESCE may still have a non-NULL result).
+	if (previous != nullableGroupingKeys && result == node && node->getKind() == DmlNode::KIND_VALUE)
+	{
+		const auto value = static_cast<ValueExprNode*>(node);
+		if (const auto cast = nodeAs<CastNode>(value))
+		{
+			dsc source;
+			DsqlDescMaker::fromNode(dsqlScratch, &source, cast->source);
+			cast->castDesc.setNullable(source.isNullable());
+		}
+
+		if (const auto desc = value->dsqlSetableDesc(); desc && !desc->isUnknown())
+		{
+			desc->clear();
+			value->makeDsqlDesc(dsqlScratch);
+		}
+	}
+
+	return result;
 }
 
 

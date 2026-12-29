@@ -2909,7 +2909,7 @@ DeclareSubFuncNode* DeclareSubFuncNode::dsqlPass(DsqlCompilerScratch* dsqlScratc
 
 	blockScratch = FB_NEW_POOL(pool) DsqlCompilerScratch(pool,
 		dsqlScratch->getAttachment(), dsqlScratch->getTransaction(), statement, dsqlScratch);
-	blockScratch->clientDialect = dsqlScratch->clientDialect;
+	blockScratch->inheritCompilationOptions(dsqlScratch);
 	blockScratch->flags |=
 		DsqlCompilerScratch::FLAG_FUNCTION |
 		DsqlCompilerScratch::FLAG_SUB_ROUTINE |
@@ -3257,7 +3257,7 @@ DeclareSubProcNode* DeclareSubProcNode::dsqlPass(DsqlCompilerScratch* dsqlScratc
 
 	blockScratch = FB_NEW_POOL(pool) DsqlCompilerScratch(pool,
 		dsqlScratch->getAttachment(), dsqlScratch->getTransaction(), statement, dsqlScratch);
-	blockScratch->clientDialect = dsqlScratch->clientDialect;
+	blockScratch->inheritCompilationOptions(dsqlScratch);
 	blockScratch->flags |=
 		DsqlCompilerScratch::FLAG_PROCEDURE |
 		DsqlCompilerScratch::FLAG_SUB_ROUTINE |

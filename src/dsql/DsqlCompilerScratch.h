@@ -86,7 +86,7 @@ public:
 	static const unsigned FLAG_BULK_INSERT			= 0x100000;
 	static const unsigned FLAG_POSITIONAL_PARAMS	= 0x200000;
 	static const unsigned FLAG_NAMED_PARAMS			= 0x400000;
-	// Opt in per compiler scratch for BLR tests until native execution is available.
+	// Opt in per statement until native grouping sets are enabled by default.
 	static const unsigned FLAG_NATIVE_GROUPING_SETS	= 0x800000;
 
 	static const unsigned MAX_NESTING = 512;
@@ -138,6 +138,14 @@ protected:
 	}
 
 public:
+	// Local routines and package members compile in their own scratch,
+	// but must use the same SQL dialect and BLR generation mode.
+	void inheritCompilationOptions(const DsqlCompilerScratch* parent)
+	{
+		clientDialect = parent->clientDialect;
+		flags |= parent->flags & FLAG_NATIVE_GROUPING_SETS;
+	}
+
 #ifdef DSQL_DEBUG
 	static void dumpContextStack(const DsqlContextStack* stack);
 #endif

@@ -4,6 +4,7 @@
 #include "../dsql/DsqlCompilerScratch.h"
 #include "../dsql/ExprNodes.h"
 #include "../dsql/GroupingSets.h"
+#include "../dsql/Visitors.h"
 #include "../dsql/dsql.h"
 #include "../dsql/make_proto.h"
 #include "../dsql/pass1_proto.h"
@@ -639,6 +640,63 @@ BOOST_AUTO_TEST_CASE(BoundAliasesAndDistinct)
 		BOOST_REQUIRE(nodeIs<DsqlMapNode>(output->items[1]));
 		BOOST_CHECK(nodeAs<DsqlMapNode>(output->items[1])->setNullable);
 		BOOST_CHECK_EQUAL(parse(aggregate(body)), 0);
+	}
+}
+
+BOOST_AUTO_TEST_CASE(NestedCompilationOptions)
+{
+	auto parent = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+	parent->clientDialect = SQL_DIALECT_V6;
+	parent->flags = DsqlCompilerScratch::FLAG_PROCEDURE;
+
+	for (const bool native : {false, true})
+	{
+		if (native)
+			parent->flags |= DsqlCompilerScratch::FLAG_NATIVE_GROUPING_SETS;
+
+		auto child = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+		child->flags = DsqlCompilerScratch::FLAG_FUNCTION;
+		child->inheritCompilationOptions(parent);
+		BOOST_CHECK_EQUAL(child->clientDialect, parent->clientDialect);
+		BOOST_CHECK_EQUAL(bool(child->flags & DsqlCompilerScratch::FLAG_NATIVE_GROUPING_SETS), native);
+		BOOST_CHECK(child->flags & DsqlCompilerScratch::FLAG_FUNCTION);
+		BOOST_CHECK(!(child->flags & DsqlCompilerScratch::FLAG_PROCEDURE));
+	}
+}
+
+BOOST_AUTO_TEST_CASE(NullableGroupingExpression)
+{
+	// The type of a nested expression can be cached before its key is
+	// replaced by a reference to the grouped row.
+	for (const bool omit : {false, true})
+	{
+		auto scratch = FB_NEW_POOL(*pool) DsqlCompilerScratch(*pool, nullptr, nullptr);
+		scratch->clientDialect = SQL_DIALECT_V6;
+		GroupingSpec spec(*pool);
+		spec.keys->add(MAKE_const_slong(10));
+		GroupingSpec::Set set(*pool);
+		set.dimensions.add(0);
+		spec.sets.add(set);
+		if (omit)
+			spec.sets.add(GroupingSpec::Set(*pool));
+
+		scratch->activeGroupingKeys = spec.keys;
+		scratch->activeGroupingSpec = &spec;
+		auto ctx = FB_NEW_POOL(*pool) dsql_ctx(*pool);
+		FieldRemapper remapper(*pool, scratch, ctx, false);
+
+		auto negated = FB_NEW_POOL(*pool) NegateNode(*pool, MAKE_const_slong(10));
+		auto cast = FB_NEW_POOL(*pool) CastNode(*pool, negated);
+		cast->castDesc.makeInt64(0);
+		DsqlDescMaker::fromNode(scratch, negated);
+		DsqlDescMaker::fromNode(scratch, cast);
+		BOOST_REQUIRE(!cast->getDsqlDesc().isNullable());
+
+		BOOST_REQUIRE(remapper.visit(cast) == cast);
+		BOOST_CHECK_EQUAL(negated->getDsqlDesc().isNullable(), omit);
+		BOOST_CHECK_EQUAL(cast->getDsqlDesc().isNullable(), omit);
+		BOOST_CHECK_EQUAL(cast->getDsqlDesc().dsc_dtype, dtype_int64);
+		BOOST_CHECK(!spec.keys->items[0]->getDsqlDesc().isNullable());
 	}
 }
 
