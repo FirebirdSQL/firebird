@@ -55,6 +55,7 @@ namespace
 		item.owner = par->par_owner_name.c_str();
 		item.alias = par->par_alias.c_str();
 		item.schema = par->par_rel_name.schema.c_str();
+		item.package = par->par_rel_name.package.c_str();
 
 		const auto desc = &par->par_desc;
 

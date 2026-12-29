@@ -322,6 +322,7 @@ type
 	IMessageMetadata_getAlignmentPtr = function(this: IMessageMetadata; status: IStatus): Cardinal; cdecl;
 	IMessageMetadata_getAlignedLengthPtr = function(this: IMessageMetadata; status: IStatus): Cardinal; cdecl;
 	IMessageMetadata_getSchemaPtr = function(this: IMessageMetadata; status: IStatus; index: Cardinal): PAnsiChar; cdecl;
+	IMessageMetadata_getPackagePtr = function(this: IMessageMetadata; status: IStatus; index: Cardinal): PAnsiChar; cdecl;
 	IMetadataBuilder_setTypePtr = procedure(this: IMetadataBuilder; status: IStatus; index: Cardinal; type_: Cardinal); cdecl;
 	IMetadataBuilder_setSubTypePtr = procedure(this: IMetadataBuilder; status: IStatus; index: Cardinal; subType: Integer); cdecl;
 	IMetadataBuilder_setLengthPtr = procedure(this: IMetadataBuilder; status: IStatus; index: Cardinal; length: Cardinal); cdecl;
@@ -337,6 +338,7 @@ type
 	IMetadataBuilder_setOwnerPtr = procedure(this: IMetadataBuilder; status: IStatus; index: Cardinal; owner: PAnsiChar); cdecl;
 	IMetadataBuilder_setAliasPtr = procedure(this: IMetadataBuilder; status: IStatus; index: Cardinal; alias: PAnsiChar); cdecl;
 	IMetadataBuilder_setSchemaPtr = procedure(this: IMetadataBuilder; status: IStatus; index: Cardinal; schema: PAnsiChar); cdecl;
+	IMetadataBuilder_setPackagePtr = procedure(this: IMetadataBuilder; status: IStatus; index: Cardinal; packageName: PAnsiChar); cdecl;
 	IResultSet_fetchNextPtr = function(this: IResultSet; status: IStatus; message: Pointer): Integer; cdecl;
 	IResultSet_fetchPriorPtr = function(this: IResultSet; status: IStatus; message: Pointer): Integer; cdecl;
 	IResultSet_fetchFirstPtr = function(this: IResultSet; status: IStatus; message: Pointer): Integer; cdecl;
@@ -1402,6 +1404,7 @@ type
 		getAlignment: IMessageMetadata_getAlignmentPtr;
 		getAlignedLength: IMessageMetadata_getAlignedLengthPtr;
 		getSchema: IMessageMetadata_getSchemaPtr;
+		getPackage: IMessageMetadata_getPackagePtr;
 	end;
 
 	IMessageMetadata = class(IReferenceCounted)
@@ -1425,6 +1428,7 @@ type
 		function getAlignment(status: IStatus): Cardinal;
 		function getAlignedLength(status: IStatus): Cardinal;
 		function getSchema(status: IStatus; index: Cardinal): PAnsiChar;
+		function getPackage(status: IStatus; index: Cardinal): PAnsiChar;
 	end;
 
 	IMessageMetadataImpl = class(IMessageMetadata)
@@ -1450,6 +1454,7 @@ type
 		function getAlignment(status: IStatus): Cardinal; virtual; abstract;
 		function getAlignedLength(status: IStatus): Cardinal; virtual; abstract;
 		function getSchema(status: IStatus; index: Cardinal): PAnsiChar; virtual; abstract;
+		function getPackage(status: IStatus; index: Cardinal): PAnsiChar; virtual; abstract;
 	end;
 
 	MetadataBuilderVTable = class(ReferenceCountedVTable)
@@ -1468,6 +1473,7 @@ type
 		setOwner: IMetadataBuilder_setOwnerPtr;
 		setAlias: IMetadataBuilder_setAliasPtr;
 		setSchema: IMetadataBuilder_setSchemaPtr;
+		setPackage: IMetadataBuilder_setPackagePtr;
 	end;
 
 	IMetadataBuilder = class(IReferenceCounted)
@@ -1488,6 +1494,7 @@ type
 		procedure setOwner(status: IStatus; index: Cardinal; owner: PAnsiChar);
 		procedure setAlias(status: IStatus; index: Cardinal; alias: PAnsiChar);
 		procedure setSchema(status: IStatus; index: Cardinal; schema: PAnsiChar);
+		procedure setPackage(status: IStatus; index: Cardinal; packageName: PAnsiChar);
 	end;
 
 	IMetadataBuilderImpl = class(IMetadataBuilder)
@@ -1510,6 +1517,7 @@ type
 		procedure setOwner(status: IStatus; index: Cardinal; owner: PAnsiChar); virtual; abstract;
 		procedure setAlias(status: IStatus; index: Cardinal; alias: PAnsiChar); virtual; abstract;
 		procedure setSchema(status: IStatus; index: Cardinal; schema: PAnsiChar); virtual; abstract;
+		procedure setPackage(status: IStatus; index: Cardinal; packageName: PAnsiChar); virtual; abstract;
 	end;
 
 	ResultSetVTable = class(ReferenceCountedVTable)
@@ -5046,6 +5054,7 @@ const
 	isc_info_sql_exec_path_blr_bytes = byte(31);
 	isc_info_sql_exec_path_blr_text = byte(32);
 	isc_info_sql_relation_schema = byte(33);
+	isc_info_sql_relation_package = byte(34);
 	isc_info_sql_stmt_select = byte(1);
 	isc_info_sql_stmt_insert = byte(2);
 	isc_info_sql_stmt_update = byte(3);
@@ -7324,6 +7333,18 @@ begin
 	FbException.checkException(status);
 end;
 
+function IMessageMetadata.getPackage(status: IStatus; index: Cardinal): PAnsiChar;
+begin
+	if (vTable.version < 5) then begin
+		FbException.setVersionError(status, 'IMessageMetadata', vTable.version, 5);
+		Result := nil;
+	end
+	else begin
+		Result := MessageMetadataVTable(vTable).getPackage(Self, status, index);
+	end;
+	FbException.checkException(status);
+end;
+
 procedure IMetadataBuilder.setType(status: IStatus; index: Cardinal; type_: Cardinal);
 begin
 	MetadataBuilderVTable(vTable).setType(Self, status, index, type_);
@@ -7435,6 +7456,17 @@ begin
 	end
 	else begin
 		MetadataBuilderVTable(vTable).setSchema(Self, status, index, schema);
+	end;
+	FbException.checkException(status);
+end;
+
+procedure IMetadataBuilder.setPackage(status: IStatus; index: Cardinal; packageName: PAnsiChar);
+begin
+	if (vTable.version < 5) then begin
+		FbException.setVersionError(status, 'IMetadataBuilder', vTable.version, 5);
+	end
+	else begin
+		MetadataBuilderVTable(vTable).setPackage(Self, status, index, packageName);
 	end;
 	FbException.checkException(status);
 end;
@@ -11951,6 +11983,16 @@ begin
 	end
 end;
 
+function IMessageMetadataImpl_getPackageDispatcher(this: IMessageMetadata; status: IStatus; index: Cardinal): PAnsiChar; cdecl;
+begin
+	Result := nil;
+	try
+		Result := IMessageMetadataImpl(this).getPackage(status, index);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
 var
 	IMessageMetadataImpl_vTable: MessageMetadataVTable;
 
@@ -12110,6 +12152,15 @@ procedure IMetadataBuilderImpl_setSchemaDispatcher(this: IMetadataBuilder; statu
 begin
 	try
 		IMetadataBuilderImpl(this).setSchema(status, index, schema);
+	except
+		on e: Exception do FbException.catchException(status, e);
+	end
+end;
+
+procedure IMetadataBuilderImpl_setPackageDispatcher(this: IMetadataBuilder; status: IStatus; index: Cardinal; packageName: PAnsiChar); cdecl;
+begin
+	try
+		IMetadataBuilderImpl(this).setPackage(status, index, packageName);
 	except
 		on e: Exception do FbException.catchException(status, e);
 	end
@@ -18659,6 +18710,7 @@ initialization
 	IMessageMetadataImpl_vTable.getAlignment := @IMessageMetadataImpl_getAlignmentDispatcher;
 	IMessageMetadataImpl_vTable.getAlignedLength := @IMessageMetadataImpl_getAlignedLengthDispatcher;
 	IMessageMetadataImpl_vTable.getSchema := @IMessageMetadataImpl_getSchemaDispatcher;
+	IMessageMetadataImpl_vTable.getPackage := @IMessageMetadataImpl_getPackageDispatcher;
 
 	IMetadataBuilderImpl_vTable := MetadataBuilderVTable.create;
 	IMetadataBuilderImpl_vTable.version := 5;
@@ -18679,6 +18731,7 @@ initialization
 	IMetadataBuilderImpl_vTable.setOwner := @IMetadataBuilderImpl_setOwnerDispatcher;
 	IMetadataBuilderImpl_vTable.setAlias := @IMetadataBuilderImpl_setAliasDispatcher;
 	IMetadataBuilderImpl_vTable.setSchema := @IMetadataBuilderImpl_setSchemaDispatcher;
+	IMetadataBuilderImpl_vTable.setPackage := @IMetadataBuilderImpl_setPackageDispatcher;
 
 	IResultSetImpl_vTable := ResultSetVTable.create;
 	IResultSetImpl_vTable.version := 5;

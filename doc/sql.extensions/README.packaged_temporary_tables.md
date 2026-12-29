@@ -139,6 +139,14 @@ Tools that inspect metadata should use these columns when present.
 
 In monitoring, packaged temporary tables are reported as `GLOBAL TEMPORARY` in `MON$TABLE_STATS.MON$TABLE_TYPE`.
 
+## Statement column information
+
+The source of a column of a prepared statement may be a packaged temporary table. In this case, its package name is
+returned by the statement information item `isc_info_sql_relation_package` and by the method
+`IMessageMetadata::getPackage`. For relations that do not belong to a package, the returned name is empty.
+
+The same applies to columns of packaged selectable procedures, as their names are already returned in the relation name.
+
 ## Example
 
 ```sql

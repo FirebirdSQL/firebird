@@ -1397,6 +1397,7 @@ namespace Firebird
 			unsigned (CLOOP_CARG *getAlignment)(IMessageMetadata* self, IStatus* status) CLOOP_NOEXCEPT;
 			unsigned (CLOOP_CARG *getAlignedLength)(IMessageMetadata* self, IStatus* status) CLOOP_NOEXCEPT;
 			const char* (CLOOP_CARG *getSchema)(IMessageMetadata* self, IStatus* status, unsigned index) CLOOP_NOEXCEPT;
+			const char* (CLOOP_CARG *getPackage)(IMessageMetadata* self, IStatus* status, unsigned index) CLOOP_NOEXCEPT;
 		};
 
 	protected:
@@ -1573,6 +1574,20 @@ namespace Firebird
 			StatusType::checkException(status);
 			return ret;
 		}
+
+		template <typename StatusType> const char* getPackage(StatusType* status, unsigned index)
+		{
+			if (cloopVTable->version < 5)
+			{
+				StatusType::setVersionError(status, "IMessageMetadata", cloopVTable->version, 5);
+				StatusType::checkException(status);
+				return 0;
+			}
+			StatusType::clearException(status);
+			const char* ret = static_cast<VTable*>(this->cloopVTable)->getPackage(this, status, index);
+			StatusType::checkException(status);
+			return ret;
+		}
 	};
 
 #define FIREBIRD_IMETADATA_BUILDER_VERSION 5u
@@ -1597,6 +1612,7 @@ namespace Firebird
 			void (CLOOP_CARG *setOwner)(IMetadataBuilder* self, IStatus* status, unsigned index, const char* owner) CLOOP_NOEXCEPT;
 			void (CLOOP_CARG *setAlias)(IMetadataBuilder* self, IStatus* status, unsigned index, const char* alias) CLOOP_NOEXCEPT;
 			void (CLOOP_CARG *setSchema)(IMetadataBuilder* self, IStatus* status, unsigned index, const char* schema) CLOOP_NOEXCEPT;
+			void (CLOOP_CARG *setPackage)(IMetadataBuilder* self, IStatus* status, unsigned index, const char* packageName) CLOOP_NOEXCEPT;
 		};
 
 	protected:
@@ -1746,6 +1762,19 @@ namespace Firebird
 			}
 			StatusType::clearException(status);
 			static_cast<VTable*>(this->cloopVTable)->setSchema(this, status, index, schema);
+			StatusType::checkException(status);
+		}
+
+		template <typename StatusType> void setPackage(StatusType* status, unsigned index, const char* packageName)
+		{
+			if (cloopVTable->version < 5)
+			{
+				StatusType::setVersionError(status, "IMetadataBuilder", cloopVTable->version, 5);
+				StatusType::checkException(status);
+				return;
+			}
+			StatusType::clearException(status);
+			static_cast<VTable*>(this->cloopVTable)->setPackage(this, status, index, packageName);
 			StatusType::checkException(status);
 		}
 	};
@@ -10308,6 +10337,7 @@ namespace Firebird
 					this->getAlignment = &Name::cloopgetAlignmentDispatcher;
 					this->getAlignedLength = &Name::cloopgetAlignedLengthDispatcher;
 					this->getSchema = &Name::cloopgetSchemaDispatcher;
+					this->getPackage = &Name::cloopgetPackageDispatcher;
 				}
 			} vTable;
 
@@ -10584,6 +10614,21 @@ namespace Firebird
 			}
 		}
 
+		static const char* CLOOP_CARG cloopgetPackageDispatcher(IMessageMetadata* self, IStatus* status, unsigned index) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				return static_cast<Name*>(self)->Name::getPackage(&status2, index);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+				return static_cast<const char*>(0);
+			}
+		}
+
 		static void CLOOP_CARG cloopaddRefDispatcher(IReferenceCounted* self) CLOOP_NOEXCEPT
 		{
 			try
@@ -10641,6 +10686,7 @@ namespace Firebird
 		virtual unsigned getAlignment(StatusType* status) = 0;
 		virtual unsigned getAlignedLength(StatusType* status) = 0;
 		virtual const char* getSchema(StatusType* status, unsigned index) = 0;
+		virtual const char* getPackage(StatusType* status, unsigned index) = 0;
 	};
 
 	template <typename Name, typename StatusType, typename Base>
@@ -10673,6 +10719,7 @@ namespace Firebird
 					this->setOwner = &Name::cloopsetOwnerDispatcher;
 					this->setAlias = &Name::cloopsetAliasDispatcher;
 					this->setSchema = &Name::cloopsetSchemaDispatcher;
+					this->setPackage = &Name::cloopsetPackageDispatcher;
 				}
 			} vTable;
 
@@ -10891,6 +10938,20 @@ namespace Firebird
 			}
 		}
 
+		static void CLOOP_CARG cloopsetPackageDispatcher(IMetadataBuilder* self, IStatus* status, unsigned index, const char* packageName) CLOOP_NOEXCEPT
+		{
+			StatusType status2(status);
+
+			try
+			{
+				static_cast<Name*>(self)->Name::setPackage(&status2, index, packageName);
+			}
+			catch (...)
+			{
+				StatusType::catchException(&status2);
+			}
+		}
+
 		static void CLOOP_CARG cloopaddRefDispatcher(IReferenceCounted* self) CLOOP_NOEXCEPT
 		{
 			try
@@ -10945,6 +11006,7 @@ namespace Firebird
 		virtual void setOwner(StatusType* status, unsigned index, const char* owner) = 0;
 		virtual void setAlias(StatusType* status, unsigned index, const char* alias) = 0;
 		virtual void setSchema(StatusType* status, unsigned index, const char* schema) = 0;
+		virtual void setPackage(StatusType* status, unsigned index, const char* packageName) = 0;
 	};
 
 	template <typename Name, typename StatusType, typename Base>

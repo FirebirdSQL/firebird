@@ -164,6 +164,21 @@ void MetadataBuilder::setSchema(CheckStatusWrapper* status, unsigned index, cons
 	}
 }
 
+void MetadataBuilder::setPackage(CheckStatusWrapper* status, unsigned index, const char* packageName)
+{
+	try
+	{
+		MutexLockGuard g(mtx, FB_FUNCTION);
+
+		indexError(index, "setPackage");
+		msgMetadata->items[index].package = packageName;
+	}
+	catch (const Exception& ex)
+	{
+		ex.stuffException(status);
+	}
+}
+
 void MetadataBuilder::setRelation(CheckStatusWrapper* status, unsigned index, const char* relation)
 {
 	try
@@ -423,6 +438,9 @@ void MsgMetadata::assign(IMessageMetadata* from)
 		check(&status);
 
 		items[index].schema = from->getSchema(&status, index);
+		check(&status);
+
+		items[index].package = from->getPackage(&status, index);
 		check(&status);
 
 		items[index].relation = from->getRelation(&status, index);

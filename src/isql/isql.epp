@@ -8008,12 +8008,18 @@ static void print_message(Firebird::IMessageMetadata* msg, const char* dir)
 
 		const auto schema = isqlGlob.major_ods >= ODS_VERSION14 ?
 			msg->getSchema(fbStatus, i) : "";
+		const auto package = isqlGlob.major_ods >= ODS_VERSION14 ?
+			msg->getPackage(fbStatus, i) : "";
 
 		isqlGlob.printf("\n");
 		isqlGlob.printf("  :  name: %s  alias: %s\n",
 				msg->getField(fbStatus, i), msg->getAlias(fbStatus, i));
-		isqlGlob.printf("  : table: %s  schema: %s  owner: %s\n",
-				msg->getRelation(fbStatus, i), schema, msg->getOwner(fbStatus, i));
+		isqlGlob.printf("  : table: %s  schema: %s", msg->getRelation(fbStatus, i), schema);
+
+		if (package && package[0])
+			isqlGlob.printf("  package: %s", package);
+
+		isqlGlob.printf("  owner: %s\n", msg->getOwner(fbStatus, i));
 	}
 }
 

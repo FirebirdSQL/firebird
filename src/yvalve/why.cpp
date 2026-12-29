@@ -150,6 +150,7 @@ public:
 	unsigned getCount(CheckStatusWrapper* status) override;
 	const char* getField(CheckStatusWrapper* status, unsigned index) override;
 	const char* getSchema(CheckStatusWrapper* status, unsigned index) override;
+	const char* getPackage(CheckStatusWrapper* status, unsigned index) override;
 	const char* getRelation(CheckStatusWrapper* status, unsigned index) override;
 	const char* getOwner(CheckStatusWrapper* status, unsigned index) override;
 	const char* getAlias(CheckStatusWrapper* status, unsigned index) override;
@@ -270,6 +271,11 @@ const char* SQLDAMetadata::getField(CheckStatusWrapper* status, unsigned index)
 }
 
 const char* SQLDAMetadata::getSchema(CheckStatusWrapper* status, unsigned index)
+{
+	return "";
+}
+
+const char* SQLDAMetadata::getPackage(CheckStatusWrapper* status, unsigned index)
 {
 	return "";
 }
