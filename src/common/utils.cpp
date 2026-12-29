@@ -51,6 +51,7 @@
 #include "../common/os/fbsyslog.h"
 #include "../common/StatusArg.h"
 #include "../common/os/os_utils.h"
+#include "../common/classes/fb_tls.h"
 #include "../dsql/sqlda_pub.h"
 
 #ifdef WIN_NT
@@ -1824,6 +1825,8 @@ static bool hasStackSpace(const StackSize current, const StackSize limit)
 		return current >= limit;
 }
 
+static TLS_DECLARE(StackSize, cachedLimit);
+
 } // namespace ThreadStack
 
 void checkThreadStackDepth()
@@ -1839,7 +1842,12 @@ void checkThreadStackDepth()
 #endif
 
 	// One stack per thread. This is valid unless SwitchToFiber/swapcontext/Boost.Context is used (witch is not)
-	const ThreadStack::StackSize limit = ThreadStack::getStackLimit();
+	ThreadStack::StackSize limit = TLS_GET(ThreadStack::cachedLimit);
+	if (limit == 0)
+	{
+		limit = ThreadStack::getStackLimit();
+		TLS_SET(ThreadStack::cachedLimit, limit);
+	}
 
 	if (!ThreadStack::hasStackSpace(current, limit))
 		Firebird::status_exception::raise(Firebird::Arg::Gds(isc_random) << "The statement is too deeply nested");
