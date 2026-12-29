@@ -187,6 +187,8 @@ class StatefulAggNode : public AggNode
 	friend class AggregateState;
 
 public:
+	// Some accumulators require the original group order even without merging.
+	virtual bool supportsRollup() const { return true; }
 	virtual bool supportsMerge() const = 0;
 	virtual bool supportsPartial() const { return false; }
 
@@ -246,7 +248,7 @@ protected:
 private:
 	void outputDesc(dsc* desc) const;
 	ULONG tempImpure;
-	bool m_exact = false;
+	UCHAR m_inputType = dtype_unknown;
 };
 
 class ListAggNode final : public AggNode
@@ -497,6 +499,7 @@ public:
 	dsc* aggExecute(thread_db* tdbb, Request* request) const override;
 
 	const StatefulAggNode* getIndependentAgg() const override;
+	bool supportsRollup() const override;
 	bool supportsMerge() const override;
 	bool supportsPartial() const override { return supportsMerge(); }
 	bool supportsAggRemove(bool ignoreOrder) const override;

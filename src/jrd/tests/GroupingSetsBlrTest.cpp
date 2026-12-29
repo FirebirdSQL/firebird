@@ -1106,6 +1106,59 @@ BOOST_AUTO_TEST_CASE(GroupingSetDependencies)
 	BOOST_CHECK(!plan({7, 3, 6, 0}));
 }
 
+BOOST_AUTO_TEST_CASE(GroupingSetSharedSorts)
+{
+	const auto blr = aggregate(rollup);
+	AutoPtr<CompilerScratch> csb(parseBlr(blr));
+	auto source = static_cast<AggregateSourceNode*>(csb->csb_node);
+	source->pass1(context, csb);
+	source->pass2Rse(context, csb);
+	auto& grouping = *source->groupingSets;
+	const auto plan = [&](const Bytes& masks)
+	{
+		grouping.setCount = static_cast<USHORT>(masks.size());
+		grouping.masks.clear();
+		grouping.masks.add(masks.data(), grouping.setCount);
+		return GroupingSetsStream::makeGraph(context, csb, grouping, *source->map, source->getInputRse());
+	};
+
+	LiteralNode arg(*pool);
+	arg.litDesc.makeDouble();
+	SumAggNode sum(*pool, false, false, &arg);
+	dsc desc;
+	sum.getDesc(context, nullptr, &desc);
+	source->map->sourceList[0] = &sum;
+	source->map->sourceList.add(FB_NEW_POOL(*pool) CountAggNode(*pool, false, false));
+
+	const auto graph = plan({0, 3, 5, 6, 7, 4, 2, 1, 0, 7});
+	BOOST_REQUIRE(graph);
+	BOOST_REQUIRE_EQUAL(graph->perLevel.getCount(), 2u);
+	BOOST_CHECK(graph->perLevel[0]);
+	BOOST_CHECK(!graph->perLevel[1]);
+	BOOST_CHECK_EQUAL(graph->steps.getCount(), 8u);
+	BOOST_CHECK_EQUAL(graph->chains, 3u);
+	BOOST_CHECK_EQUAL(graph->roots, graph->chains);
+	BOOST_CHECK_EQUAL(graph->steps.front().length, 3u);
+	BOOST_CHECK_EQUAL(graph->buffers, 0u);
+	for (const auto& step : graph->steps)
+	{
+		BOOST_CHECK(!step.save);
+		BOOST_CHECK_EQUAL(step.chained, step.parent != MAX_USHORT);
+		const auto mask = grouping.masks[step.occurrence];
+		BOOST_CHECK_EQUAL(step.copies, mask == 0 || mask == 7 ? 2u : 1u);
+	}
+
+	const auto sparse = plan({3, 6, 2, 0});
+	BOOST_REQUIRE(sparse);
+	BOOST_CHECK_EQUAL(sparse->chains, 2u);
+	BOOST_CHECK_EQUAL(sparse->buffers, 0u);
+	BOOST_CHECK(!plan({3, 4}));
+
+	arg.litDesc.makeInt128(0, &MAX_Int128);
+	sum.getDesc(context, nullptr, &desc);
+	BOOST_CHECK(!plan({7, 3, 6, 0}));
+}
+
 BOOST_AUTO_TEST_CASE(GroupingSetChainSchedule)
 {
 	const auto blr = aggregate(rollup);
@@ -1527,7 +1580,10 @@ BOOST_AUTO_TEST_CASE(IndependentStateEligibility)
 	arg.litDesc.makeDouble();
 	SumAggNode floating(*pool, false, false, &arg);
 	floating.getDesc(context, nullptr, &desc);
-	BOOST_CHECK(!state.init(floating));
+	BOOST_REQUIRE(state.init(floating));
+	BOOST_CHECK(!floating.supportsMerge());
+	BOOST_CHECK(!floating.supportsPartial());
+	state.finish();
 	arg.litDesc.makeDecimal128();
 	SumAggNode decimal(*pool, false, false, &arg);
 	decimal.getDesc(context, nullptr, &desc);
@@ -1953,6 +2009,50 @@ BOOST_AUTO_TEST_CASE(MergeWideTotals)
 	left.pass(context, nullptr);
 	BOOST_CHECK_EQUAL(readInt64(left, -3), 0);
 	left.finish();
+}
+
+BOOST_AUTO_TEST_CASE(FloatingPointLevels)
+{
+	LiteralNode arg(*pool);
+	double value = 2.5;
+	arg.litDesc.makeDouble(&value);
+	SumAggNode sum(*pool, false, false, &arg);
+	AvgAggNode avg(*pool, false, false, &arg);
+	StatefulAggNode* nodes[] = {&sum, &avg};
+	for (auto node : nodes)
+	{
+		dsc desc;
+		node->getDesc(context, nullptr, &desc);
+		BOOST_CHECK_EQUAL(desc.dsc_dtype, dtype_double);
+		BOOST_CHECK(!node->supportsMerge());
+		BOOST_CHECK(!node->supportsPartial());
+		AggregateState detail, total;
+		BOOST_REQUIRE(detail.init(*node));
+		BOOST_REQUIRE(total.init(*node));
+		impure_value temp = {};
+		detail.accumulate(context, nullptr);
+		BOOST_CHECK(!detail.result(temp));
+		value = 2.5;
+		detail.accumulate(context, &arg.litDesc);
+		total.accumulate(context, &arg.litDesc);
+		BOOST_CHECK(!total.merge(context, detail));
+		value = -1;
+		total.accumulate(context, &arg.litDesc);
+		const auto read = [&](AggregateState& state)
+		{
+			const auto result = state.result(temp);
+			BOOST_REQUIRE(result);
+			BOOST_REQUIRE_EQUAL(result->dsc_dtype, dtype_double);
+			return *reinterpret_cast<const double*>(result->dsc_address);
+		};
+		BOOST_CHECK_EQUAL(read(detail), 2.5);
+		const double expected = node == &sum ? 1.5 : 0.75;
+		BOOST_CHECK_EQUAL(read(total), expected);
+		// Repeated grouping sets may finalize the same average more than once.
+		BOOST_CHECK_EQUAL(read(total), expected);
+		detail.finish();
+		total.finish();
+	}
 }
 
 BOOST_AUTO_TEST_CASE(MergeCompatibility)

@@ -1155,7 +1155,7 @@ namespace Jrd
 			USHORT copies;
 			USHORT parent;		// earlier step or MAX_USHORT for the input buffer
 			UCHAR length;		// prefix length in the current chain
-			bool chained : 1;	// merge the preceding level without a sort
+			bool chained : 1;	// share the preceding level's sort
 			bool save : 1;		// a different chain needs this level
 			bool lastChild : 1;
 		};
@@ -1178,7 +1178,7 @@ namespace Jrd
 		struct Graph
 		{
 			Graph(MemoryPool& pool, const GroupingSetsDesc& desc, const MapNode& aMap)
-				: steps(pool), grouping(desc), map(aMap)
+				: steps(pool), perLevel(pool), grouping(desc), map(aMap)
 			{}
 
 			void considerIndexes(const index_desc* indexes, unsigned count, StreamType stream);
@@ -1186,6 +1186,8 @@ namespace Jrd
 			Estimate estimate(double rows, bool firstRows) const;
 
 			Firebird::Array<Step> steps;
+			// Empty when all aggregates can share partial states across chains.
+			Firebird::Array<bool> perLevel;
 			const GroupingSetsDesc& grouping;
 			const MapNode& map;
 			const Format* format = nullptr;

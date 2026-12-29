@@ -1635,7 +1635,7 @@ void AvgAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 void AvgAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	arg->getDesc(tdbb, csb, desc);
-	m_exact = desc->isExact() && desc->dsc_dtype != dtype_int128;
+	m_inputType = desc->dsc_dtype;
 	outputDesc(desc);
 
 	switch (desc->dsc_dtype)
@@ -1764,12 +1764,14 @@ string AvgAggNode::internalPrint(NodePrinter& printer) const
 
 const StatefulAggNode* AvgAggNode::getIndependentAgg() const
 {
-	return m_exact && !distinct && !sort && !dialect1 ? this : nullptr;
+	const bool supported = (DTYPE_IS_EXACT(m_inputType) && m_inputType != dtype_int128) ||
+		DTYPE_IS_APPROX(m_inputType);
+	return supported && !distinct && !sort && !dialect1 ? this : nullptr;
 }
 
 bool AvgAggNode::supportsMerge() const
 {
-	return getIndependentAgg() != nullptr;
+	return DTYPE_IS_EXACT(m_inputType) && getIndependentAgg();
 }
 
 void AvgAggNode::initState(impure_value_ex& state) const
@@ -1804,6 +1806,13 @@ dsc* AvgAggNode::getResult(impure_value_ex& state, impure_value& temp) const
 {
 	if (!state.vlux_count)
 		return nullptr;
+
+	if (DTYPE_IS_APPROX(m_inputType))
+	{
+		fb_assert(state.vlu_desc.dsc_dtype == dtype_double);
+		temp.make_double(state.vlu_misc.vlu_double / state.vlux_count);
+		return &temp.vlu_desc;
+	}
 
 	// Exact inputs through BIGINT use an INT128 total and return a scaled BIGINT.
 	temp.make_int64(averageInt128(state).toInt64(0), nodScale);
@@ -3354,7 +3363,7 @@ void SumAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 void SumAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	arg->getDesc(tdbb, csb, desc);
-	m_inputType = desc->isExact() ? desc->dsc_dtype : dtype_unknown;
+	m_inputType = desc->dsc_dtype;
 
 	if (DTYPE_IS_DECFLOAT(desc->dsc_dtype))
 	{
@@ -3492,13 +3501,20 @@ string SumAggNode::internalPrint(NodePrinter& printer) const
 
 const StatefulAggNode* SumAggNode::getIndependentAgg() const
 {
-	return m_inputType != dtype_unknown && !distinct && !sort && !dialect1 ? this : nullptr;
+	const bool supported = DTYPE_IS_EXACT(m_inputType) || DTYPE_IS_APPROX(m_inputType);
+	return supported && !distinct && !sort && !dialect1 ? this : nullptr;
+}
+
+bool SumAggNode::supportsRollup() const
+{
+	// An INT128 input has no wider accumulator. A new subtotal order
+	// can introduce or hide an intermediate overflow.
+	return m_inputType != dtype_int128;
 }
 
 bool SumAggNode::supportsMerge() const
 {
-	// An INT128 input can overflow even in an intermediate partial sum.
-	return m_inputType != dtype_int128 && getIndependentAgg();
+	return DTYPE_IS_EXACT(m_inputType) && supportsRollup() && getIndependentAgg();
 }
 
 void SumAggNode::initState(impure_value_ex& state) const
@@ -3515,7 +3531,7 @@ void SumAggNode::initState(impure_value_ex& state) const
 void SumAggNode::addValue(thread_db* tdbb, State& state, const dsc* value) const
 {
 	addToTotal(tdbb, state, value);
-	if (!(nodFlags & FLAG_INT128))
+	if (!(nodFlags & (FLAG_INT128 | FLAG_DOUBLE)))
 	{
 		state.minPrefix = MIN(state.minPrefix, state.vlu_misc.vlu_int64);
 		state.maxPrefix = MAX(state.maxPrefix, state.vlu_misc.vlu_int64);

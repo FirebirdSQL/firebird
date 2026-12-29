@@ -317,7 +317,7 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 		else
 		{
 			const auto independent = agg->getIndependentAgg();
-			if (!independent)
+			if (!independent || !independent->supportsRollup())
 				return nullptr;
 
 			const bool merge = levelCount > 1 && independent->supportsMerge();
@@ -400,10 +400,6 @@ RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb
 				return nullptr;
 			}
 		}
-		// SUM(INT128) has no wider accumulator. A different input order
-		// for a subtotal can introduce or hide an intermediate overflow.
-		else if (agg->aggInfo.blr == blr_agg_total && item.desc.dsc_dtype == dtype_int128)
-			return nullptr;
 
 		reserve(item.desc, length);
 	}
@@ -945,8 +941,15 @@ void RollupStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 			m_plan.stateCount() - m_plan.mergeCount, unsigned(m_plan.distinct.getCount()));
 		line += details;
 	}
-	else if (m_plan.mergeCount)
+	else if (m_plan.mergeCount == m_plan.stateCount() && m_plan.mergeCount)
 		line += ", state merge";
+	else if (m_plan.levels.getCount() > 1 && m_plan.stateCount())
+	{
+		string details;
+		details.printf(", merged: %u, per level: %u", m_plan.mergeCount,
+			m_plan.stateCount() - m_plan.mergeCount);
+		line += details;
+	}
 	if (m_plan.subqueryArguments)
 		line += ", subquery arguments";
 	string order;
