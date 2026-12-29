@@ -88,6 +88,8 @@ public:
 
 public:
 	bool unique;						// sort uses unique key - for DISTINCT and GROUP BY
+	// Optional aggregate order. Keys up to the same prefix boundary are interchangeable.
+	const UCHAR* groupingEnds = nullptr;
 	NestValueArray expressions;			// sort expressions
 	Firebird::Array<SortDirection> direction;	// rse_order_*
 	Firebird::Array<NullsPlacement> nullOrder;	// rse_nulls_*
@@ -984,7 +986,7 @@ public:
 	NestConst<BoolExprNode> rse_boolean;
 	NestConst<SortNode> rse_sorted;
 	NestConst<SortNode> rse_projection;
-	NestConst<SortNode> rse_aggregate;	// singleton aggregate for optimizing to index
+	NestConst<SortNode> rse_aggregate;	// optional index order for an aggregate
 	NestConst<PlanNode> rse_plan;		// user-specified access plan
 	NestConst<VarInvariantArray> rse_invariants; // Invariant nodes bound to top-level RSE
 	Firebird::Array<NestConst<RecordSourceNode> > rse_relations;

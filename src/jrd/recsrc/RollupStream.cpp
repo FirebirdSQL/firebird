@@ -54,63 +54,104 @@ dsc readValue(const SortedStream::SortMap::Item& item, UCHAR* row)
 } // namespace
 
 
-bool RollupStream::isSupported(thread_db* tdbb, const GroupingSetsDesc& grouping, const MapNode& map)
+RollupStream::Plan* RollupStream::makePlan(thread_db* tdbb, CompilerScratch* csb,
+	GroupingSetsDesc* grouping, MapNode* map)
 {
-	// BLR describes the sets, independent of the SQL spelling. For a full
-	// rollup each prefix occurs exactly once, from all keys down to ().
-	const unsigned count = grouping.keys.getCount();
-	if (!count || grouping.setCount != count + 1)
-		return false;
+	const unsigned keys = grouping->keys.getCount();
+	const unsigned aggregates = map->sourceList.getCount();
+	if (!keys)
+		return nullptr;
 
-	// A wide aggregate map can require more memory than the whole request
-	// when multiplied by the number of levels. Replay one set at a time then.
-	if (map.sourceList.getCount() > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / grouping.setCount)
-		return false;
-
-	for (unsigned i = 0; i <= count; ++i)
-	{
-		for (unsigned k = 0; k < count; ++k)
-		{
-			if (grouping.contains(i, k) != (k < count - i))
-				return false;
-		}
-	}
-
-	// The sort stores the argument once per input row for all levels.
-	for (const auto& source : map.sourceList)
+	// Each row contributes the same argument to every level, including
+	// repeated occurrences of a set. Keep observable evaluations on replay.
+	for (const auto& source : map->sourceList)
 	{
 		const auto agg = nodeAs<AggNode>(source);
 		if (!agg || !agg->getIndependentAgg() ||
 			(agg->arg && (hasSubquery(agg->arg) || !agg->arg->deterministic(tdbb))))
 		{
-			return false;
+			return nullptr;
 		}
 	}
 
-	return true;
-}
+	// In a chain, sets of equal size must coincide. Bucket by size rather
+	// than comparing all pairs of masks (there may be 4096 occurrences).
+	Level byLength[MAX_SORT_ITEMS + 1] = {};
+	unsigned levelCount = 0;
+	const unsigned width = (keys + 7) / 8;
+	for (unsigned i = 0; i < grouping->setCount; ++i)
+	{
+		unsigned length = 0;
+		for (unsigned k = 0; k < keys; ++k)
+			length += grouping->contains(i, k);
 
+		auto& level = byLength[length];
+		if (!level.copies)
+		{
+			level.occurrence = static_cast<USHORT>(i);
+			level.length = static_cast<UCHAR>(length);
+			++levelCount;
+		}
+		else if (memcmp(&grouping->masks[i * width], &grouping->masks[level.occurrence * width], width))
+			return nullptr;
 
-RollupStream* RollupStream::tryCreate(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
-	GroupingSetsDesc* grouping, MapNode* map, RecordSource* next)
-{
-	if (!isSupported(tdbb, *grouping, *map))
+		++level.copies;
+	}
+
+	// Do not omit evaluation of an unused key in hand-written BLR.
+	if (!byLength[keys].copies ||
+		aggregates > Statement::MAX_REQUEST_SIZE / sizeof(AggregateState) / levelCount)
+	{
 		return nullptr;
+	}
 
-	const unsigned keys = grouping->keys.getCount();
-	const unsigned aggregates = map->sourceList.getCount();
+	// Extend the physical key by each difference. All earlier keys must
+	// still be present. Neither BLR key ids nor indicator arguments change.
+	UCHAR keyIds[MAX_SORT_ITEMS];
+	UCHAR positions[MAX_SORT_ITEMS];
+	memset(positions, MAX_UCHAR, keys);
+	unsigned next = 0;
+	for (unsigned length = 1; length <= keys; ++length)
+	{
+		const auto& level = byLength[length];
+		if (!level.copies)
+			continue;
+
+		for (unsigned k = 0; k < keys; ++k)
+		{
+			const bool present = grouping->contains(level.occurrence, k);
+			if (positions[k] != MAX_UCHAR)
+			{
+				if (!present)
+					return nullptr;
+			}
+			else if (present)
+			{
+				keyIds[next] = static_cast<UCHAR>(k);
+				positions[k] = static_cast<UCHAR>(next++);
+			}
+		}
+	}
+
+	auto& pool = csb->csb_pool;
+	auto plan = FB_NEW_POOL(pool) Plan(pool);
+	plan->positions.add(positions, keys);
+	for (unsigned length = 0; length <= keys; ++length)
+	{
+		if (byLength[length].copies)
+			plan->levels.add(byLength[length]);
+	}
 
 	// Layout: sort keys, original values for non-reversible keys, aggregate
 	// arguments. Reversible keys refer directly to the sort key bytes.
-	auto& pool = csb->csb_pool;
-	auto sortMap = FB_NEW_POOL(pool) SortedStream::SortMap(pool);
+	auto sortMap = &plan->sortMap;
 	sortMap->flags = SortedStream::FLAG_UNIQUE;
 	sortMap->items.getBuffer(2 * keys + aggregates);
 	sortMap->keyItems.getBuffer(2 * keys);
 	auto items = sortMap->items.begin();
 	for (unsigned i = 0; i < keys; ++i)
 	{
-		auto& key = grouping->keys[i];
+		auto& key = grouping->keys[keyIds[i]];
 		dsc desc;
 		key->getDesc(tdbb, csb, &desc);
 		sortMap->makeKey(tdbb, i, key, desc, ORDER_ASC, NULLS_DEFAULT);
@@ -168,25 +209,74 @@ RollupStream* RollupStream::tryCreate(thread_db* tdbb, CompilerScratch* csb, Str
 		return nullptr;
 
 	sortMap->finish(length);
-	return FB_NEW_POOL(pool) RollupStream(csb, stream, *grouping, *map, next, *sortMap);
+	return plan;
+}
+
+
+RollupStream* RollupStream::tryCompile(thread_db* tdbb, Optimizer* opt, StreamType stream,
+	GroupingSetsDesc* grouping, MapNode* map, RseNode* rse)
+{
+	const auto csb = opt->getCompilerScratch();
+	const auto plan = makePlan(tdbb, csb, grouping, map);
+	if (!plan)
+		return nullptr;
+
+	// Ask for optional navigation, never an extra sort or the MIN/MAX
+	// first-row shortcut. The input order says nothing about output order.
+	SortNode* order = nullptr;
+	if (!rse->rse_sorted && !rse->rse_projection && !rse->rse_aggregate &&
+		!rse->rse_first && !rse->rse_skip &&
+		rse->rse_relations.getCount() == 1 && nodeIs<RelationSourceNode>(rse->rse_relations[0]))
+	{
+		auto& pool = csb->csb_pool;
+		order = FB_NEW_POOL(pool) SortNode(pool);
+		order->unique = true;
+		auto ends = FB_NEW_POOL(pool) UCHAR[grouping->keys.getCount()];
+		order->groupingEnds = ends;
+		for (const auto& level : plan->levels)
+		{
+			for (unsigned i = order->expressions.getCount(); i < level.length; ++i)
+			{
+				order->expressions.add(plan->sortMap.items[i].node);
+				order->direction.add(ORDER_ANY);
+				order->nullOrder.add(NULLS_DEFAULT);
+				ends[i] = level.length;
+			}
+		}
+		rse->rse_aggregate = order;
+	}
+
+	const auto next = opt->compile(rse, nullptr);
+	// The optimizer clears the optional order unless navigation satisfied it.
+	const bool ordered = order && rse->rse_aggregate;
+	if (order)
+		rse->rse_aggregate = nullptr;
+
+	return FB_NEW_POOL(csb->csb_pool) RollupStream(csb, stream, *grouping, *map, next, *plan, ordered);
 }
 
 
 RollupStream::RollupStream(CompilerScratch* csb, StreamType stream, const GroupingSetsDesc& grouping,
-		const MapNode& map, RecordSource* next, const SortedStream::SortMap& sortMap)
+		const MapNode& map, RecordSource* next, const Plan& plan, bool ordered)
 	: RecordStream(csb, stream),
 	  m_grouping(grouping),
 	  m_map(map),
 	  m_next(next),
-	  m_sortMap(sortMap)
+	  m_plan(plan),
+	  m_ordered(ordered)
 {
 	m_impure = csb->allocImpure<Impure>();
-	m_cardinality = MINIMUM_CARDINALITY;	// the grand total
+	m_cardinality = 0;
 	double estimate = next->getCardinality();
-	for (unsigned i = 0; i < grouping.keys.getCount(); ++i)
+	unsigned keys = 0;
+	for (const auto& level : plan.levels)
 	{
-		estimate *= REDUCE_SELECTIVITY_FACTOR_EQUALITY;
-		m_cardinality += MAX(estimate, MINIMUM_CARDINALITY);
+		while (keys < level.length)
+		{
+			estimate *= REDUCE_SELECTIVITY_FACTOR_EQUALITY;
+			++keys;
+		}
+		m_cardinality += level.copies * (keys ? MAX(estimate, MINIMUM_CARDINALITY) : MINIMUM_CARDINALITY);
 	}
 }
 
@@ -197,14 +287,15 @@ void RollupStream::internalOpen(thread_db* tdbb) const
 	const auto impure = request->getImpure<Impure>(m_impure);
 	VIO_record(tdbb, &request->req_rpb[m_stream], m_format, tdbb->getDefaultPool());
 	impure->level = impure->common = -1;
-	impure->pending = nullptr;
+	impure->pending = false;
+	impure->emitted = 0;
 	impure->eof = false;
 	impure->irsb_flags = irsb_open | irsb_first;
 	m_next->open(tdbb);
 }
 
 
-void RollupStream::sortInput(thread_db* tdbb, Request* request, Impure* impure) const
+void RollupStream::prepareInput(thread_db* tdbb, Request* request, Impure* impure) const
 {
 	const unsigned keys = m_grouping.keys.getCount();
 	const unsigned aggregates = m_map.sourceList.getCount();
@@ -212,30 +303,35 @@ void RollupStream::sortInput(thread_db* tdbb, Request* request, Impure* impure) 
 	impure->keys = FB_NEW_POOL(pool) impure_value[2 * keys]();
 	impure->pendingKeys = impure->keys + keys;
 	if (aggregates)
-		impure->states = FB_NEW_POOL(pool) AggregateState[aggregates * m_grouping.setCount];
+		impure->states = FB_NEW_POOL(pool) AggregateState[aggregates * m_plan.levels.getCount()];
+
+	if (m_ordered)
+		return;
+
+	const auto& sortMap = m_plan.sortMap;
 
 	impure->sort = FB_NEW_POOL(request->req_sorts.getPool()) Sort(tdbb->getDatabase(),
-		&request->req_sorts, m_sortMap.length, m_sortMap.keyItems.getCount(),
-		m_sortMap.keyItems.getCount(), m_sortMap.keyItems.begin(), nullptr, 0);
+		&request->req_sorts, sortMap.length, sortMap.keyItems.getCount(),
+		sortMap.keyItems.getCount(), sortMap.keyItems.begin(), nullptr, 0);
 
 	// Sort only what the rollup needs. In particular, keep the original
 	// collated text beside its sort key without re-evaluating the expression.
-	const auto items = m_sortMap.items.begin();
+	const auto items = sortMap.items.begin();
 	while (m_next->getRecord(tdbb))
 	{
 		JRD_reschedule(tdbb);
 		ULONG* data = nullptr;
 		impure->sort->put(tdbb, &data);
 		auto row = reinterpret_cast<UCHAR*>(data);
-		memset(row, 0, m_sortMap.length);
+		memset(row, 0, sortMap.length);
 
-		for (unsigned i = 0; i < keys; ++i)
+		for (const auto i : m_plan.positions)
 		{
 			auto value = EVL_expr(tdbb, request, items[i].node);
-			m_sortMap.putValue(tdbb, row, items[i], value);
+			sortMap.putValue(tdbb, row, items[i], value);
 			const auto& original = items[keys + i];
 			if (original.desc.dsc_address != items[i].desc.dsc_address)
-				m_sortMap.putValue(tdbb, row, original, value);
+				sortMap.putValue(tdbb, row, original, value);
 		}
 
 		for (unsigned i = 0; i < aggregates; ++i)
@@ -248,11 +344,46 @@ void RollupStream::sortInput(thread_db* tdbb, Request* request, Impure* impure) 
 			if ((IPTR) item.desc.dsc_address == item.flagOffset)
 				row[item.flagOffset] = value ? FALSE : TRUE;
 			else
-				m_sortMap.putValue(tdbb, row, item, value);
+				sortMap.putValue(tdbb, row, item, value);
 		}
 	}
 
 	impure->sort->sort(tdbb);
+}
+
+
+bool RollupStream::fetch(thread_db* tdbb, Request* request, Impure* impure) const
+{
+	const unsigned keys = m_grouping.keys.getCount();
+	const auto items = m_plan.sortMap.items.begin();
+	if (m_ordered)
+	{
+		if (!m_next->getRecord(tdbb))
+			return false;
+
+		// Hold the input cursor on this row until the previous groups have
+		// been returned. Its arguments can then be read without a sort record.
+		for (unsigned i = 0; i < keys; ++i)
+		{
+			if (auto value = EVL_expr(tdbb, request, items[i].node))
+				EVL_make_value(tdbb, value, &impure->pendingKeys[i]);
+			else
+				impure->pendingKeys[i].vlu_desc.dsc_address = nullptr;
+		}
+	}
+	else
+	{
+		ULONG* data = nullptr;
+		impure->sort->get(tdbb, &data);
+		if (!data)
+			return false;
+
+		impure->row = reinterpret_cast<UCHAR*>(data);
+		for (unsigned i = 0; i < keys; ++i)
+			impure->pendingKeys[i].vlu_desc = readValue(items[keys + i], impure->row);
+	}
+
+	return true;
 }
 
 
@@ -283,15 +414,29 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 			impure->keys[i].vlu_desc.dsc_address = nullptr;
 	}
 
-	while (impure->level < int(keys))
+	const auto levels = m_plan.levels.getCount();
+	while (impure->level + 1 < int(levels))
 		openLevel(impure);
 
 	for (unsigned i = 0; i < aggregates; ++i)
 	{
-		const auto& item = m_sortMap.items[2 * keys + i];
-		const auto value = item.node ? readValue(item, impure->pending) : dsc{};
-		for (unsigned j = 0; j < m_grouping.setCount; ++j)
-			impure->states[j * aggregates + i].accumulate(tdbb, value.dsc_address ? &value : nullptr);
+		const auto& item = m_plan.sortMap.items[2 * keys + i];
+		const dsc* value = nullptr;
+		dsc temp;
+		if (item.node)
+		{
+			if (m_ordered)
+				value = EVL_expr(tdbb, tdbb->getRequest(), item.node);
+			else
+			{
+				temp = readValue(item, impure->row);
+				if (temp.dsc_address)
+					value = &temp;
+			}
+		}
+
+		for (unsigned j = 0; j < levels; ++j)
+			impure->states[j * aggregates + i].accumulate(tdbb, value);
 	}
 }
 
@@ -299,8 +444,9 @@ void RollupStream::consume(thread_db* tdbb, Impure* impure) const
 void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 {
 	record->reset();
-	const unsigned occurrence = m_grouping.keys.getCount() - impure->level;
-	GroupingOutput::emit(tdbb, record, m_grouping, occurrence, impure->keys, nullptr);
+	const auto& level = m_plan.levels[impure->level];
+	const bool last = ++impure->emitted == level.copies;
+	GroupingOutput::emit(tdbb, record, m_grouping, level.occurrence, impure->keys, m_plan.positions.begin());
 
 	const unsigned offset = impure->level * m_map.sourceList.getCount();
 	for (unsigned i = 0; i < m_map.sourceList.getCount(); ++i)
@@ -317,10 +463,15 @@ void RollupStream::emit(thread_db* tdbb, Impure* impure, Record* record) const
 		else
 			record->setNull(id);
 
-		state.finish();
+		if (last)
+			state.finish();
 	}
 
-	--impure->level;
+	if (last)
+	{
+		impure->emitted = 0;
+		--impure->level;
+	}
 }
 
 
@@ -330,22 +481,21 @@ bool RollupStream::internalGetRecord(thread_db* tdbb) const
 	const auto impure = request->getImpure<Impure>(m_impure);
 	auto& rpb = request->req_rpb[m_stream];
 	rpb.rpb_number.setValid(false);
-	const unsigned keys = m_grouping.keys.getCount();
 
 	// Start reading on the first fetch so a cursor can be cancelled while
 	// building the sort, or closed without having read any input.
 	if (impure->irsb_flags & irsb_first)
 	{
 		impure->irsb_flags &= ~irsb_first;
-		sortInput(tdbb, request, impure);
+		prepareInput(tdbb, request, impure);
 	}
 
 	while (impure->irsb_flags & irsb_open)
 	{
 		JRD_reschedule(tdbb);
-		// The sort row stays valid until the next get(). Drain all closing
-		// levels one per fetch, then account for the pending row exactly once.
-		if (impure->level > impure->common)
+		// Drain all closing levels and their copies, one per fetch, before
+		// consuming the pending input row exactly once.
+		if (impure->level >= 0 && m_plan.levels[impure->level].length > impure->common)
 		{
 			emit(tdbb, impure, rpb.rpb_record);
 			rpb.rpb_number.setValid(true);
@@ -358,23 +508,19 @@ bool RollupStream::internalGetRecord(thread_db* tdbb) const
 		if (impure->pending)
 			consume(tdbb, impure);
 
-		ULONG* data = nullptr;
-		impure->sort->get(tdbb, &data);
-		impure->pending = reinterpret_cast<UCHAR*>(data);
-		if (!data)
+		impure->pending = fetch(tdbb, request, impure);
+		if (!impure->pending)
 		{
 			impure->eof = true;
 			impure->common = -1;
-			if (impure->level < 0)
-				openLevel(impure);	// Empty input still produces the grand total.
-			continue;
+			if (impure->level < 0 && !m_plan.levels[0].length)
+				openLevel(impure);	// Only requested empty sets produce rows on empty input.
 		}
-
-		for (unsigned i = 0; i < keys; ++i)
-			impure->pendingKeys[i].vlu_desc = readValue(m_sortMap.items[keys + i], impure->pending);
-
-		if (impure->level >= 0)
-			impure->common = firstChangedKey(tdbb, keys, impure->keys, impure->pendingKeys);
+		else if (impure->level >= 0)
+		{
+			impure->common = firstChangedKey(tdbb, m_grouping.keys.getCount(),
+				impure->keys, impure->pendingKeys);
+		}
 	}
 
 	return false;
@@ -400,7 +546,7 @@ void RollupStream::close(thread_db* tdbb) const
 	impure->states = nullptr;
 	if (impure->keys)
 	{
-		for (unsigned i = 0; i < m_grouping.keys.getCount(); ++i)
+		for (unsigned i = 0; i < 2 * m_grouping.keys.getCount(); ++i)
 			delete impure->keys[i].vlu_string;
 		delete[] impure->keys;
 		impure->keys = impure->pendingKeys = nullptr;
@@ -445,9 +591,11 @@ bool RollupStream::isDependent(const StreamList& streams) const
 
 void RollupStream::getLegacyPlan(thread_db* tdbb, string& plan, unsigned level) const
 {
-	plan += "SORT (";
-	m_next->getLegacyPlan(tdbb, plan, level + 1);
-	plan += ")";
+	if (!m_ordered)
+		plan += "SORT (";
+	m_next->getLegacyPlan(tdbb, plan, level + (m_ordered ? 0 : 1));
+	if (!m_ordered)
+		plan += ")";
 }
 
 void RollupStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
@@ -457,13 +605,16 @@ void RollupStream::internalGetPlan(thread_db* tdbb, PlanEntry& planEntry,
 	planEntry.lines.add().text.printf("Aggregate (grouping sets: %u, single-pass rollup)",
 		unsigned(m_grouping.setCount));
 	printOptInfo(planEntry.lines);
-	auto& sort = planEntry.lines.add();
-	sort.level = 1;
-	sort.text.printf("Sort (record length: %" ULONGFORMAT", key length: %" ULONGFORMAT")",
-		m_sortMap.length, m_sortMap.keyLength);
-	planEntry.recordLength = m_sortMap.length;
-	planEntry.keyLength = m_sortMap.keyLength;
+	if (!m_ordered)
+	{
+		auto& sort = planEntry.lines.add();
+		sort.level = 1;
+		sort.text.printf("Sort (record length: %" ULONGFORMAT", key length: %" ULONGFORMAT")",
+			m_plan.sortMap.length, m_plan.sortMap.keyLength);
+		planEntry.recordLength = m_plan.sortMap.length;
+		planEntry.keyLength = m_plan.sortMap.keyLength;
+	}
 
 	if (recurse)
-		m_next->getPlan(tdbb, planEntry.children.add(), level + 2, recurse);
+		m_next->getPlan(tdbb, planEntry.children.add(), level + (m_ordered ? 1 : 2), recurse);
 }

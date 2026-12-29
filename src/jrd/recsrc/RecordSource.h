@@ -1178,7 +1178,7 @@ namespace Jrd
 		const GroupingSetsDesc& m_grouping;
 	};
 
-	// A full sequence of prefixes, with one active state per aggregate and level.
+	// A chain of nested sets, with one active state per distinct prefix and aggregate.
 	class RollupStream final : public RecordStream
 	{
 		struct Impure : public RecordSource::Impure
@@ -1187,16 +1187,37 @@ namespace Jrd
 			AggregateState* states;
 			impure_value* keys;
 			impure_value* pendingKeys;
-			UCHAR* pending;
-			int level;		// deepest open prefix, -1 if none
-			int common;		// deepest prefix shared with the pending row, -1 at EOF
+			UCHAR* row;
+			int level;		// deepest open level, -1 if none
+			int common;		// number of shared keys, -1 at EOF
+			USHORT emitted;	// copies already returned for this level
+			bool pending;
 			bool eof;
 		};
 
 	public:
-		static bool isSupported(thread_db* tdbb, const GroupingSetsDesc& grouping, const MapNode& map);
-		static RollupStream* tryCreate(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
-			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next);
+		struct Level
+		{
+			USHORT occurrence;
+			USHORT copies;
+			UCHAR length;
+		};
+
+		struct Plan
+		{
+			explicit Plan(MemoryPool& pool)
+				: levels(pool), positions(pool), sortMap(pool)
+			{}
+
+			Firebird::Array<Level> levels;		// shortest prefix first
+			Firebird::Array<UCHAR> positions;	// logical key id -> physical position
+			SortedStream::SortMap sortMap;
+		};
+
+		static Plan* makePlan(thread_db* tdbb, CompilerScratch* csb,
+			GroupingSetsDesc* grouping, MapNode* map);
+		static RollupStream* tryCompile(thread_db* tdbb, Optimizer* opt, StreamType stream,
+			GroupingSetsDesc* grouping, MapNode* map, RseNode* rse);
 
 		void close(thread_db* tdbb) const override;
 		bool refetchRecord(thread_db* tdbb) const override;
@@ -1214,8 +1235,9 @@ namespace Jrd
 
 	private:
 		RollupStream(CompilerScratch* csb, StreamType stream, const GroupingSetsDesc& grouping,
-			const MapNode& map, RecordSource* next, const SortedStream::SortMap& sortMap);
-		void sortInput(thread_db* tdbb, Request* request, Impure* impure) const;
+			const MapNode& map, RecordSource* next, const Plan& plan, bool ordered);
+		void prepareInput(thread_db* tdbb, Request* request, Impure* impure) const;
+		bool fetch(thread_db* tdbb, Request* request, Impure* impure) const;
 		void openLevel(Impure* impure) const;
 		void consume(thread_db* tdbb, Impure* impure) const;
 		void emit(thread_db* tdbb, Impure* impure, Record* record) const;
@@ -1223,7 +1245,8 @@ namespace Jrd
 		const GroupingSetsDesc& m_grouping;
 		const MapNode& m_map;
 		NestConst<RecordSource> m_next;
-		const SortedStream::SortMap& m_sortMap;
+		const Plan& m_plan;
+		const bool m_ordered;
 	};
 
 	class WindowedStream : public RecordSource

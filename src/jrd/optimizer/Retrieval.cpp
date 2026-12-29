@@ -50,6 +50,7 @@
 
 #include "../jrd/optimizer/Optimizer.h"
 
+#include <bitset>
 #include <cmath>
 
 using namespace Firebird;
@@ -493,11 +494,49 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 		const SortDirection* direction = sort->direction.begin();
 		const NullsPlacement* nullOrder = sort->nullOrder.begin();
 
+		unsigned groupStart = 0;
+		std::bitset<MAX_SORT_ITEMS> matchedKeys;
+
 		for (const NestConst<ValueExprNode>* const end = sort->expressions.end();
 			 ptr != end;
 			 ++ptr, ++direction, ++nullOrder, ++idx_tail)
 		{
-			ValueExprNode* const orgNode = *ptr;
+			ValueExprNode* orgNode = *ptr;
+			if (sort->groupingEnds && !(idx->idx_flags & idx_expression))
+			{
+				// A rollup requires each prefix to stay contiguous. Segments within
+				// a single step can be permuted without changing any boundary.
+				const auto pos = ptr - sort->expressions.begin();
+				if (!pos || sort->groupingEnds[pos - 1] == pos)
+					groupStart = pos;
+
+				orgNode = nullptr;
+				while (idx_tail < idx_end)
+				{
+					for (unsigned i = groupStart; i < sort->groupingEnds[pos]; ++i)
+					{
+						const auto field = nodeAs<FieldNode>(sort->expressions[i]);
+						if (!matchedKeys[i] && field && field->fieldStream == stream &&
+							field->fieldId == idx_tail->idx_field)
+						{
+							orgNode = field;
+							matchedKeys.set(i);
+							break;
+						}
+					}
+
+					if (orgNode || unsigned(idx_tail - idx->idx_rpt) >= equalSegments)
+						break;
+					++idx_tail;
+				}
+
+				if (!orgNode)
+				{
+					usableIndex = false;
+					break;
+				}
+			}
+
 			FieldNode* fieldNode;
 			bool nodeMatched = false;
 
@@ -506,7 +545,8 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			HalfStaticArray<ValueExprNode*, OPT_STATIC_ITEMS> nodes;
 			nodes.add(orgNode);
 
-			for (auto iter = optimizer->getConjuncts(outerFlag, innerFlag); iter.hasData(); ++iter)
+			for (auto iter = optimizer->getConjuncts(outerFlag, innerFlag);
+				!sort->groupingEnds && iter.hasData(); ++iter)
 			{
 				const auto cmpNode = nodeAs<ComparativeBoolNode>(*iter);
 
