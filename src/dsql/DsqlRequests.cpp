@@ -839,7 +839,8 @@ void DsqlDmlRequest::metadataToFormat(Firebird::IMessageMetadata* meta, const ds
 		}
 
 		unsigned index = param->par_index - 1;
-		unsigned sqlType = meta->getType(&st, index);
+		// The low bit of the SQL type is the nullable flag, for example SQL_VARYING + 1
+		const unsigned sqlType = meta->getType(&st, index) & ~1;
 		checkD(&st);
 		unsigned sqlLength = meta->getLength(&st, index);
 		checkD(&st);
@@ -848,6 +849,8 @@ void DsqlDmlRequest::metadataToFormat(Firebird::IMessageMetadata* meta, const ds
 		dsc& desc = newFormat->fmt_desc[param->par_parameter];
 		desc.dsc_flags = 0;
 		desc.dsc_dtype = fb_utils::sqlTypeToDscType(sqlType);
+		if (desc.dsc_dtype == dtype_unknown)
+			ERRD_post(Arg::Gds(isc_dsql_datatype_err));
 		desc.dsc_length = sqlLength;
 		if (sqlType == SQL_VARYING)
 			desc.dsc_length += sizeof(USHORT);
