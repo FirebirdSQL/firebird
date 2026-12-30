@@ -675,8 +675,22 @@ private:
 	bool startRequest = true;
 
 	const bool restartAlways = receiveMessage || dStmt->getType() == DsqlStatement::TYPE_EXEC_BLOCK;
-	const ULONG receiveLength = receiveMessage ?
-		dStmt->getStatement()->getMessage(receiveMessage->msg_number)->getFormat(req)->fmt_length : 0;
+	ULONG receiveLength = 0;
+
+	if (receiveMessage)
+	{
+		// The output is discarded, so don't let a format set by a previous execute() with its own output metadata
+		// make a message fail. Go back to the native format of the statement.
+		MessageNode* const receiveNode = dStmt->getStatement()->getMessage(receiveMessage->msg_number);
+		const Format* const nativeFormat = receiveNode->getFormat(nullptr);
+
+		Format* const receiveFormat = Format::newFormat(*req->req_pool, nativeFormat->fmt_count);
+		receiveFormat->fmt_length = nativeFormat->fmt_length;
+		receiveFormat->fmt_desc = nativeFormat->fmt_desc;
+		receiveNode->setFormat(req, receiveFormat);
+
+		receiveLength = receiveFormat->fmt_length;
+	}
 
 	// process messages
 	ULONG remains;
@@ -699,13 +713,6 @@ private:
 				remains -= (alignedData - data);
 				data = alignedData;
 				continue;
-			}
-
-			if (startRequest)
-			{
-				EXE_unwind(tdbb, req);
-				EXE_start(tdbb, req, transaction);
-				startRequest = restartAlways;
 			}
 
 			// translate blob IDs
@@ -736,6 +743,13 @@ private:
 
 			try
 			{
+				if (startRequest)
+				{
+					EXE_unwind(tdbb, req);
+					EXE_start(tdbb, req, transaction);
+					startRequest = restartAlways;
+				}
+
 				// runsend data to request and collect stats
 				ULONG before = req->req_records_inserted + req->req_records_updated +
 					req->req_records_deleted;
