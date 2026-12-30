@@ -8977,7 +8977,9 @@ string DsqlMapNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* DsqlMapNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
-	return FB_NEW_POOL(dsqlScratch->getPool()) DsqlMapNode(dsqlScratch->getPool(), context, map);
+	auto result = FB_NEW_POOL(dsqlScratch->getPool()) DsqlMapNode(dsqlScratch->getPool(), context, map);
+	result->nameSource = nameSource;
+	return result;
 }
 
 bool DsqlMapNode::dsqlAggregateFinder(AggregateFinder& visitor)
@@ -9035,25 +9037,35 @@ ValueExprNode* DsqlMapNode::dsqlFieldRemapper(FieldRemapper& visitor)
 	}
 
 	if (visitor.window && context->ctx_scope_level == visitor.context->ctx_scope_level)
-		return PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
+	{
+		auto mapped = PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
+		mapped->nameSource = nameSource;
+		return mapped;
+	}
 
 	return this;
 }
 
 void DsqlMapNode::setParameterName(dsql_par* parameter) const
 {
-	const ValueExprNode* nestNode = map->map_node;
-	const DsqlMapNode* mapNode;
+	const ValueExprNode* nestNode = this;
 
-	while ((mapNode = nodeAs<DsqlMapNode>(nestNode)))
+	while (const auto mapNode = nodeAs<DsqlMapNode>(nestNode))
 	{
-		// Skip all the DsqlMapNodes.
+		// A grouping set maps the whole expression. Use the name of this
+		// occurrence even if the underlying map entry is shared.
+		if (mapNode->nameSource)
+		{
+			mapNode->nameSource->setParameterName(parameter);
+			return;
+		}
+
 		nestNode = mapNode->map->map_node;
 	}
 
 	const char* nameAlias = NULL;
 	const FieldNode* fieldNode = NULL;
-	const ValueExprNode* alias;
+	const ValueExprNode* alias = nullptr;
 
 	const AggNode* aggNode;
 	const DsqlAliasNode* aliasNode;
@@ -9067,7 +9079,6 @@ void DsqlMapNode::setParameterName(dsql_par* parameter) const
 	{
 		parameter->par_alias = aliasNode->name;
 		alias = aliasNode->value;
-		fieldNode = nodeAs<FieldNode>(alias);
 	}
 	else if ((literalNode = nodeAs<LiteralNode>(nestNode)))
 		literalNode->setParameterName(parameter);
@@ -9077,10 +9088,21 @@ void DsqlMapNode::setParameterName(dsql_par* parameter) const
 	{
 		parameter->par_alias = derivedField->name;
 		alias = derivedField->value;
-		fieldNode = nodeAs<FieldNode>(alias);
 	}
 	else if ((fieldNode = nodeAs<FieldNode>(nestNode)))
 		nameAlias = fieldNode->dsqlField->fld_name.c_str();
+
+	if (alias)
+	{
+		// A UNION can map an alias wrapped around the grouping map.
+		if (const auto mapped = nodeAs<DsqlMapNode>(alias); mapped && mapped->nameSource)
+		{
+			nestNode->setParameterName(parameter);
+			return;
+		}
+
+		fieldNode = nodeAs<FieldNode>(alias);
+	}
 
 	const dsql_ctx* context = NULL;
 	const dsql_fld* field;

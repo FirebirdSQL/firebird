@@ -472,7 +472,12 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 				FieldFinder::find(getPool(), context->ctx_scope_level, FIELD_MATCH_TYPE_EQUAL, node))))
 	{
 		if (auto grouping = nodeAs<GroupingNode>(node))
-			return PASS1_post_map(dsqlScratch, grouping, context, nullptr);
+		{
+			// GROUPING and GROUPING_ID can share a map entry but have different names.
+			auto mapped = PASS1_post_map(dsqlScratch, grouping, context, nullptr);
+			mapped->nameSource = grouping;
+			return mapped;
+		}
 
 		// Map the entire expression. Its inputs still belong to the child
 		// RSE, even if a different grouping set omits one of them.
@@ -481,6 +486,7 @@ ExprNode* FieldRemapper::visit(ExprNode* node)
 			return remapChildren(node);
 
 		auto mapped = PASS1_post_map(dsqlScratch, spec->keys->items[keyId], context, nullptr);
+		mapped->nameSource = static_cast<ValueExprNode*>(node);
 		mapped->setNullable = spec->canOmit(keyId);
 		if (mapped->setNullable)
 			++nullableGroupingKeys;

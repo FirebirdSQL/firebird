@@ -1276,6 +1276,7 @@ public:
 public:
 	dsql_ctx* context;
 	dsql_map* map;
+	const ValueExprNode* nameSource = nullptr;
 	bool setNullable;
 	bool clearNull;
 };
