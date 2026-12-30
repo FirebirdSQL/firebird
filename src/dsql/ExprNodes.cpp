@@ -12439,6 +12439,48 @@ bool SysFuncCallNode::deterministic() const
 	return ExprNode::deterministic() && function->deterministic;
 }
 
+// The condition can be true for a record where the fields of a stream are NULL.
+// The general rule is "a NULL argument gives NULL". A function like BLOB_APPEND does not obey it.
+bool SysFuncCallNode::possiblyUnknown() const
+{
+	if (function->nullRule != SysFunction::NULL_RULE_ALL)
+	{
+		// An argument that can be NULL and give a value is safe only if it reads no stream
+		const FB_SIZE_T first = (function->nullRule == SysFunction::NULL_RULE_FIRST) ? 1 : 0;
+
+		for (FB_SIZE_T i = first; i < args->items.getCount(); ++i)
+		{
+			SortedStreamList argStreams;
+
+			if (args->items[i])
+				args->items[i]->collectStreams(argStreams);
+
+			if (argStreams.hasData())
+				return true;
+		}
+	}
+
+	return ValueExprNode::possiblyUnknown();
+}
+
+// The result is NULL when the fields of these streams are NULL:
+// only an argument where NULL gives NULL can tell that.
+bool SysFuncCallNode::ignoreNulls(const StreamList& streams) const
+{
+	switch (function->nullRule)
+	{
+		case SysFunction::NULL_RULE_ALL:
+			return ValueExprNode::ignoreNulls(streams);
+
+		case SysFunction::NULL_RULE_FIRST:
+			return args->items.hasData() && args->items[0] && args->items[0]->ignoreNulls(streams);
+
+		default:
+			fb_assert(function->nullRule == SysFunction::NULL_RULE_NONE);
+			return false;
+	}
+}
+
 void SysFuncCallNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	Array<const dsc*> argsArray;

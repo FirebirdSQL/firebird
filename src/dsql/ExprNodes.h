@@ -2096,6 +2096,9 @@ public:
 
 	virtual bool deterministic() const;
 
+	virtual bool possiblyUnknown() const;
+	virtual bool ignoreNulls(const StreamList& streams) const;
+
 	virtual void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc);
 	virtual ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const;
 	virtual bool dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const;
