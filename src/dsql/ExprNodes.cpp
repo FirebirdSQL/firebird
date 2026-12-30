@@ -12624,6 +12624,7 @@ bool SysFuncCallNode::ignoreNulls(const StreamList& streams) const
 			return args->items.hasData() && args->items[0] && args->items[0]->ignoreNulls(streams);
 
 		default:
+			fb_assert(function->nullRule == SysFunction::NULL_RULE_NONE);
 			return false;
 	}
 }
