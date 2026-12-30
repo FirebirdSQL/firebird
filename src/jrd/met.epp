@@ -3240,6 +3240,13 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 		RelationNode::makeVersion(tdbb, tdbb->getTransaction(), getName());
 		flags &= ~CacheFlag::DB_VERSION;
 
+		// The new format belongs to the current savepoint: if that is undone, make the format again
+		if (const auto transaction = tdbb->getTransaction();
+			transaction && transaction->tra_save_point && !transaction->tra_save_point->isRoot())
+		{
+			transaction->tra_save_point->addNewFormat(getId());
+		}
+
 		for (int n = 1; n < TRIGGER_MAX; ++n)
 		{
 			if (rel_triggers[n].hasData())
