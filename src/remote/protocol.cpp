@@ -752,6 +752,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 
 	case op_fetch:
 	case op_fetch_scroll:
+		// Keep xdr_is_complete_fetch and xdr_protocol_overhead in sync with this layout.
 		sqldata = &p->p_sqldata;
 		MAP(xdr_short, reinterpret_cast<SSHORT&>(sqldata->p_sqldata_statement));
 		if (!xdr_sql_blr(xdrs, (SLONG) sqldata->p_sqldata_statement,
@@ -1246,6 +1247,50 @@ static bool_t xdr_bytes(RemoteXdr* xdrs, void* bytes, ULONG size)
 }
 
 
+// The caller holds port_que_sync. Do not decode the fetch here: xdr_sql_blr
+// would change the statement while the worker is still opening the cursor.
+bool xdr_is_complete_fetch(const RemoteXdr* xdrs) noexcept
+{
+	// The operation, statement and BLR length can span receive buffers.
+	SLONG header[3];
+	FB_UINT64 size = 0;
+	const auto addBuffer = [&](const void* data, size_t count)
+	{
+		if (size < sizeof(header) && count)
+		{
+			const auto offset = static_cast<size_t>(size);
+			memcpy(reinterpret_cast<UCHAR*>(header) + offset, data,
+				MIN(count, sizeof(header) - offset));
+		}
+		size += count;
+	};
+
+	addBuffer(xdrs->x_private, xdrs->x_handy);
+
+	const auto port = xdrs->x_public;
+	for (auto i = port->port_qoffset; i < port->port_queue.getCount(); ++i)
+	{
+		const auto& buffer = port->port_queue[i];
+		addBuffer(buffer.begin(), buffer.getCount());
+	}
+
+	if (size < sizeof(header))
+		return false;
+
+	const auto op = xdr_peek_long(xdrs, header, sizeof(header));
+	if (op != op_fetch && op != op_fetch_scroll)
+		return false;
+
+	ULONG length = xdr_peek_long(xdrs, &header[2], sizeof(SLONG));
+	fixupLength(xdrs, length);
+
+	// Require exactly one fetch, including the XDR padding of the BLR.
+	const auto overhead = xdr_protocol_overhead(static_cast<P_OP>(op));
+	const FB_UINT64 paddedLength = length + FB_UINT64((4 - length) & 3);
+	return size == overhead + paddedLength;
+}
+
+
 ULONG xdr_protocol_overhead(P_OP op) noexcept
 {
 /**************************************
@@ -1270,6 +1315,16 @@ ULONG xdr_protocol_overhead(P_OP op) noexcept
 
 	switch (op)
 	{
+	case op_fetch:
+	case op_fetch_scroll:
+		size += 4				// statement
+			+ 4					// BLR length
+			+ 4					// message number
+			+ 4;				// message count
+		if (op == op_fetch_scroll)
+			size += 4 + 4;		// direction and position
+		break;
+
 	case op_fetch_response:
 		size += 4				// xdr_sizeof (xdr_long, sqldata->p_sqldata_status)
 			+ 4;				// xdr_sizeof (xdr_short, sqldata->p_sqldata_messages)
