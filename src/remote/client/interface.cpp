@@ -839,8 +839,8 @@ public:
 	void deprecatedCancel(CheckStatusWrapper* status) override;
 
 public:
-	Events(Rvnt* handle)
-		: rvnt(handle), rdb(rvnt->rvnt_rdb)
+	Events(Rvnt* handle, SLONG id)
+		: rvnt(handle), rdb(rvnt->rvnt_rdb), rvntId(id)
 	{
 		rvnt->rvnt_self = &rvnt;
 	}
@@ -851,6 +851,7 @@ private:
 
 	Rvnt* rvnt;
 	Rdb* rdb;
+	const SLONG rvntId;		// rvnt->rvnt_id is different after the event has fired
 };
 
 
@@ -1563,6 +1564,13 @@ void Events::freeClientData(CheckStatusWrapper* status, bool force)
 			return;
 		}
 		CHECK_HANDLE(rvnt, isc_bad_events_handle);
+
+		// The event has already fired, the block is free or used by another event
+		if (rvnt->rvnt_id != rvntId)
+		{
+			rvnt = NULL;
+			return;
+		}
 
 		try
 		{
@@ -6381,6 +6389,7 @@ IEvents* Attachment::queEvents(CheckStatusWrapper* status, IEventCallback* callb
 		// Add event block to port's list of active remote events
 
 		Rvnt* rem_event = add_event(port);
+		const SLONG eventId = rem_event->rvnt_id;	// reset to 0 when the event fires
 
 		rem_event->rvnt_callback = callback;
 		rem_event->rvnt_port = port->port_async;
@@ -6398,12 +6407,12 @@ IEvents* Attachment::queEvents(CheckStatusWrapper* status, IEventCallback* callb
 		event->p_event_items.cstr_address = events;
 		event->p_event_ast = 0;
 		event->p_event_arg = 0;
-		event->p_event_rid = rem_event->rvnt_id;
+		event->p_event_rid = eventId;
 
 		send_packet(port, packet);
 		receive_response(status, rdb, packet);
 
-		IEvents* rc = FB_NEW Events(rem_event);
+		IEvents* rc = FB_NEW Events(rem_event, eventId);
 		rc->addRef();
 		return rc;
 	}
