@@ -41,6 +41,7 @@
 #include "../jrd/ods.h"
 #include "../jrd/lls.h"
 #include "../jrd/PageNumber.h"
+#include "../jrd/status.h"
 
 namespace Jrd {
 
@@ -131,14 +132,20 @@ public:
 	ULONG usedPages();
 	static ULONG usedPages(const Database* dbb);
 
-	// extend page space
-	ULONG extend(thread_db* tdbb, ULONG pageNum, bool forceSize);
+	// Extend page space, return number of extended pages.
+	// If return value is not equal to `pagesCount`, something went wrong,
+	// but the most obvious reason is not enough space.
+	ULONG extend(thread_db* tdbb, ULONG startPage, ULONG pagesCount, bool forceSize,
+		FbStatusVector* status_vector);
 
 	// get SCN's page number
 	ULONG getSCNPageNum(ULONG sequence) const noexcept;
 
 	// is pagespace on raw device
 	bool onRawDevice() const noexcept;
+
+private:
+	bool reservationStage(thread_db* tdbb, ULONG pageNumber, bool forceSize);
 
 private:
 	ULONG	maxPageNumber;

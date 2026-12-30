@@ -73,12 +73,12 @@ public:
 #endif
 
 
-inline constexpr USHORT FIL_force_write		= 1;
-inline constexpr USHORT FIL_no_fs_cache		= 2;	// not using file system cache
-inline constexpr USHORT FIL_readonly		= 4;	// file opened in readonly mode
-inline constexpr USHORT FIL_sh_write		= 8;	// file opened in shared write mode
-inline constexpr USHORT FIL_no_fast_extend	= 16;	// file not supports fast extending
-inline constexpr USHORT FIL_raw_device		= 32;	// file is raw device
+inline constexpr USHORT FIL_force_write				= 1;
+inline constexpr USHORT FIL_no_fs_cache				= 2;	// not using file system cache
+inline constexpr USHORT FIL_readonly				= 4;	// file opened in readonly mode
+inline constexpr USHORT FIL_sh_write				= 8;	// file opened in shared write mode
+inline constexpr USHORT FIL_no_reservation_stage	= 16;	// file not supports reservation stage
+inline constexpr USHORT FIL_raw_device				= 32;	// file is raw device
 
 // Physical IO trace events
 

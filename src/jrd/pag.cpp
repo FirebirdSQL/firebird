@@ -304,8 +304,10 @@ namespace
 				initPages = 1;
 		}
 
-		if (initPages < relativeBit + 1 - pipUsed)
-			initPages = relativeBit + 1 - pipUsed;
+		const ULONG requestedPagesCount = relativeBit - pipUsed + 1;
+
+		if (initPages < requestedPagesCount)
+			initPages = requestedPagesCount;
 
 		// init_pages = FB_ALIGN(init_pages, PAGES_IN_EXTENT);
 
@@ -313,18 +315,11 @@ namespace
 		const ULONG usedPages = sequence * pageMgr.pagesPerPIP + pipUsed;
 
 		const bool allocateExactNumberOfPages = dbb->dbb_flags & DBB_no_reserve;
-		if (const auto allocatedPages = pageSpace->extend(tdbb, usedPages + initPages, allocateExactNumberOfPages))
-			initPages = allocatedPages;
-		else
-		{
-			// For some reason fast file extension failed, maybe it is not supported by filesystem, or
-			// there is not enough space. Try the old way with writing zeroes to extend file.
-			initPages = PIO_init_data(tdbb, pageSpace->file, &status, usedPages, initPages);
-		}
+		initPages = pageSpace->extend(tdbb, usedPages, initPages, allocateExactNumberOfPages, &status);
 
-		if (!initPages)
+		if (initPages < requestedPagesCount)
 		{
-			// Zero pages was allocated - perhaps it is not supported,
+			// Extension routine returns less pages then we requested, perhaps
 			// no space left on disk or IO error occurred. Try to write
 			// one page and handle IO errors if any.
 			WIN window(pageNum);
@@ -335,6 +330,10 @@ namespace
 				CCH_RELEASE(tdbb, pipWindow);
 				CCH_unwind(tdbb, true);
 			}
+
+			// Okay, it seems now we have enough space. Fill the gap between old pip_used and
+			// new pip_used.
+			PIO_init_data(tdbb, pageSpace->file, &status, usedPages, requestedPagesCount);
 
 			return relativeBit + 1;
 		}
@@ -1934,13 +1933,13 @@ ULONG PageSpace::usedPages(const Database* dbb)
 	return pgSpace->usedPages();
 }
 
-ULONG PageSpace::extend(thread_db* tdbb, const ULONG pageNum, bool forceSize)
+bool PageSpace::reservationStage(thread_db* tdbb, const ULONG pageNum, bool forceSize)
 {
 /**************************************
  *
  * Functional description
- *	Extend database file(s) up to at least pageNum pages. Number of pages to
- *	extend can't be less than hardcoded value MIN_EXTEND_BYTES and more than
+ *	Extend database file(s) up to at least pageNum pages (including pageNum itself).
+ *	Number of pages to extend can't be less than hardcoded value MIN_EXTEND_BYTES and more than
  *	configured value "DatabaseGrowthIncrement" (both values in bytes).
  *
  *  If `forceSize` is true, extend file up to pageNum pages (despite of value
@@ -1953,12 +1952,12 @@ ULONG PageSpace::extend(thread_db* tdbb, const ULONG pageNum, bool forceSize)
  **************************************/
 	fb_assert(dbb == tdbb->getDatabase());
 
-	if (!PIO_fast_extension_is_supported(*file))
-		return 0;
+	if (!PIO_reservation_is_supported(*file))
+		return false;
 
 	// First, check it with the cached `maxPageNumber` value.
 	if (pageNum < maxPageNumber || pageNum < maxAlloc())
-		return maxPageNumber - pageNum;
+		return true;
 
 	const ULONG MAX_EXTEND_BYTES = static_cast<ULONG>(dbb->dbb_config->getDatabaseGrowthIncrement());
 	if (MAX_EXTEND_BYTES < MIN_EXTEND_BYTES)
@@ -1981,16 +1980,15 @@ ULONG PageSpace::extend(thread_db* tdbb, const ULONG pageNum, bool forceSize)
 
 	while (true)
 	{
-		const ULONG oldMaxPageNumber = maxPageNumber;
 		try
 		{
 			if (!PIO_extend(tdbb, file, extPages, dbb->dbb_page_size))
-				return 0;
+				return false;
 
 			// File was extended, reset the cached value
 			maxPageNumber = 0;
 
-			return extPages;
+			return true;
 		}
 		catch (const status_exception&)
 		{
@@ -1998,10 +1996,10 @@ ULONG PageSpace::extend(thread_db* tdbb, const ULONG pageNum, bool forceSize)
 			{
 				fb_utils::init_status(tdbb->tdbb_status_vector);
 
-				// if file was extended, return, else try to extend by less pages
-
-				if (const auto newMaxPageNumber = maxAlloc(); oldMaxPageNumber < newMaxPageNumber)
-					return newMaxPageNumber - oldMaxPageNumber;
+				// Reservation failed, but file can be extended anyway, so check if reserved space
+				// is enough to satisfy minimal requested page number.
+				if (maxAlloc() > pageNum)
+					return true;
 
 				extPages = MAX(reqPages, extPages / 2);
 			}
@@ -2009,10 +2007,46 @@ ULONG PageSpace::extend(thread_db* tdbb, const ULONG pageNum, bool forceSize)
 			{
 				gds__log("Error extending file \"%s\" by %lu page(s).\nCurrently allocated %lu pages, requested page number %lu",
 					file->fil_string, extPages, maxPageNumber, pageNum);
-				return 0;
+				return false;
 			}
 		}
 	}
+}
+
+ULONG PageSpace::extend(thread_db* tdbb, const ULONG startPage, const ULONG pagesCount, const bool forceSize,
+	FbStatusVector* status)
+{
+	fb_assert(dbb == tdbb->getDatabase());
+
+	if (pagesCount > std::numeric_limits<decltype(startPage)>::max() - startPage)
+	{
+		ERR_build_status(status,
+			Arg::Gds(isc_imp_exc) << Arg::Gds(isc_random) << Arg::Str("exceeded maximum page number"));
+		iscLogStatus(nullptr, status);
+		return 0;
+	}
+
+	// `startPage` and `pagesCount` shouldn't be zero similtanicaly in any capacity.
+	// But we must handle it explicitly because in the calculation below it will lead to a disaster.
+	fb_assert(startPage + pagesCount != 0);
+	if (startPage + pagesCount == 0)
+		return 0;
+
+	// `reservationStage` takes `pageNum` as inclusive page number, so do the `- 1` to align it
+	// behaviour with `PIO_init_data`.
+	bool reservationSucceed = reservationStage(tdbb, startPage + pagesCount - 1, forceSize);
+
+	if (reservationSucceed && PIO_get_extension_strategy(*file) == EXTENSION_STRATEGY::RESERVATION_ONLY)
+	{
+		// Return the requested pages count to minimize a possible performance degradation when FW changes
+		// from off to on. It means if we are reserve 16MiB of space (a lot of pages, but the actual
+		// size is limited to the PIP size, because extension logic is related to `pip_used`), it all
+		// will contain unwritten extents, so better return 1-16 pages as function result to
+		// minimize range where performance degradation will take place due to unwritten extents.
+		return pagesCount;
+	}
+
+	return PIO_init_data(tdbb, file, status, startPage, pagesCount);
 }
 
 ULONG PageSpace::getSCNPageNum(ULONG sequence) const noexcept
