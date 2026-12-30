@@ -90,6 +90,89 @@ static void move_to_string(Jrd::thread_db*, dsc*, dsc*);
 static void slice_callback(array_slice*, ULONG, dsc*);
 static blb* store_array(thread_db*, jrd_tra*, bid*);
 
+namespace {
+
+// A helper class to track positions input buffer writing process
+class DataModifyHelper
+{
+public:
+	DataModifyHelper(const offset_t position, const void* buffer, const ULONG length,
+		const USHORT dataPageSize)
+		: m_newData(buffer), m_newLength(length),
+		  m_dataPageSize(dataPageSize)
+	{
+		m_byteOffsetInPage = position % m_dataPageSize;
+	}
+
+	// Replace content on blob data page
+	inline void replaceInPage(blob_page* page) noexcept
+	{
+		fb_assert(needWrite());
+
+		UCHAR* data = reinterpret_cast<UCHAR*>(page->blp_page);
+		const ULONG dataLength = std::min<ULONG>(m_dataPageSize - m_byteOffsetInPage, m_newLength - m_written);
+		fb_assert(dataLength <= m_dataPageSize);
+
+		memcpy(data + m_byteOffsetInPage, reinterpret_cast<const UCHAR*>(m_newData) + m_written, dataLength);
+		m_written += dataLength;
+		m_byteOffsetInPage = 0; // Offset only in the first page
+	};
+
+	inline bool needWrite() const noexcept
+	{
+		return m_written < m_newLength;
+	}
+
+	inline ULONG getWrittenLength() const noexcept
+	{
+		return m_written;
+	}
+
+private:
+	const void* m_newData;
+	const ULONG m_newLength;
+
+	// Where to replace
+	offset_t m_byteOffsetInPage = 0;
+	const USHORT m_dataPageSize;
+
+	ULONG m_written = 0;
+};
+
+// A helper class to track positions pages
+class PageIterator
+{
+public:
+	PageIterator(const ULONG pageId, const ULONG* blbPages, const FB_SIZE_T pagesCount)
+		: m_pageId(pageId),
+		  m_pagesId(blbPages),
+		  m_numberOfPages(pagesCount)
+	{ }
+
+	PageIterator(const ULONG pageId, const vcl& blbPages)
+		: m_pageId(pageId),
+		  m_pagesId(blbPages.begin()),
+		  m_numberOfPages(blbPages.count())
+	{ }
+
+	// Get blob pointer page ID (for blob level 2) or a blob data page (for blob level 1)
+	inline ULONG getNextPageId() noexcept
+	{
+		return m_pagesId[m_pageId++];
+	}
+
+	inline bool hasPages() const noexcept
+	{
+		return m_pageId < m_numberOfPages;
+	}
+
+private:
+	ULONG m_pageId = 0;
+	const ULONG* m_pagesId = nullptr; // Data pages (for BLOB level 1) or pointer pages (for BLOB level 2)
+	const ULONG m_numberOfPages = 0;
+};
+
+} // namespace
 
 void blb::BLB_cancel(thread_db* tdbb)
 {
@@ -684,8 +767,7 @@ USHORT blb::BLB_get_segment(thread_db* tdbb, void* segment, USHORT buffer_length
 	SET_TDBB(tdbb);
 	Database* dbb = tdbb->getDatabase();
 
-	if (blb_flags & BLB_temporary)
-		ERR_post(Arg::Gds(isc_cannot_read_new_blob));
+	verifyReadable();
 
 	JRD_reschedule(tdbb);
 
@@ -981,26 +1063,29 @@ SLONG blb::BLB_lseek(USHORT mode, SLONG offset)
  *
  **************************************/
 
-	if (!(blb_flags & BLB_stream))
+	if (isSegmented())
 		ERR_post(Arg::Gds(isc_bad_segstr_type));
 
 	SINT64 position = offset;
 
 	if (mode == 1)
-		position += blb_seek;
+		position += static_cast<SINT64>(blb_seek);
 	else if (mode == 2)
-		position += blb_length;
+		position += static_cast<SINT64>(blb_length);
 
-	if (position <= 0)
-		blb_seek = 0;
-	else if (static_cast<FB_UINT64>(position) > blb_length)
+	setSeekPosition(position < 0 ? 0 : FB_UINT64(position));
+	return static_cast<SLONG>(blb_seek);
+}
+
+void blb::setSeekPosition(const FB_UINT64 position)
+{
+	if (position > blb_length)
 		blb_seek = blb_length;
 	else
-		blb_seek = static_cast<FB_UINT64>(position);
+		blb_seek = position;
+
 	blb_flags |= BLB_seek;
 	blb_flags &= ~BLB_eof;
-
-	return blb_seek;
 }
 
 
@@ -1654,7 +1739,30 @@ void blb::BLB_put_data(thread_db* tdbb, const UCHAR* buffer, SLONG length)
  *
  **************************************/
 	SET_TDBB(tdbb);
-	const BLOB_PTR* p = buffer;
+	if (length < 0)
+		return;
+
+	// Apply the seek to the whole write before splitting any append into segments.
+	if (blb_flags & BLB_seek)
+	{
+		verifyModifiable();
+		blb_flags &= ~BLB_seek;
+
+		const auto overwritten = overwriteData(tdbb, blb_seek, buffer, length);
+		if (overwritten == static_cast<FB_SIZE_T>(length))
+			return;
+
+		buffer += overwritten;
+		length -= static_cast<SLONG>(overwritten);
+		// Continue and append the rest
+	}
+
+	appendData(tdbb, buffer, length);
+}
+
+void blb::appendData(thread_db* tdbb, const UCHAR* buffer, FB_SIZE_T length)
+{
+	fb_assert(!(blb_flags & BLB_seek));
 
 	while (length > 0)
 	{
@@ -1662,8 +1770,8 @@ void blb::BLB_put_data(thread_db* tdbb, const UCHAR* buffer, SLONG length)
 		// I have no idea why this limit is 32768 instead of 32767
 		// 1994-August-12 David Schnepper
 		const USHORT n = (USHORT) MIN(length, (SLONG) 32768);
-		BLB_put_segment(tdbb, p, n);
-		p += n;
+		BLB_put_segment(tdbb, buffer, n);
+		buffer += n;
 		length -= n;
 	}
 }
@@ -1685,10 +1793,22 @@ void blb::BLB_put_segment(thread_db* tdbb, const void* seg, USHORT segment_lengt
 	Database* dbb = tdbb->getDatabase();
 	const UCHAR* segment = static_cast<const UCHAR*>(seg);
 
-	// Make sure blob is a temporary blob.  If not, complain bitterly.
+	verifyModifiable();
 
-	if (!(blb_flags & BLB_temporary) || (blb_flags & BLB_closed))
-		ERR_post(Arg::Gds(isc_cannot_update_old_blob));
+	if (blb_flags & BLB_seek)
+	{
+		blb_flags &= ~BLB_seek;
+
+		// Modify part inside existing data
+		const auto overwritten = overwriteData(tdbb, blb_seek, segment, segment_length);
+		if (overwritten == segment_length)
+			return;
+
+		segment += overwritten;
+		fb_assert(segment_length > overwritten);
+		segment_length -= static_cast<USHORT>(overwritten);
+		// Continue and append the rest
+	}
 
 	if (blb_filter)
 	{
@@ -2041,6 +2161,203 @@ void blb::scalar(thread_db*		tdbb,
 	blob->BLB_close(tdbb);
 }
 
+void blb::verifyReadable() const
+{
+	if (blb_flags & BLB_temporary)
+		ERR_post(Arg::Gds(isc_cannot_read_new_blob));
+}
+
+void blb::verifyModifiable() const
+{
+	if (!(blb_flags & BLB_temporary) || (blb_flags & BLB_closed))
+		ERR_post(Arg::Gds(isc_cannot_update_old_blob));
+}
+
+void blb::verifyPositionable() const
+{
+	if (isSegmented())
+		ERR_post(Arg::Gds(isc_bad_segstr_type));
+
+	if (blb_filter)
+		ERR_post(Arg::Gds(isc_seek_for_filter));
+}
+
+// Replace bytes already in the blob and return the number overwritten.
+//* Run the unit tests in case of function change:
+//* gen/Debug/firebird/tests/libEngine14_test --run_test=EngineSuite/JrdClassesSuite/BlobTests/BlobModificationTests
+FB_SIZE_T blb::overwriteData(thread_db* tdbb, offset_t position, const UCHAR* buffer, FB_SIZE_T length)
+{
+	// All BLOB data is stored in the following format: <pages> <record>
+	//
+	// <record> (blb_buffer) contains unflushed data and is easy to modify.
+	// <pages> (blb_pages) must be fetched, marked, modified, and released.
+	//
+	// Depending on the BLOB level, the algorithm works as follows:
+	//
+	// Level 0: All data is inside blb_buffer.
+	//           This is the simplest case: just perform a memcpy, and we're done.
+	//
+	// Level 1: Flushed data is located on pages (blb_pages), unflushed data is in blb_buffer.
+	//           To modify the data:
+	//           1. Find the first blob data page that needs modification, read, mark, modify and release it.
+	//           2. If the remaining data to modify exceeds the current page size, proceed to the next data page.
+	//           3. If there are no more data pages but there is still data to modify, update the <record>.
+	//
+	// Level 2: Flushed data is organized in a pages tree.
+	//           - The blb_pages array contains BLOB pointer pages.
+	//           - Each pointer page holds a list of BLOB data page IDs.
+	//
+	//           To locate and modify the required page:
+	//           1. Calculate the pointer page offset:
+	//                  NUMBER_OF_USED_PAGES = position / <page size>
+	//                  POINTER_PAGE_ID = NUMBER_OF_USED_PAGES / <number of IDs per pointer page> .
+	//           2. Determine the target data page:
+	//                  DATA_PAGE_ID = NUMBER_OF_USED_PAGES % <number of IDs per pointer page>.
+	//           3. Compute the offset (in bytes) within the data page:
+	//                  BYTE_OFFSET = position % <page size>.
+	//           4. Modify the first relevant data page, then move to the next one.
+	//           5. If no more data pages are available, advance to the next pointer page,
+	//              read its first data page, and continue modifying next data pages.
+	//           6. If all pages have been processed but there is still input data left, update the <record>.
+
+
+	verifyPositionable();
+	verifyModifiable();
+
+	fb_assert((blb_flags & BLB_temporary) && !(blb_flags & BLB_closed)); // Can update only new blob
+	fb_assert(position <= blb_length);
+
+	// Update only existing data
+	length = static_cast<FB_SIZE_T>(std::min<FB_UINT64>(length, blb_length - position));
+	if (length == 0)
+		return 0;
+
+	if (blb_level == 0) // No pages, just a buffer (<record>)
+	{
+		blob_page* page = (blob_page*) getBuffer();
+		memcpy(reinterpret_cast<char*>(page->blp_page) + position, buffer, length);
+		return length;
+	}
+
+	// Use helper to simplify pages modification
+	const auto maxDataPagesNumber = blb_pointers;
+	const auto dataPageSize = tdbb->getDatabase()->dbb_page_size - BLP_SIZE;
+
+	const auto numberOfUsedDataPages = position / dataPageSize;
+
+	DataModifyHelper helper(position, buffer, length, dataPageSize);
+	blob_page* page = nullptr;
+
+	WIN window(blb_pg_space_id, -1);
+	if (blb_flags & BLB_large_scan)
+	{
+		window.win_flags = WIN_large_scan;
+		window.win_scans = 1;
+	}
+
+	const auto releasePage = [&]()
+	{
+		if (window.win_flags & WIN_large_scan)
+			CCH_RELEASE_TAIL(tdbb, &window);
+		else
+			CCH_RELEASE(tdbb, &window);
+	};
+
+	// Level 1 blobs are much easier -- page number is in vector.
+	if (blb_level == 1)
+	{
+		// Work with data pages
+		fb_assert(blb_pages);
+
+		const auto dataPageId = numberOfUsedDataPages;
+		fb_assert(dataPageId <= blb_pages->count());
+
+		// Update data on pages one by one
+		PageIterator dataPagesIt(dataPageId, *blb_pages);
+		while (helper.needWrite())
+		{
+			if (!dataPagesIt.hasPages()) // The last data chunk is in the blb_buffer
+			{
+				page = reinterpret_cast<blob_page*>(getBuffer());
+				helper.replaceInPage(page);
+				break;
+			}
+
+			// Work with data page
+			window.win_page = dataPagesIt.getNextPageId();
+			page = reinterpret_cast<blob_page*>(CCH_FETCH(tdbb, &window, LCK_write, pag_blob));
+
+			CCH_MARK(tdbb, &window); // Mark as dirty
+			helper.replaceInPage(page);
+			releasePage();
+		}
+	}
+	else
+	{
+		fb_assert(blb_level == 2);
+
+		// blb_pages contains pointer pages ID
+		// A pointer page constains a list of data page IDs
+
+		const ULONG pointerPageId = numberOfUsedDataPages / maxDataPagesNumber;	// Example: 100000 / 8000 = 12
+		ULONG dataPageId = numberOfUsedDataPages % maxDataPagesNumber;		// Example: 100000 % 8000 = 4000
+
+		Array<ULONG> pages(maxDataPagesNumber);
+		PageIterator pointerPagesIt(pointerPageId, *blb_pages);
+		while (helper.needWrite())
+		{
+			if (!pointerPagesIt.hasPages()) // The last data is in the blb_buffer
+			{
+				page = reinterpret_cast<blob_page*>(getBuffer());
+				helper.replaceInPage(page);
+				break;
+			}
+
+			// Get pointer page
+			window.win_page = pointerPagesIt.getNextPageId();
+			page = reinterpret_cast<blob_page*>(CCH_FETCH(tdbb, &window, LCK_read, pag_blob));
+
+			if (!(page->blp_header.pag_flags & Ods::blp_pointers) ||
+				page->blp_lead_page != blb_lead_page ||
+				page->blp_length == 0 ||
+				page->blp_length > dataPageSize ||
+				page->blp_length % sizeof(ULONG) != 0)
+			{
+				releasePage();
+				CORRUPT(201); // msg 201 cannot find blob page
+			}
+
+			const ULONG numberOfDataPages = page->blp_length / sizeof(ULONG);
+
+			// CCH_HANDOFF will unlock the pages so make copy of it
+			pages.clear();
+			pages.add(page->blp_page, numberOfDataPages);
+
+			// Get data pages one by one and update
+			PageIterator dataPagesIt(dataPageId, pages.begin(), pages.getCount());
+			while (dataPagesIt.hasPages() && helper.needWrite())
+			{
+				auto dataPage = reinterpret_cast<blob_page*>(CCH_HANDOFF(tdbb, &window,
+					dataPagesIt.getNextPageId(),
+					LCK_write, pag_blob));
+
+				CCH_MARK(tdbb, &window); // Mark as dirty
+				helper.replaceInPage(dataPage);
+			}
+			releasePage();
+
+			dataPageId = 0; // Offset only for the first pointer pages
+		}
+	}
+
+	if (helper.needWrite()) // getWrittenLength() != length
+	{
+		fb_assert(false);
+		status_exception::raise(Arg::Gds(isc_blob_writing_error));
+	}
+
+	return helper.getWrittenLength();
+}
 
 static ArrayField* alloc_array(jrd_tra* transaction, Ods::InternalArrayDesc* proto_desc)
 {
@@ -3132,4 +3449,40 @@ void blb::storeToPage(USHORT* length, Firebird::Array<UCHAR>& buffer, const UCHA
 void blb::BLB_cancel()
 {
 	BLB_cancel(JRD_get_thread_data());
+}
+
+FB_SIZE_T blb::read(thread_db* tdbb, const FB_UINT64 position, void* buffer, FB_SIZE_T length)
+{
+	verifyPositionable();
+	verifyReadable();
+	setSeekPosition(position);
+
+	auto* bytes = static_cast<UCHAR*>(buffer);
+	FB_SIZE_T total = 0;
+	while (total < length)
+	{
+		const auto chunk = static_cast<SLONG>(std::min<FB_SIZE_T>(MAX_SLONG, length - total));
+		const ULONG count = BLB_get_data(tdbb, bytes + total, chunk, false);
+		total += count;
+		if (count < static_cast<ULONG>(chunk))
+			break;
+	}
+
+	return total;
+}
+
+void blb::write(thread_db* tdbb, FB_UINT64 position, const void* buffer, const FB_SIZE_T length)
+{
+	SET_TDBB(tdbb);
+
+	if (position > blb_length)
+		position = blb_length;
+
+	const auto* bytes = static_cast<const UCHAR*>(buffer);
+	const auto overwritten = overwriteData(tdbb, position, bytes, length);
+	blb_seek = position; // Act like BLB_lseek + BLB_put_segment
+	blb_flags &= ~BLB_seek;
+
+	if (length > overwritten)
+		appendData(tdbb, bytes + overwritten, length - overwritten);
 }

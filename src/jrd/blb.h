@@ -159,6 +159,13 @@ public:
 		return destination;
 	}
 
+	// Read from an absolute position in an unfiltered stream blob, clamped to [0, blb_length].
+	FB_SIZE_T read(thread_db* tdbb, const FB_UINT64 position, void* buffer, const FB_SIZE_T length);
+
+	// Write to an open, unfiltered temporary stream blob and append any bytes beyond EOF.
+	// A successful write consumes any pending seek.
+	void write(thread_db* tdbb, FB_UINT64 position, const void* buffer, const FB_SIZE_T length);
+
 private:
 	static blb* allocate_blob(thread_db*, jrd_tra*);
 	static blb* copy_blob(thread_db* tdbb, const bid* source, bid* destination,
@@ -167,6 +174,13 @@ private:
 	Ods::blob_page* get_next_page(thread_db*, win*);
 	void insert_page(thread_db*);
 	void destroy(const bool purge_flag);
+
+	void setSeekPosition(const FB_UINT64 position);
+	void verifyReadable() const;
+	void verifyModifiable() const;
+	void verifyPositionable() const;
+	FB_SIZE_T overwriteData(thread_db* tdbb, offset_t position, const UCHAR* buffer, FB_SIZE_T length);
+	void appendData(thread_db* tdbb, const UCHAR* buffer, FB_SIZE_T length);
 
 	FB_SIZE_T blb_temp_size = 0;	// size stored in transaction temp space
 	offset_t blb_temp_offset = 0;	// offset in transaction temp space

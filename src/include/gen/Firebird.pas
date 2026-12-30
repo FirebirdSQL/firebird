@@ -6103,6 +6103,8 @@ const
 	 isc_stack_size_limit = 335545348;
 	 isc_too_long_format_string = 335545349;
 	 isc_cursor_busy = 335545350;
+	 isc_seek_for_filter = 335545351;
+	 isc_blob_writing_error = 335545352;
 	 isc_gfix_db_name = 335740929;
 	 isc_gfix_invalid_sw = 335740930;
 	 isc_gfix_incmp_sw = 335740932;
