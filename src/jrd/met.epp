@@ -1257,9 +1257,12 @@ Format* MET_current(thread_db* tdbb, jrd_rel* relation)
 
 	if (!(relation->rel_flags & REL_scanned))
 	{
+		// See scan_relation() why the metadata read transaction is used
+		jrd_tra* const metaTransaction = attachment->getMetaTransaction(tdbb, relation);
+
 		AutoCacheRequest request(tdbb, irq_l_curr_format, IRQ_REQUESTS);
 
-		FOR(REQUEST_HANDLE request)
+		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
 			REL IN RDB$RELATIONS
 			WITH REL.RDB$RELATION_ID EQ relation->rel_id
 		{
@@ -1505,7 +1508,20 @@ Format* MET_format(thread_db* tdbb, jrd_rel* relation, USHORT number)
 	END_FOR
 
 	if (!format)
+	{
 		format = Format::newFormat(*relation->rel_pool);
+
+		// Format of a relation poisoned by the failed attempt to commit of the current
+		// transaction may be missing because it was removed by the cleanup, see make_version().
+		// Don't cache the empty format: the number is used by the next successful DDL.
+
+		const jrd_tra* const tra = tdbb->getTransaction();
+		if (tra && relation->rel_bad_tran == tra->tra_number)
+		{
+			format->fmt_version = number;
+			return format;
+		}
+	}
 
 	format->fmt_version = number;
 
@@ -3488,7 +3504,6 @@ jrd_prc* MET_procedure(thread_db* tdbb, USHORT id, bool noscan, USHORT flags)
 	if (procedure && !(procedure->flags & Routine::FLAG_OBSOLETE))
 	{
 		// Make sure PRC_being_scanned and PRC_scanned are not set at the same time
-
 		fb_assert(!(procedure->flags & Routine::FLAG_BEING_SCANNED) ||
 			!(procedure->flags & Routine::FLAG_SCANNED));
 
@@ -3528,7 +3543,7 @@ jrd_prc* MET_procedure(thread_db* tdbb, USHORT id, bool noscan, USHORT flags)
 	try {
 
 	procedure->flags |= (Routine::FLAG_BEING_SCANNED | flags);
-	procedure->flags &= ~(Routine::FLAG_OBSOLETE | Routine::FLAG_CLEARED);
+	procedure->flags &= ~(Routine::FLAG_OBSOLETE | Routine::FLAG_CLEARED | Routine::FLAG_SCANNED);
 
 	procedure->setId(id);
 	attachment->att_procedures[id] = procedure;
@@ -4124,7 +4139,17 @@ static void scan_relation(thread_db* tdbb, jrd_rel* relation)
 
 	bool found = false;
 
-	FOR(REQUEST_HANDLE request)
+	// RDB$RELATIONS is read using the metadata read transaction, not the system one.
+	// The system transaction sees uncommitted changes of other transactions, including
+	// the new format of a relation whose DDL transaction is still committing and may
+	// fail. Records stored with such format by other attachments can't be read after
+	// the failure: the format is removed and its number is used again by the next DDL.
+	// Other attachments are signalled to rescan the relation once the DDL transaction
+	// is committed, see DFW_perform_post_commit_work().
+
+	jrd_tra* const metaTransaction = attachment->getMetaTransaction(tdbb, relation);
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
 		REL IN RDB$RELATIONS WITH REL.RDB$RELATION_ID EQ relation->rel_id
 	{
 		found = true;

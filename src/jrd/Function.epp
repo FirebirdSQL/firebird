@@ -197,7 +197,7 @@ Function* Function::loadMetadata(thread_db* tdbb, USHORT id, bool noscan, USHORT
 	try
 	{
 	function->flags |= (Routine::FLAG_BEING_SCANNED | flags);
-	function->flags &= ~(Routine::FLAG_OBSOLETE | Routine::FLAG_CLEARED);
+	function->flags &= ~(Routine::FLAG_OBSOLETE | Routine::FLAG_CLEARED | Routine::FLAG_SCANNED);
 
 	function->setId(id);
 	attachment->att_functions[id] = function;
