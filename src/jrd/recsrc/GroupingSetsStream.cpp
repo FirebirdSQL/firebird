@@ -830,19 +830,22 @@ void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* i
 			group.add(m_grouping.keys[key]);
 		});
 
-	// Only roots rewind the original input. Descendants read partial states.
-	const bool rewind = first && (!partials || !partials->source);
-	if (rewind)
-		m_buffer->locate(tdbb, 0);
-
+	const auto parent = partials ? partials->source : nullptr;
 	impure->state = STATE_GROUPING;
-	if ((m_graph && first == m_graph->orderedRoot) || group.isEmpty() ||
-		(rewind && !m_buffer->getCount(tdbb)) ||
-		(partials && partials->source && !partials->source->getCount()))
+	if ((m_graph && first == m_graph->orderedRoot) || group.isEmpty())
+	{
+		if (first && !parent)
+			m_buffer->locate(tdbb, 0);
+		return;
+	}
+
+	// Sort directly from the materialized rows. Projected keys are already
+	// available here, so there is no need to restore the original streams yet.
+	const auto source = parent ? parent : m_buffer->materialize(tdbb);
+	if (!source->getCount())
 		return;
 
-	// Sort only the active keys and a buffer position. The original values
-	// (including text with a collation) stay in the shared input buffer.
+	const auto row = source->getTempRecord();
 	SortedStream::SortMap map(*tdbb->getDefaultPool());
 	map.flags = SortedStream::FLAG_UNIQUE;
 	map.items.getBuffer(group.getCount());
@@ -854,16 +857,27 @@ void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* i
 		map.makeKey(tdbb, i, group[i], desc, ORDER_ASC, NULLS_DEFAULT);
 	}
 
-	impure->positionOffset = map.keyLength;
-	map.finish(map.keyLength + sizeof(FB_UINT64));
+	// A position is cheap to follow in memory. Once the buffer spills, carry
+	// short rows with the keys to avoid random reads in sort order. Keep the
+	// original values intact (e.g. text with a collation and partial states).
+	const auto threshold = tdbb->getDatabase()->dbb_config->getInlineSortThreshold();
+	const auto length = row->getLength();
+	const bool inlineRow = source->hasSpilled() && length <= threshold &&
+		ROUNDUP(map.keyLength + FB_UINT64(length), sizeof(SLONG)) +
+			group.getCount() * sizeof(USHORT) <= MAX_SORT_RECORD;
+
+	impure->sortRecord = inlineRow ? row : nullptr;
+	impure->payloadOffset = map.keyLength;
+	map.finish(map.keyLength + (inlineRow ? length : sizeof(FB_UINT64)));
 
 	auto& pool = request->req_sorts.getPool();
 	impure->sort = FB_NEW_POOL(pool) Sort(tdbb->getDatabase(), &request->req_sorts,
 		map.length, map.keyItems.getCount(), map.keyItems.getCount(), map.keyItems.begin(), nullptr, 0);
 
 	FB_UINT64 position = 0;
-	while (readInput(tdbb, impure, position))
+	while (source->fetch(position, row))
 	{
+		JRD_reschedule(tdbb);
 		ULONG* data = nullptr;
 		impure->sort->put(tdbb, &data);
 		auto bytes = reinterpret_cast<UCHAR*>(data);
@@ -874,9 +888,18 @@ void GroupingSetsStream::startChain(thread_db* tdbb, Request* request, Impure* i
 			const auto value = getGroupValue(tdbb, request, group[i], i, temp);
 			map.putValue(tdbb, bytes, map.items[i], value);
 		}
-		memcpy(bytes + impure->positionOffset, &position, sizeof(position));
+		if (inlineRow)
+			row->copyDataTo(bytes + impure->payloadOffset);
+		else
+			memcpy(bytes + impure->payloadOffset, &position, sizeof(position));
 		++position;
 	}
+
+	// The last consumer can release its input before the merge. The scratch
+	// record survives reset() and will receive each row from the sort.
+	if (inlineRow && (m_graph ? m_graph->steps[first].lastChild : impure->nextSet == m_grouping.setCount))
+		source->reset();
+
 	impure->sort->sort(tdbb);
 }
 
@@ -921,7 +944,17 @@ bool GroupingSetsStream::fetchRecord(thread_db* tdbb, Request* request) const
 		if (!data)
 			return false;
 
-		memcpy(&position, reinterpret_cast<UCHAR*>(data) + impure->positionOffset, sizeof(position));
+		const auto payload = reinterpret_cast<const UCHAR*>(data) + impure->payloadOffset;
+		if (const auto row = impure->sortRecord)
+		{
+			JRD_reschedule(tdbb);
+			row->copyDataFrom(payload);
+			if (!impure->partials || !impure->partials->source)
+				m_buffer->mapRecord(tdbb, request, row);
+			return true;
+		}
+
+		memcpy(&position, payload, sizeof(position));
 		if (!impure->partials || !impure->partials->source)
 			m_buffer->locate(tdbb, position);
 	}

@@ -1305,7 +1305,8 @@ namespace Jrd
 			NestValueArray* group;
 			Sort* sort;
 			Partials* partials;
-			ULONG positionOffset;
+			Record* sortRecord;
+			ULONG payloadOffset;
 			unsigned nextSet;
 			UCHAR positions[MAX_UCHAR];
 			UCHAR keyIds[MAX_UCHAR];
@@ -1674,6 +1675,8 @@ namespace Jrd
 		}
 
 		const Record* getPartialRecord(Request* request) const;
+		RecordBuffer* materialize(thread_db* tdbb) const;
+		void mapRecord(thread_db* tdbb, Request* request, Record* record) const;
 
 		void close(thread_db* tdbb) const override;
 
