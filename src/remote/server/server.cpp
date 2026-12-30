@@ -6723,8 +6723,22 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 			}
 		}
 
-		if (! key)
+		if (!key)
 		{
+			for (FB_SIZE_T i = 0; i < keyName.size(); i++)
+			{
+				switch (keyName[i])
+				{
+				case '\n':
+					keyName.replace(i, 1, "\\n");
+					break;
+
+				case '\r':
+					keyName.replace(i, 1, "\\r");
+					break;
+				}
+			}
+
 			(Arg::Gds(isc_wirecrypt_key) << keyName).raise();
 		}
 
