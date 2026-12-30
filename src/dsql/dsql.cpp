@@ -1022,6 +1022,10 @@ void DsqlDdlRequest::execute(thread_db* tdbb, jrd_tra** traHandle,
 		{
 			AutoSetRestoreFlag<ULONG> execDdl(&tdbb->tdbb_flags, TDBB_repl_in_progress, true);
 
+			// The relation saved by a previous execution is stale (or gone with its transaction)
+			internalScratch->flags &= ~DsqlCompilerScratch::FLAG_METADATA_SAVED;
+			internalScratch->relation = NULL;
+
 			node->executeDdl(tdbb, internalScratch, req_transaction);
 
 			const bool isInternalRequest =
