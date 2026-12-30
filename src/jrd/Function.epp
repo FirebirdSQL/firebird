@@ -453,8 +453,31 @@ ScanResult Function::reload(thread_db* tdbb, ObjectBase::Flag /*unused*/)
 		WITH X.RDB$FUNCTION_ID EQ this->getId()
 	{
 		// sanity check
-		if (compiling || X.RDB$FUNCTION_BLR.NULL)
+		if (compiling)
 			return ScanResult::REPEAT;
+
+		if (X.RDB$FUNCTION_BLR.NULL)
+		{
+			if (!X.RDB$ENGINE_NAME.NULL || !X.RDB$ENTRYPOINT.NULL)
+				return ScanResult::REPEAT;
+
+			// The mini scan saw a body that a later pass of the same DDL removed, as a
+			// header-only ALTER PACKAGE does. Finish the function as declared but not
+			// implemented, the way scan() does for a function without a body.
+
+			MemoryPool& pool = getPermanent()->getPool();
+
+			RefPtr<MsgMetadata> inputMetadata(REF_NO_INCR, createMetadata(getInputFields(), false));
+			setInputFormat(createFormat(pool, inputMetadata, false));
+
+			RefPtr<MsgMetadata> outputMetadata(REF_NO_INCR, createMetadata(getOutputFields(), false));
+			setOutputFormat(createFormat(pool, outputMetadata, true));
+
+			setImplemented(false);
+			flReload = false;
+
+			return ScanResult::COMPLETE;
+		}
 
 		found = true;
 
