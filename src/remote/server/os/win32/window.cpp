@@ -17,6 +17,7 @@
  * Contributor(s): ______________________________________.
  */
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <windows.h>
 #include <stdio.h>
 #include <shellapi.h>
@@ -107,7 +108,7 @@ int WINDOW_main( HINSTANCE hThisInst, int /*nWndMode*/, USHORT usServerFlagMask)
 		if (usServerFlagMask & SRVR_non_service) {
 		   	MessageBox(NULL, szMsgString, APP_LABEL, MB_OK);
 		}
-		gds__log(szMsgString);
+		Firebird::Logger::log(Firebird::LogLevel::Error, "%s", szMsgString);
 		return 0;
 	}
 

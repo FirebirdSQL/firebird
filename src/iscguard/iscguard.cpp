@@ -17,6 +17,7 @@
  * Contributor(s): ______________________________________.
  */
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include "../yvalve/gds_proto.h"
 #include <stdlib.h>
@@ -265,7 +266,7 @@ static THREAD_ENTRY_DECLARE WINDOW_main(THREAD_ENTRY_PARAM)
 			// error starting server thread
 			char szMsgString[256];
 			LoadString(hInstance_gbl, IDS_CANT_START_THREAD, szMsgString, 256);
-			gds__log(szMsgString);
+			Firebird::Logger::log(Firebird::LogLevel::Error, "%s", szMsgString);
 		}
 
 		return 0;
@@ -278,7 +279,7 @@ static THREAD_ENTRY_DECLARE WINDOW_main(THREAD_ENTRY_PARAM)
 		char szMsgString[256];
 		LoadString(hInstance_gbl, IDS_ALREADYSTARTED, szMsgString, 256);
 		MessageBox(NULL, szMsgString, GUARDIAN_APP_LABEL, MB_OK | MB_ICONSTOP);
-		gds__log(szMsgString);
+		Firebird::Logger::log(Firebird::LogLevel::Error, "%s", szMsgString);
 		return 0;
 	}
 
@@ -327,7 +328,7 @@ static THREAD_ENTRY_DECLARE WINDOW_main(THREAD_ENTRY_PARAM)
 		char szMsgString[256];
 		LoadString(hInstance_gbl, IDS_CANT_START_THREAD, szMsgString, 256);
 		MessageBox(NULL, szMsgString, GUARDIAN_APP_LABEL, MB_OK | MB_ICONSTOP);
-		gds__log(szMsgString);
+		Firebird::Logger::log(Firebird::LogLevel::Error, "%s", szMsgString);
 		DestroyWindow(hWnd);
 		return 0;
 	}
@@ -850,7 +851,7 @@ HWND DisplayPropSheet(HWND hParentWnd, HINSTANCE hInst)
 
 	if (hPSDlg == 0 || hPSDlg == (HWND) -1)
 	{
-		gds__log("Create property sheet window failed. Error code %d", GetLastError());
+		Firebird::Logger::log(Firebird::LogLevel::Warning, "Create property sheet window failed. Error code %d", GetLastError());
 		hPSDlg = NULL;
 	}
 	return hPSDlg;
@@ -1136,7 +1137,7 @@ static void write_log(int log_action, const char* buff)
 		// on NT
 		HANDLE hLog = RegisterEventSource(NULL, service_name->c_str());
 		if (!hLog)
-			gds__log("Error opening Windows NT Event Log");
+			Firebird::Logger::log(Firebird::LogLevel::Warning, "Error opening Windows NT Event Log");
 		else
 		{
 			char buffer[BUFF_SIZE];
@@ -1178,7 +1179,7 @@ static void write_log(int log_action, const char* buff)
 							  GetLastError(),
 							  MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),	// Default language
 							  (LPTSTR) & lpMsgBuf, 0, NULL);
-				gds__log("Unable to update NT Event Log.\n\tOS Message: %s", lpMsgBuf);
+				Firebird::Logger::log(Firebird::LogLevel::Warning, "Unable to update NT Event Log.\n\tOS Message: %s", lpMsgBuf);
 				LocalFree(lpMsgBuf);
 			}
 			DeregisterEventSource(hLog);
@@ -1187,5 +1188,10 @@ static void write_log(int log_action, const char* buff)
 
 	// Write to the Firebird log
 	if (*buff)
-		gds__log(buff);
+	{
+		const auto logLevel = (log_action == IDS_LOG_START || log_action == IDS_LOG_STOP) ?
+			Firebird::LogLevel::Info : Firebird::LogLevel::Error;
+
+		Firebird::Logger::log(logLevel, "%s", buff);
+	}
 }

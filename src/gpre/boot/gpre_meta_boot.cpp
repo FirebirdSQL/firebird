@@ -760,6 +760,11 @@ public:
 	{
 		return false;
 	}
+
+	void log(CheckStatusWrapper*, ILogContext* context)
+	{
+		fprintf(stderr, "%s\n", context->getFormattedMessage());
+	}
 };
 
 

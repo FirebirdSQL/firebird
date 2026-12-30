@@ -2291,7 +2291,7 @@ void Attachment::freeClientData(CheckStatusWrapper* status, bool force)
 		if (status->getState() & IStatus::STATE_ERRORS)
 		{
 			iscLogStatus("REMOTE INTERFACE/gds__detach: Unsuccessful detach from "
-					"database.\n\tUncommitted work may have been lost.", status);
+					"database.\n\tUncommitted work may have been lost.", status, LogLevel::Warning);
 			reset(status);
 		}
 

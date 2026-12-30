@@ -22,6 +22,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "../jrd/jrd.h"
 #include "../jrd/ods.h"
 #include "../jrd/tra.h"
@@ -679,7 +680,8 @@ CommitNumber TipCache::setState(TraNumber number, int state)
 			// Paranoid check against CN_ACTIVE state got from obsolete re-created TPC block.
 			if ((oldStateCn == CN_ACTIVE) && (number < header->oldest_transaction.load(std::memory_order_relaxed)))
 			{
-				gds__log("TPC BUG: Rejected attempt to generate new CN for old committed transaction %" UQUADFORMAT, number);
+				Logger::log(LogLevel::Error,
+					"TPC BUG: Rejected attempt to generate new CN for old committed transaction %" UQUADFORMAT, number);
 				fb_assert(false);
 				return CN_PREHISTORIC;
 			}
@@ -914,7 +916,7 @@ void TipCache::releaseSharedMemory(thread_db* tdbb, TraNumber oldest_old, TraNum
 		temp.setKey(blockNumber);
 		if (!LCK_lock(tdbb, &temp, LCK_EX, LCK_WAIT))
 		{
-			gds__log("TPC BUG: Unable to obtain cleanup lock for block %" UQUADFORMAT, blockNumber);
+			Logger::log(LogLevel::Error, "TPC BUG: Unable to obtain cleanup lock for block %" UQUADFORMAT, blockNumber);
 			fb_assert(false);
 			break;
 		}

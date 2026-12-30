@@ -6852,6 +6852,10 @@ void Dispatcher::shutdown(CheckStatusWrapper* userStatus, unsigned int timeout, 
 			return;	// Do not perform former shutdown
 		}
 
+		// Plugin manager does not load modules after its shutdown, and we want to log what happens later.
+		if (reason != fb_shutrsn_exit_called)
+			loadLoggers();
+
 		// Shut known components, internal for libfbclient
 		PluginManager::shutdown();
 		shutdownTimers();
@@ -6976,6 +6980,17 @@ void Dispatcher::shutdown(CheckStatusWrapper* userStatus, unsigned int timeout, 
 	{
 		e.stuffException(userStatus);
 		iscLogStatus(NULL, userStatus);
+	}
+
+	// Nothing else to log. Let logger plugins flush their messages and go away.
+	try
+	{
+		releaseLoggers();
+		PluginManager::deleteDelayed();
+	}
+	catch (const Exception&)
+	{
+		// no-op
 	}
 
 	// no more attempts to run shutdown code even in case of error

@@ -742,6 +742,7 @@ public:
 		unsigned sourceType, unsigned sourceScale, unsigned sourceLength, const void* source,
 		unsigned targetType, unsigned targetScale, unsigned targetLength, void* target) override;
 
+	Firebird::ILogContextBuilder* getLogContextBuilder(Firebird::CheckStatusWrapper* status) override;
 };
 
 }	// namespace Why

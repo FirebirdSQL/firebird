@@ -27,6 +27,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 
 #include <stdarg.h>
 #include <algorithm>
@@ -165,7 +166,7 @@ Dictionary::Dictionary(MemoryPool& p)
 Dictionary::~Dictionary()
 {
 #define LINESEP "\n\t\t"
-	gds__log("Dictionary statistics:" LINESEP
+	Firebird::Logger::log(Firebird::LogLevel::Debug, "Dictionary statistics:" LINESEP
 				"words %" UQUADFORMAT LINESEP
 				"average length %.02f" LINESEP
 				"hash size at level %u is %u" LINESEP

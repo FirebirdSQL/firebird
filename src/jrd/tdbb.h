@@ -34,6 +34,7 @@
 #include <cds/threading/model.h>	// cds::threading::Manager
 
 #include "../common/gdsassert.h"
+#include "../common/Logger.h"
 
 #include "../common/classes/Synchronize.h"
 
@@ -457,11 +458,28 @@ private:
 
 };
 
+// Logging context of the engine, restored on destruction. Everything is read from tdbb when a message is
+// logged, so there is no need to care about when the database and the attachment are assigned to it.
+class LogContextHolder
+{
+public:
+	explicit LogContextHolder(const thread_db* tdbb) noexcept;
+
+	// copying is prohibited
+	LogContextHolder(const LogContextHolder&) = delete;
+	LogContextHolder& operator= (const LogContextHolder&) = delete;
+
+private:
+	Firebird::LogContext::Holder holder;
+};
+
+
 class ThreadContextHolder
 {
 public:
 	explicit ThreadContextHolder(Firebird::CheckStatusWrapper* status = NULL)
-		: context(status ? status : &localStatus)
+		: context(status ? status : &localStatus),
+		  logContext(&context)
 	{
 		context.putSpecific();
 
@@ -472,7 +490,8 @@ public:
 	}
 
 	ThreadContextHolder(Database* dbb, Jrd::Attachment* att, FbStatusVector* status = NULL)
-		: context(status ? status : &localStatus)
+		: context(status ? status : &localStatus),
+		  logContext(&context)
 	{
 		context.putSpecific();
 		context.setDatabase(dbb);
@@ -506,6 +525,7 @@ public:
 private:
 	Firebird::FbLocalStatus localStatus;
 	thread_db context;
+	LogContextHolder logContext;
 };
 
 } // namespace Jrd

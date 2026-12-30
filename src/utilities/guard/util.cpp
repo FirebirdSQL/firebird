@@ -22,6 +22,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -91,7 +92,7 @@ pid_t UTIL_start_process(const char* process, char** argv, const char* prog_name
 	Firebird::PathName string = fb_utils::getPrefix(Firebird::IConfigManager::DIR_SBIN, process);
 
 	if (prog_name) {
-		gds__log("%s: guardian starting %s\n", prog_name, string.c_str());
+		Firebird::Logger::log(Firebird::LogLevel::Info, "%s: guardian starting %s\n", prog_name, string.c_str());
 	}
 
 	// add place in argv for visibility to "ps"

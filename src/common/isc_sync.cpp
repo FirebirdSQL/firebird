@@ -55,6 +55,7 @@
 #include "iberror.h"
 #include "../yvalve/gds_proto.h"
 #include "../common/isc_proto.h"
+#include "../common/Logger.h"
 #include "../common/os/isc_i_proto.h"
 #include "../common/os/os_utils.h"
 #include "../common/os/mac_utils.h"
@@ -848,7 +849,7 @@ int SharedMemoryBase::eventPost(event_t* event)
 	PTHREAD_ERROR(pthread_mutex_unlock(event->event_mutex));
 	if (ret)
 	{
-		gds__log ("ISC_event_post: pthread_cond_broadcast failed with errno = %d", ret);
+		Logger::log(LogLevel::Error, "ISC_event_post: pthread_cond_broadcast failed with errno = %d", ret);
 		return FB_FAILURE;
 	}
 
@@ -933,7 +934,7 @@ ULONG ISC_exception_post(ULONG sig_num, const TEXT* err_msg, ISC_STATUS& /*isc_e
 
 	if (err_msg)
 	{
-		gds__log(log_msg);
+		Logger::log(LogLevel::Fatal, "%s", log_msg);
 	}
 
 	gds__free(log_msg);
@@ -1100,7 +1101,7 @@ ULONG ISC_exception_post(ULONG except_code, const TEXT* err_msg, ISC_STATUS& isc
 
 	if (is_critical)
 	{
-		gds__log(log_msg);
+		Logger::log(LogLevel::Fatal, "%s", log_msg);
 	}
 
 	gds__free(log_msg);
@@ -1916,7 +1917,7 @@ SharedMemoryBase::SharedMemoryBase(const TEXT* filename, ULONG length, IpcObject
 		CloseHandle(event_handle);
 		CloseHandle(file_handle);
 
-		gds__log("Wrong file for memory mapping:\n"
+		Logger::log(LogLevel::Error, "Wrong file for memory mapping:\n"
 				 "\t      expected %s\n"
 				 "\talready mapped %s\n"
 				 "\tCheck for presence of another Firebird instance with different lock directory",
@@ -2250,7 +2251,7 @@ static DWORD enterFastMutex(FAST_MUTEX* lpMutex, DWORD dwMilliseconds)
 			if (!ISC_check_process_existence(lpSect->lOwnerPID))
 			{
 #ifdef DEV_BUILD
-				gds__log("enterFastMutex: dead process detected, pid = %d", lpSect->lOwnerPID);
+				Logger::log(LogLevel::Warning, "enterFastMutex: dead process detected, pid = %d", lpSect->lOwnerPID);
 				lpSect->lThreadId = 0;
 #endif
 				lpSect->lOwnerPID = 0;

@@ -22,6 +22,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include "../iscguard/cntlg_proto.h"
 #include "../utilities/install/install_nt.h"
@@ -182,7 +183,7 @@ void CNTL_stop_service() //const TEXT* service) // unused param
 	{
 		// return error
 		int error = GetLastError();
-		gds__log("SC manager error %d", error);
+		Firebird::Logger::log(Firebird::LogLevel::Error, "SC manager error %d", error);
 		return;
 	}
 
@@ -193,7 +194,7 @@ void CNTL_stop_service() //const TEXT* service) // unused param
 	{
 		// return error
 		int error = GetLastError();
-		gds__log("open services error %d", error);
+		Firebird::Logger::log(Firebird::LogLevel::Error, "open services error %d", error);
 	}
 	else
 	{
@@ -202,7 +203,7 @@ void CNTL_stop_service() //const TEXT* service) // unused param
 		{
 			// return error
 			const int error = GetLastError();
-			gds__log("Control services error %d", error);
+			Firebird::Logger::log(Firebird::LogLevel::Error, "Control services error %d", error);
 		}
 	}
 }

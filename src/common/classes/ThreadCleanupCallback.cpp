@@ -21,6 +21,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include "../common/classes/ThreadCleanupCallback.h"
 #include "fb_exception.h"
 #include "../yvalve/gds_proto.h"
@@ -87,7 +88,7 @@ ThreadCleanupCallback::~ThreadCleanupCallback()
 	int err = pthread_key_delete(key);
 
 	if (err)
-		gds__log("pthread_key_delete failed with error %d", err);
+		Firebird::Logger::log(Firebird::LogLevel::Warning, "pthread_key_delete failed with error %d", err);
 }
 
 void ThreadCleanupCallback::enable()

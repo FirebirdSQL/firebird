@@ -64,6 +64,7 @@ namespace Why
 		Firebird::IUtil* getUtilInterface();
 		Firebird::IConfigManager* getConfigManager();
 		FB_BOOLEAN getProcessExiting();
+		void log(Firebird::CheckStatusWrapper* status, Firebird::ILogContext* context);
 	};
 
 	// Should be called if process must be terminated wihout any regular shutdown routines

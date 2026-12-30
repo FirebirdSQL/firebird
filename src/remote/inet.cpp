@@ -41,6 +41,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #ifdef HAVE_SYS_TYPES_H
 #include <sys/types.h>
@@ -688,7 +689,7 @@ static void makeUnixSocketAddress(bool releasePort, rem_port* port, const char* 
 
 	if (!pathLength || pathLength >= sizeof(address->sun_path))
 	{
-		gds__log("INET/unix: invalid Unix socket path length: %s", path ? path : "");
+		Logger::log(LogLevel::Error, "INET/unix: invalid Unix socket path length: %s", path ? path : "");
 		inet_gen_error(releasePort, port,
 			Arg::Gds(isc_net_lookup_err) << Arg::Gds(isc_host_unknown));
 	}
@@ -1166,7 +1167,7 @@ rem_port* INET_connect(const TEXT* name,
 
 	if (n)
 	{
-		gds__log("INET/INET_connect: getaddrinfo(%s,%s) failed: %s",
+		Logger::log(LogLevel::Error, "INET/INET_connect: getaddrinfo(%s,%s) failed: %s",
 				host.c_str(), protocol.c_str(), gai_strerror(n));
 		inet_gen_error(true, port, Arg::Gds(isc_net_lookup_err) << Arg::Gds(isc_host_unknown));
 	}
@@ -1178,7 +1179,7 @@ rem_port* INET_connect(const TEXT* name,
 
 		if (port->port_handle == INVALID_SOCKET)
 		{
-			gds__log("socket: error creating socket (family %d, socktype %d, protocol %d",
+			Logger::log(LogLevel::Error, "socket: error creating socket (family %d, socktype %d, protocol %d",
 					pai->ai_family, pai->ai_socktype, pai->ai_protocol);
 			continue;
 		}
@@ -1188,10 +1189,10 @@ rem_port* INET_connect(const TEXT* name,
 
 		// client
 		if (!setKeepAlive(port->port_handle))
-			gds__log("setsockopt: error setting SO_KEEPALIVE");
+			Logger::log(LogLevel::Warning, "setsockopt: error setting SO_KEEPALIVE");
 
 		if (!setNoNagleOption(port))
-			gds__log("setsockopt: error setting TCP_NODELAY");
+			Logger::log(LogLevel::Warning, "setsockopt: error setting TCP_NODELAY");
 		else
 		{
 			n = connect(port->port_handle, pai->ai_addr, static_cast<socklen_t>(pai->ai_addrlen));
@@ -1405,7 +1406,7 @@ static rem_port* listener_socket(rem_port* port, USHORT flag, const addrinfo* pa
 				   (SCHAR*) &ipv6_v6only, sizeof(ipv6_v6only));
 
 	if (n == -1)
-		gds__log("setsockopt: error setting IPV6_V6ONLY to %d", ipv6_v6only);
+		Logger::log(LogLevel::Warning, "setsockopt: error setting IPV6_V6ONLY to %d", ipv6_v6only);
 
 #ifndef WIN_NT
 	// dimitr:	on Windows, lack of SO_REUSEADDR works the same way as it was specified on POSIX,
@@ -1589,17 +1590,17 @@ rem_port* INET_reconnect(SOCKET handle, bool unixSocket)
 			port->port_address = address.sun_path;
 		}
 		else
-			gds__log("inet server err: getting Unix socket name \n");
+			Logger::log(LogLevel::Warning, "inet server err: getting Unix socket name \n");
 	}
 	else
 #endif
 	{
 		if (! setKeepAlive(port->port_handle)) {
-			gds__log("inet server err: setting KEEPALIVE socket option \n");
+			Logger::log(LogLevel::Warning, "inet server err: setting KEEPALIVE socket option \n");
 		}
 
 		if (! setNoNagleOption(port)) {
-			gds__log("inet server err: setting NODELAY socket option \n");
+			Logger::log(LogLevel::Warning, "inet server err: setting NODELAY socket option \n");
 		}
 	}
 
@@ -1625,11 +1626,11 @@ rem_port* INET_server(SOCKET sock)
 	port->port_handle = sock;
 
 	if (! setKeepAlive(port->port_handle)) {
-		gds__log("inet server err: setting KEEPALIVE socket option \n");
+		Logger::log(LogLevel::Warning, "inet server err: setting KEEPALIVE socket option \n");
 	}
 
 	if (! setNoNagleOption(port)) {
-		gds__log("inet server err: setting NODELAY socket option \n");
+		Logger::log(LogLevel::Warning, "inet server err: setting NODELAY socket option \n");
 	}
 
 	return port;
@@ -1692,7 +1693,7 @@ static bool accept_connection(rem_port* port, const P_CNCT* cnct)
 		{
 			if (chdir(home.c_str()))
 			{
-				gds__log("inet_server: unable to cd to %s errno %d\n", home.c_str(), INET_ERRNO);
+				Logger::log(LogLevel::Warning, "inet_server: unable to cd to %s errno %d\n", home.c_str(), INET_ERRNO);
 				// We continue after the error
 			}
 		}
@@ -1744,7 +1745,7 @@ static rem_port* alloc_port(rem_port* const parent, const USHORT flags)
 				INET_remote_buffer = DEF_MAX_DATA;
 			}
 #ifdef DEBUG
-			gds__log(" Info: Remote Buffer Size set to %ld", INET_remote_buffer);
+			Logger::log(LogLevel::Debug, " Info: Remote Buffer Size set to %ld", INET_remote_buffer);
 #endif
 
 			fb_shutdown_callback(0, cleanup_ports, fb_shut_postproviders, 0);
@@ -2051,7 +2052,7 @@ static rem_port* aux_request( rem_port* port, PACKET* packet)
 	SockAddr our_address;
 	if (our_address.getsockname(port->port_handle) < 0)
 	{
-		gds__log("INET/aux_request: failed to get local address of the original socket");
+		Logger::log(LogLevel::Error, "INET/aux_request: failed to get local address of the original socket");
 		inet_error(false, port, "getsockname", isc_net_event_listen_err, INET_ERRNO);
 	}
 	const unsigned short aux_port = port->getPortConfig()->getRemoteAuxPort();
@@ -2385,7 +2386,7 @@ static int fork(SOCKET old_handle, USHORT flag, bool unixSocket)
 						 GetCurrentProcess(), &new_handle,
 						 0, TRUE, DUPLICATE_SAME_ACCESS))
 	{
-		gds__log("INET/inet_error: fork/DuplicateHandle errno = %d", GetLastError());
+		Logger::log(LogLevel::Error, "INET/inet_error: fork/DuplicateHandle errno = %d", GetLastError());
 		return 0;
 	}
 
@@ -2415,7 +2416,7 @@ static int fork(SOCKET old_handle, USHORT flag, bool unixSocket)
 		return 1;
 	}
 
-	gds__log("INET/inet_error: fork/CreateProcess errno = %d", GetLastError());
+	Logger::log(LogLevel::Error, "INET/inet_error: fork/CreateProcess errno = %d", GetLastError());
 	CloseHandle(new_handle);
 	return 0;
 }
@@ -2806,7 +2807,7 @@ static bool select_wait( rem_port* main_port, Select* selct)
 							if (badSocket || INET_ERRNO == NOTASOCKET)
 							{
 								// not a socket, strange !
-								gds__log("INET/select_wait: found \"not a socket\" socket : %" HANDLEFORMAT,
+								Logger::log(LogLevel::Warning, "INET/select_wait: found \"not a socket\" socket : %" HANDLEFORMAT,
 										 port->port_handle);
 
 								// this will lead to receive() which will break bad connection
@@ -2834,7 +2835,7 @@ static bool select_wait( rem_port* main_port, Select* selct)
 		if (!found)
 		{
 			if (!INET_shutting_down && (main_port->port_server_flags & SRVR_multi_client))
-				gds__log("INET/select_wait: client rundown complete, server exiting");
+				Logger::log(LogLevel::Info, "INET/select_wait: client rundown complete, server exiting");
 
 			return false;
 		}
@@ -2888,7 +2889,7 @@ static bool select_wait( rem_port* main_port, Select* selct)
 				break;
 			}
 
-			gds__log("INET/select_wait: select failed, errno = %d", inetErrNo);
+			Logger::log(LogLevel::Error, "INET/select_wait: select failed, errno = %d", inetErrNo);
 			return false;
 		}	// for (;;)
 	}
@@ -3178,7 +3179,7 @@ static void inet_error(bool releasePort, rem_port* port, const TEXT* function, I
 
 			// Address could contain percent sign inside, therefore make
 			// sure error string not used as printf format string.
-			gds__log("%s", err.c_str());
+			Logger::log(LogLevel::Error, "%s", err.c_str());
 		}
 
 		inet_gen_error(releasePort, port, Arg::Gds(operation) << SYS_ERR(status));

@@ -130,6 +130,7 @@
     <ClCompile Include="..\..\..\src\common\StatusHolder.cpp" />
     <ClCompile Include="..\..\..\src\common\Task.cpp" />
     <ClCompile Include="..\..\..\src\common\TextType.cpp" />
+    <ClCompile Include="..\..\..\src\common\Logger.cpp" />
     <ClCompile Include="..\..\..\src\common\ThreadData.cpp" />
     <ClCompile Include="..\..\..\src\common\ThreadStart.cpp" />
     <ClCompile Include="..\..\..\src\common\TimeZoneUtil.cpp" />
@@ -256,6 +257,7 @@
     <ClInclude Include="..\..\..\src\common\stuff.h" />
     <ClInclude Include="..\..\..\src\common\Task.h" />
     <ClInclude Include="..\..\..\src\common\TextType.h" />
+    <ClInclude Include="..\..\..\src\common\Logger.h" />
     <ClInclude Include="..\..\..\src\common\ThreadData.h" />
     <ClInclude Include="..\..\..\src\common\ThreadStart.h" />
     <ClInclude Include="..\..\..\src\common\TimeZones.h" />

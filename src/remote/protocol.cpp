@@ -28,6 +28,7 @@
  */
 
 #include "firebird.h"
+#include "../common/Logger.h"
 #include <stdio.h>
 #include <string.h>
 #include "../remote/remote.h"
@@ -1222,7 +1223,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 #ifdef DEV_BUILD
 		if (xdrs->x_op != XDR_FREE)
 		{
-			gds__log("xdr_packet: operation %d not recognized\n", p->p_operation);
+			Logger::log(LogLevel::Error, "xdr_packet: operation %d not recognized\n", p->p_operation);
 		}
 #endif
 		return P_FALSE(xdrs, p);

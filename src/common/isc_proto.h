@@ -24,8 +24,10 @@
 #ifndef JRD_ISC_PROTO_H
 #define JRD_ISC_PROTO_H
 
+#include "../common/Logger.h"
 #include "../common/classes/fb_string.h"
 #include "firebird/Interface.h"
+#include <optional>
 
 bool	ISC_check_process_existence(SLONG);
 TEXT*	ISC_get_host(TEXT *, USHORT);
@@ -33,11 +35,16 @@ const TEXT*	ISC_get_host(Firebird::string&);
 bool	ISC_get_user(Firebird::string*, int*, int*);
 SLONG	ISC_set_prefix(const TEXT*, const TEXT*);
 
-void	iscDbLogStatus(const TEXT* text, Firebird::IStatus* status);
+// When level is not passed, it's Warning if the status has only warnings, otherwise it's Error.
+void	iscDbLogStatus(const TEXT* text, Firebird::IStatus* status,
+	std::optional<Firebird::LogLevel> level = std::nullopt);
 // Do not add word "Database" in the beginning like gds__log_status / iscDbLogStatus
-void	iscLogStatus(const TEXT* text, const ISC_STATUS* status_vector);
-void	iscLogStatus(const TEXT* text, const Firebird::IStatus* status);
-void	iscLogException(const TEXT* text, const Firebird::Exception& e);
+void	iscLogStatus(const TEXT* text, const ISC_STATUS* status_vector,
+	std::optional<Firebird::LogLevel> level = std::nullopt);
+void	iscLogStatus(const TEXT* text, const Firebird::IStatus* status,
+	std::optional<Firebird::LogLevel> level = std::nullopt);
+void	iscLogException(const TEXT* text, const Firebird::Exception& e,
+	std::optional<Firebird::LogLevel> level = std::nullopt);
 
 #ifdef WIN_NT
 struct _SECURITY_ATTRIBUTES* ISC_get_security_desc();
