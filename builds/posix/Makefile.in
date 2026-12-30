@@ -210,15 +210,19 @@ endif
 ifeq ($(CLOOP_GENERATION_FLG),Y)
 	mkdir -p $(GEN_ROOT)/$(TARGET)/cloop
 
-ifeq ($(PLATFORM),DARWIN)
+ifneq (,$(filter $(PLATFORM),DARWIN OPENBSD))
 	cd $(GEN_ROOT)/$(TARGET)/cloop && \
 	cmake -DCMAKE_BUILD_TYPE=$(FB_CMAKE_BUILD_TYPE) -DCMAKE_CXX_COMPILER="$(CXX)" -DCLOOP_BUILD_TESTS=OFF $(SRCDIR)/extern/cloop
 else
 	cd $(GEN_ROOT)/$(TARGET)/cloop && \
 	cmake -DCMAKE_BUILD_TYPE=$(FB_CMAKE_BUILD_TYPE) -DCMAKE_CXX_COMPILER="$(CXX)" -DCLOOP_BUILD_TESTS=OFF -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++" $(SRCDIR)/extern/cloop
 endif
+ifeq ($(PLATFORM),OPENBSD)
+	$(MAKE) -C $(GEN_ROOT)/$(TARGET)/cloop
+else
 	cd $(GEN_ROOT)/$(TARGET)/cloop && \
 	cmake --build .
+endif
 endif
 
 	mkdir -p $(ROOT)/temp/extern/decNumber $(GEN_ROOT)/extern/decNumber
@@ -250,6 +254,11 @@ ifeq ($(TOMMATH_BUILD_FLG),Y)
 ifeq ($(PLATFORM),DARWIN)
 	install_name_tool -id "@rpath/lib/libtommath.dylib" $(TOMMATH_BUILD_DIR)/.libs/libtommath.0.dylib
 	cp $(TOMMATH_BUILD_DIR)/.libs/libtommath.0.dylib $(LIB)/libtommath.dylib
+else ifeq ($(PLATFORM),OPENBSD)
+	name=`sed -n "s/^dlname='\(.*\)'/\1/p" $(TOMMATH_BUILD_DIR)/libtommath.la`; \
+		test -n "$$name" && test -f "$(TOMMATH_BUILD_DIR)/.libs/$$name" && \
+		ln -sf "$(TOMMATH_BUILD_DIR)/.libs/$$name" "$(LIB)/$$name" && \
+		ln -sf "$$name" "$(LIB)/libtommath.so"
 else
 	ln -sf $(TOMMATH_SO).$(TOMMATH_VER) $(LIB)
 	ln -sf $(TOMMATH_SO) $(LIB)
@@ -263,6 +272,11 @@ ifeq ($(TOMCRYPT_BUILD_FLG),Y)
 ifeq ($(PLATFORM),DARWIN)
 	install_name_tool -id "@rpath/lib/libtomcrypt.dylib" $(TOMCRYPT_BUILD_DIR)/.libs/libtomcrypt.1.dylib
 	cp $(TOMCRYPT_BUILD_DIR)/.libs/libtomcrypt.1.dylib $(LIB)/libtomcrypt.dylib
+else ifeq ($(PLATFORM),OPENBSD)
+	name=`sed -n "s/^dlname='\(.*\)'/\1/p" $(TOMCRYPT_BUILD_DIR)/libtomcrypt.la`; \
+		test -n "$$name" && test -f "$(TOMCRYPT_BUILD_DIR)/.libs/$$name" && \
+		ln -sf "$(TOMCRYPT_BUILD_DIR)/.libs/$$name" "$(LIB)/$$name" && \
+		ln -sf "$$name" "$(LIB)/libtomcrypt.so"
 else
 	ln -sf $(TOMCRYPT_SO).$(TOMCRYPT_VER) $(LIB)
 	ln -sf $(TOMCRYPT_SO) $(LIB)

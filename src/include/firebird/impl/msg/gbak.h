@@ -438,3 +438,4 @@ FB_IMPL_MSG_NO_SYMBOL(GBAK, 439, "    @1TS_ORIG(INAL_PATHS)        restore table
 FB_IMPL_MSG_NO_SYMBOL(GBAK, 440, "    @1TS <tablespace> <path>     set a path for a tablespace")
 FB_IMPL_MSG_NO_SYMBOL(GBAK, 441, "parameter for option -@1 is missing")
 FB_IMPL_MSG_NO_SYMBOL(GBAK, 442, "cannot open mapping file \"@1\"")
+FB_IMPL_MSG_NO_SYMBOL(GBAK, 443, "direct I/O is not supported on this platform")

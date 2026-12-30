@@ -29,15 +29,23 @@
 #error This is not supported in Windows.
 #endif
 
-#ifndef PTHREAD_PROCESS_SHARED
-#error Your system must support PTHREAD_PROCESS_SHARED to use firebird.
-#endif
 
 #include "../StatusArg.h"
 #include "../common/os/mac_utils.h"
 #include "../utils_proto.h"
 #include <chrono>
+#ifdef OPENBSD
+#include <cerrno>
+#include <climits>
+#include <cstdint>
+#include <sys/time.h>
+#include <sys/futex.h>
+#else
 #include "fb_pthread.h"
+#ifndef PTHREAD_PROCESS_SHARED
+#error Your system must support PTHREAD_PROCESS_SHARED to use firebird.
+#endif
+#endif
 
 namespace Firebird {
 
@@ -46,8 +54,12 @@ namespace Firebird {
 class IpcSharedSignal final
 {
 public:
+#ifdef OPENBSD
+	IpcSharedSignal() = default;
+#else
 	explicit IpcSharedSignal();
 	~IpcSharedSignal();
+#endif
 
 	IpcSharedSignal(const IpcSharedSignal&) = delete;
 	IpcSharedSignal& operator=(const IpcSharedSignal&) = delete;
@@ -58,10 +70,62 @@ public:
 	bool wait(std::chrono::microseconds timeout);
 
 private:
+#ifdef OPENBSD
+	static_assert(__atomic_always_lock_free(sizeof(uint32_t), nullptr));
+	uint32_t flag = 0;
+#else
 	pthread_mutex_t mutex[1];
 	pthread_cond_t cond[1];
 	std::atomic_uint8_t flag = 0;
+#endif
 };
+
+
+#ifdef OPENBSD
+
+
+inline void IpcSharedSignal::reset()
+{
+	__atomic_store_n(&flag, 0, __ATOMIC_RELEASE);
+}
+
+inline void IpcSharedSignal::signal()
+{
+	__atomic_store_n(&flag, 1, __ATOMIC_RELEASE);
+	if (futex(&flag, FUTEX_WAKE, INT_MAX, nullptr, nullptr) == -1)
+		system_error::raise("futex(FUTEX_WAKE)");
+}
+
+inline bool IpcSharedSignal::wait(std::chrono::microseconds timeout)
+{
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
+	while (__atomic_load_n(&flag, __ATOMIC_ACQUIRE) == 0)
+	{
+		const auto remaining = deadline - std::chrono::steady_clock::now();
+		if (remaining <= std::chrono::steady_clock::duration::zero())
+			return __atomic_load_n(&flag, __ATOMIC_ACQUIRE) != 0;
+
+		const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(remaining);
+		const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining - seconds);
+		const timespec timer{
+			.tv_sec = static_cast<time_t>(seconds.count()),
+			.tv_nsec = static_cast<long>(nanoseconds.count())
+		};
+
+		if (futex(&flag, FUTEX_WAIT, 0, &timer, nullptr) == -1)
+		{
+			const int error = errno;
+			if (error == ETIMEDOUT)
+				return __atomic_load_n(&flag, __ATOMIC_ACQUIRE) != 0;
+			if (error != EINTR && error != ECANCELED && error != EAGAIN)
+				system_error::raise("futex(FUTEX_WAIT)", error);
+		}
+	}
+	return true;
+}
+
+
+#else
 
 
 inline IpcSharedSignal::IpcSharedSignal()
@@ -178,6 +242,9 @@ inline bool IpcSharedSignal::wait(std::chrono::microseconds timeout)
 
 	return ret;
 }
+
+
+#endif // OPENBSD
 
 
 } // namespace Firebird

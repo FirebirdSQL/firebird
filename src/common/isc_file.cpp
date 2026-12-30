@@ -150,7 +150,7 @@ namespace {
 
 	class Mnt : public Firebird::MutexLockGuard		// Protect static values returned by getmntinfo()/getmntent()
 	{
-#ifdef DARWIN
+#if defined(DARWIN) || defined(OPENBSD)
 	private:
 		struct statfs* mnt_info;
 		int mnt_cnt;
@@ -1384,7 +1384,7 @@ bool Mnt::get()
 #endif // HAVE_GETMNTENT && !SOLARIS
 
 
-#ifdef DARWIN
+#if defined(DARWIN) || defined(OPENBSD)
 #define GET_MOUNTS
 bool Mnt::get()
 {
@@ -1408,7 +1408,7 @@ bool Mnt::get()
 	this->mnt_i++;
 	return true;
 }
-#endif // DARWIN
+#endif // DARWIN || OPENBSD
 
 #ifndef GET_MOUNTS
 bool Mnt::get()

@@ -1354,6 +1354,9 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	SINT64			port_auth_started;	// when the current authentication handshake started
 	FB_SIZE_T		port_auth_recv_bytes;	// auth bytes received during current handshake
 	SOCKET			port_handle;		// handle for INET socket
+#ifdef OPENBSD
+	SOCKET			port_listener2 = INVALID_SOCKET;	// second TCP listener
+#endif
 	SOCKET			port_channel;		// handle for connection (from by OS)
 	struct linger	port_linger;		// linger value as defined by SO_LINGER
 	Rdb*			port_context;

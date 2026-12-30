@@ -99,6 +99,9 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#ifdef OPENBSD
+#include <pthread_np.h>
+#endif
 #endif
 
 #ifdef HPUX
@@ -1713,6 +1716,15 @@ static StackBounds getStackBounds()
 	const auto size = pthread_get_stacksize_np(thread);
 
 	return {high - size, high};
+
+#elif defined(OPENBSD)
+	stack_t stack{};
+	const int retCode = pthread_stackseg_np(pthread_self(), &stack);
+	if (retCode != 0)
+		Firebird::system_call_failed::raise("pthread_stackseg_np", retCode);
+
+	const auto high = reinterpret_cast<StackSize>(stack.ss_sp);
+	return {high - stack.ss_size, high};
 
 #elif defined(HPUX)
 	ucontext_t context{};

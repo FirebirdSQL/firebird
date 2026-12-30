@@ -88,3 +88,4 @@ FB_IMPL_MSG(NBACKUP, 87, nbackup_keep_hist_missed, -901, "00", "000", "-KEEP is 
 FB_IMPL_MSG(NBACKUP, 88, nbackup_second_keep_switch, -901, "00", "000", "-KEEP can be used one time only")
 FB_IMPL_MSG_NO_SYMBOL(NBACKUP, 89, "Enter name of the incremental backup file (\".\" - do not restore further):")
 FB_IMPL_MSG(NBACKUP, 90, nbackup_miss_backup_file, -901, "00", "000", "No backup file provided for incremental restore")
+FB_IMPL_MSG(NBACKUP, 91, nbackup_direct_io_not_supported, -901, "0A", "000", "Direct I/O is not supported on this platform")
