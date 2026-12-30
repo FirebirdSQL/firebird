@@ -3247,6 +3247,7 @@ public:
 	static void add(FPTR_VOID_PTR cleanup, void* arg);
 	static void remove(FPTR_VOID_PTR cleanup, void* arg);
 	static void destructor(void*);
+	static void initThreadCleanup();
 
 	static void assertNoCleanupChain()
 	{
@@ -3264,7 +3265,6 @@ private:
 	ThreadCleanup(FPTR_VOID_PTR cleanup, void* arg, ThreadCleanup* chain)
 		: function(cleanup), argument(arg), next(chain) { }
 
-	static void initThreadCleanup();
 	static void finiThreadCleanup();
 
 	static ThreadCleanup** findCleanup(FPTR_VOID_PTR cleanup, void* arg);
@@ -3273,18 +3273,22 @@ private:
 ThreadCleanup* ThreadCleanup::chain = NULL;
 GlobalPtr<Mutex> ThreadCleanup::cleanupMutex;
 
-GlobalPtr<ThreadCleanupCallback> threadExitCallback([] (MemoryPool& p) {
+// Destroy before PRIORITY_REGULAR globals (cleanupMutex, plugins, cleanStrings, thrCleanup)
+// because on Windows FlsFree() invokes the callback synchronously during destruction.
+GlobalPtr<ThreadCleanupCallback, InstanceControl::PRIORITY_DELETE_FIRST> threadExitCallback([] (MemoryPool& p) {
 	return FB_NEW_POOL(p) ThreadCleanupCallback(p, ThreadCleanup::destructor);
 });
 
 void ThreadCleanup::initThreadCleanup()
 {
-	threadExitCallback->enable();
+	if (threadExitCallback)
+		threadExitCallback->enable();
 }
 
 void ThreadCleanup::finiThreadCleanup()
 {
-	threadExitCallback->disable();
+	if (threadExitCallback)
+		threadExitCallback->disable();
 	PluginManager::threadDetach();
 }
 
@@ -3317,11 +3321,13 @@ ThreadCleanup** ThreadCleanup::findCleanup(FPTR_VOID_PTR cleanup, void* arg)
 
 void ThreadCleanup::destructor(void*)
 {
-	MutexLockGuard guard(cleanupMutex, FB_FUNCTION);
-
-	for (ThreadCleanup* ptr = chain; ptr; ptr = ptr->next)
 	{
-		ptr->function(ptr->argument);
+		MutexLockGuard guard(cleanupMutex, FB_FUNCTION);
+
+		for (ThreadCleanup* ptr = chain; ptr; ptr = ptr->next)
+		{
+			ptr->function(ptr->argument);
+		}
 	}
 
 	finiThreadCleanup();
@@ -3499,4 +3505,12 @@ void makePermanentVector(ISC_STATUS* perm, const ISC_STATUS* trans) noexcept
 void makePermanentVector(ISC_STATUS* v) noexcept
 {
 	makePermanentVector(v, v);
+}
+
+namespace Why
+{
+	void initThreadCleanup()
+	{
+		ThreadCleanup::initThreadCleanup();
+	}
 }

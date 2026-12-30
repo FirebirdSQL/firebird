@@ -27,6 +27,7 @@
 #include "../yvalve/MasterImplementation.h"
 
 #include "firebird/impl/sqlda_pub.h"
+#include "../yvalve/utl_proto.h"
 #include "../yvalve/why_proto.h"
 
 #include "../common/os/path_utils.h"
@@ -1156,6 +1157,8 @@ IPluginSet* PluginManager::getPlugins(CheckStatusWrapper* status, unsigned int i
 {
 	try
 	{
+		Why::initThreadCleanup();
+
 		static InitMutex<BuiltinRegister> registerBuiltinPlugins("RegisterBuiltinPlugins");
 		registerBuiltinPlugins.init();
 

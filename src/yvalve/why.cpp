@@ -1188,6 +1188,8 @@ namespace Why
 				fini();
 				Arg::Gds(isc_att_shutdown).raise();
 			}
+
+			Why::initThreadCleanup();
 		}
 
 		void fini()
@@ -1341,6 +1343,8 @@ namespace Why
 					--dispCounter;
 					Arg::Gds(isc_att_shutdown).raise();
 				}
+
+				Why::initThreadCleanup();
 			}
 		}
 
