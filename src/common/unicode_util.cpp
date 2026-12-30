@@ -72,6 +72,24 @@ constexpr const char* inTemplate = "libicui18n.so.%s";
 constexpr const char* ucTemplate = "libicuuc.so.%s";
 #endif
 
+#ifdef IOS
+// iOS: a process signed for distribution (TestFlight, App Store: no
+// get-task-allow) may not dlopen() a relative path, so "lib/libicuuc.<ver>.dylib"
+// relative to the current directory fails there with "Could not find
+// acceptable ICU library", while a development build loads it. Make the path
+// absolute under the Firebird root ($FIREBIRD/lib, where the app places the ICU
+// libraries or links to them).
+void makeIcuPathAbsolute(PathName& filename)
+{
+	if (filename.hasData() && filename[0] != '/')
+	{
+		PathName full;
+		PathUtils::concatPath(full, Config::getRootDirectory(), filename);
+		filename = full;
+	}
+}
+#endif
+
 // encapsulate ICU library
 struct BaseICU
 {
@@ -141,6 +159,9 @@ ModuleLoader::Module* BaseICU::formatAndLoad(const char* templateName)
 		PathName filename;
 		filename.printf(templateName, "");
 		filename.rtrim(".");
+#ifdef IOS
+		makeIcuPathAbsolute(filename);
+#endif
 
 		//gds__log("ICU: link %s", filename.c_str());
 
@@ -166,6 +187,9 @@ ModuleLoader::Module* BaseICU::formatAndLoad(const char* templateName)
 		{
 			s.printf(pattern, majorVersion, minorVersion);
 			filename.printf(templateName, s.c_str());
+#ifdef IOS
+			makeIcuPathAbsolute(filename);
+#endif
 
 			module = ModuleLoader::fixAndLoadModule(NULL, filename);
 			if (module)
@@ -179,6 +203,9 @@ ModuleLoader::Module* BaseICU::formatAndLoad(const char* templateName)
 		{
 			s.printf("%d", majorVersion);
 			filename.printf(templateName, s.c_str());
+#ifdef IOS
+			makeIcuPathAbsolute(filename);
+#endif
 
 			module = ModuleLoader::fixAndLoadModule(NULL, filename);
 		}

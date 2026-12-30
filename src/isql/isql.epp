@@ -2553,6 +2553,13 @@ static processing_state add_row(const QualifiedMetaString& tabname)
 
 					if (!strcmp(cmd, "EDIT")) // If edit, we edit a temp file.
 					{
+#ifdef IOS
+						// iOS: no external editor can be run (see gds__edit), and
+						// loading the untouched temp file would store an empty blob.
+						STDERROUT("EDIT is not supported on iOS");
+						done = true;
+						break;
+#else
 						const PathName ftmp = TempFile::create(SCRATCH);
 						if (ftmp.empty())
 							res = 0;
@@ -2564,6 +2571,7 @@ static processing_state add_row(const QualifiedMetaString& tabname)
 							unlink(ftmp.c_str());
 							res = succeeded();
 						}
+#endif
 					}
 					else	// Otherwise just load the named file
 					{
@@ -2915,6 +2923,11 @@ static processing_state blobedit(ISC_QUAD blobId, const char* path)
 	processing_state rc = SKIP;
 	if (!path)
 	{
+#ifdef IOS
+		// iOS: no external editor can be run (see gds__edit) to show the blob.
+		STDERROUT("BLOBVIEW is not supported on iOS");
+		rc = ps_ERR;
+#else
 		Firebird::UtilInterfacePtr utl;
 		PathName tmpf = TempFile::create(fbStatus, "blob");
 		if (ISQL_errmsg(fbStatus))
@@ -2928,6 +2941,7 @@ static processing_state blobedit(ISC_QUAD blobId, const char* path)
 			gds__edit(filename, 0);
 
 		unlink(filename);
+#endif
 	}
 	else if (*path)
 	{
@@ -4032,6 +4046,13 @@ static processing_state copy_table(const QualifiedMetaString& source, const Qual
 
 	TEXT errbuf[MSG_LENGTH];
 
+#ifdef IOS
+	// iOS: system() is unavailable in the SDK, so a second isql cannot be run;
+	// fail before creating the temp file and extracting the table.
+	const TEXT* const altdb = *otherdb ? otherdb : isqlGlob.global_Db_name;
+	IUTILS_msg_get(COPY_ERR, errbuf, SafeArg() << IUTILS_name_to_string(destination).c_str() << altdb);
+	STDERROUT(errbuf);
+#else
 	// Call list_table with a temporary file, then hand that file to a
 	// new version of isql
 
@@ -4078,6 +4099,7 @@ static processing_state copy_table(const QualifiedMetaString& source, const Qual
 
 	unlink(ftmp.c_str());
 	isqlGlob.Out = holdout;
+#endif
 
 	return (SKIP);
 }
@@ -4556,6 +4578,13 @@ static processing_state edit(const TEXT* file)
  *
  **************************************/
 
+#ifdef IOS
+	// iOS: no external editor can be run (see gds__edit), so EDIT would
+	// execute the session or the file without the user seeing them.
+	FB_UNUSED_VAR(file);
+	STDERROUT("EDIT is not supported on iOS");
+	return ps_ERR;
+#else
 	// Set up editing command for shell
 	// If there is a file name specified, try to open it
 
@@ -4623,6 +4652,7 @@ static processing_state edit(const TEXT* file)
 	}
 
 	return rc;
+#endif
 }
 
 
@@ -4765,7 +4795,14 @@ static processing_state escape(const TEXT* cmd)
 	if (!*shellcmd)
 		shellcmd = emptyCmd;
 
+#ifdef IOS
+	// iOS: system() is unavailable in the SDK, so no shell can be started.
+	FB_UNUSED_VAR(shellcmd);
+	STDERROUT("SHELL is not supported on iOS");
+	const int rc = -1;
+#else
 	const int rc = system(shellcmd);
+#endif
 
 #ifdef WIN_NT
 	// If we are reading from the temp file, restore the read position because
