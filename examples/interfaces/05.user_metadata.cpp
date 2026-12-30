@@ -118,6 +118,16 @@ public:
 		return NULL;
 	}
 
+	const char* getSchema(ThrowStatusWrapper* /*status*/, unsigned /*index*/)
+	{
+		return NULL;
+	}
+
+	const char* getPackage(ThrowStatusWrapper* /*status*/, unsigned /*index*/)
+	{
+		return NULL;
+	}
+
 	const char* getRelation(ThrowStatusWrapper* /*status*/, unsigned /*index*/)
 	{
 		return NULL;

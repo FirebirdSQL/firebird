@@ -411,6 +411,7 @@ version:	// 3.0 => 4.0
 
 version:	// 5.0 => 6.0 Alpha1
 	const string getSchema(Status status, uint index);
+	const string getPackage(Status status, uint index);
 }
 
 interface MetadataBuilder : ReferenceCounted
@@ -436,6 +437,7 @@ version:	// 3.0 => 4.0
 
 version:	// 5.0 => 6.0 Alpha1
 	void setSchema(Status status, uint index, const string schema);
+	void setPackage(Status status, uint index, const string packageName);
 }
 
 interface ResultSet : ReferenceCounted

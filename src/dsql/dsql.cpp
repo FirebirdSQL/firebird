@@ -1294,6 +1294,17 @@ static UCHAR* var_info(const dsql_msg* message,
 						length = 0;
 					break;
 
+				case isc_info_sql_relation_package:
+					if (param->par_rel_name.package.hasData())
+					{
+						name = attachment->nameToUserCharSet(tdbb, param->par_rel_name.package);
+						length = name.length();
+						buffer = reinterpret_cast<const UCHAR*>(name.c_str());
+					}
+					else
+						length = 0;
+					break;
+
 				case isc_info_sql_relation:
 					if (param->par_rel_name.object.hasData())
 					{

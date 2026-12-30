@@ -1408,6 +1408,10 @@ only message format info is present). Used in a calls related with execution of 
 - unsigned getCount(StatusType* status) – returns number of fields/parameters in a message. In all calls, containing
   index parameter, it's value should be: 0 <= index < getCount().
 - const char* getField(StatusType* status, unsigned index) – returns field name.
+- const char* getSchema(StatusType* status, unsigned index) – returns name of the schema of the relation (since
+  Firebird 6.0).
+- const char* getPackage(StatusType* status, unsigned index) – returns name of the package that owns the relation, or an
+  empty string when the relation does not belong to a package (since Firebird 6.0).
 - const char* getRelation(StatusType* status, unsigned index) – returns relation name (from which given field is
   selected).
 - const char* getOwner(StatusType* status, unsigned index) - returns relation's owner name.
@@ -1447,6 +1451,10 @@ construct metadata from the beginning.
 - IMessageMetadata* getMetadata(StatusType* status) – get [MessageMetadata](#10. MessageMetadata) interface built by
   this builder.
 - void setField(StatusType* status, uint index, const string field) – set name of a field / column.
+- void setSchema(StatusType* status, uint index, const string schema) – set name of the schema of that relation (since
+  Firebird 6.0).
+- void setPackage(StatusType* status, uint index, const string packageName) – set name of the package that owns that
+  relation (since Firebird 6.0).
 - void setRelation(StatusType* status, uint index, const string relation) – set name of the relation from which the
   field was selected.
 - void setOwner(StatusType* status, uint index, const string owner) – set name of that relation owner.

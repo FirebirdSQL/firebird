@@ -51,6 +51,7 @@ public:
 		explicit Item(MemoryPool& pool)
 			: field(pool),
 			  schema(pool),
+			  package(pool),
 			  relation(pool),
 			  owner(pool),
 			  alias(pool),
@@ -69,6 +70,7 @@ public:
 		Item(MemoryPool& pool, const Item& v)
 			: field(pool, v.field),
 			  schema(pool, v.schema),
+			  package(pool, v.package),
 			  relation(pool, v.relation),
 			  owner(pool, v.owner),
 			  alias(pool, v.alias),
@@ -86,6 +88,7 @@ public:
 
 		string field;
 		string schema;
+		string package;
 		string relation;
 		string owner;
 		string alias;
@@ -174,6 +177,15 @@ public:
 			return items[index].schema.c_str();
 
 		raiseIndexError(status, index, "getSchema");
+		return NULL;
+	}
+
+	const char* getPackage(CheckStatusWrapper* status, unsigned index) override
+	{
+		if (index < items.getCount())
+			return items[index].package.c_str();
+
+		raiseIndexError(status, index, "getPackage");
 		return NULL;
 	}
 
@@ -342,6 +354,7 @@ public:
 	IMessageMetadata* getMetadata(CheckStatusWrapper* status) override;
 	void setField(CheckStatusWrapper* status, unsigned index, const char* field) override;
 	void setSchema(CheckStatusWrapper* status, unsigned index, const char* schema) override;
+	void setPackage(CheckStatusWrapper* status, unsigned index, const char* packageName) override;
 	void setRelation(CheckStatusWrapper* status, unsigned index, const char* relation) override;
 	void setOwner(CheckStatusWrapper* status, unsigned index, const char* owner) override;
 	void setAlias(CheckStatusWrapper* status, unsigned index, const char* alias) override;
