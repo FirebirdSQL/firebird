@@ -318,31 +318,31 @@ BOOST_AUTO_TEST_CASE(ScalarToDsc)
 	Jrd::impure_value out;
 
 	scalar.setToNull();
-	out = scalar.makeScalarDsc();
+	scalar.makeScalarDsc(out);
 	BOOST_CHECK(out.vlu_desc.isNull());
 
 	scalar.set(false);
-	out = scalar.makeScalarDsc();
+	makeScalarDsc(out);
 	BOOST_CHECK(out.vlu_desc.isBoolean());
 	BOOST_CHECK(reinterpret_cast<const bool&>(*out.vlu_desc.dsc_address) == false);
 
 	scalar.set(true);
-	out = scalar.makeScalarDsc();
+	makeScalarDsc(out);
 	BOOST_CHECK(out.vlu_desc.isBoolean());
 	BOOST_CHECK(reinterpret_cast<const bool&>(*out.vlu_desc.dsc_address) == true);
 
 	scalar.set(42);
-	out = scalar.makeScalarDsc();
+	makeScalarDsc(out);
 	BOOST_CHECK(out.vlu_desc.dsc_dtype == dtype_int64);
 	BOOST_CHECK(reinterpret_cast<const SINT64&>(*out.vlu_desc.dsc_address) == 42);
 
 	scalar.set(42.42);
-	out = scalar.makeScalarDsc();
+	makeScalarDsc(out);
 	BOOST_CHECK(out.vlu_desc.dsc_dtype == dtype_double);
 	BOOST_CHECK(reinterpret_cast<const double&>(*out.vlu_desc.dsc_address) == 42.42);
 
 	scalar.set("12345");
-	out = scalar.makeScalarDsc();
+	makeScalarDsc(out);
 	BOOST_CHECK(out.vlu_desc.dsc_dtype == dtype_text);
 
 	const std::string_view view(reinterpret_cast<const char*>(out.vlu_desc.dsc_address), out.vlu_desc.getStringLength());
@@ -350,7 +350,7 @@ BOOST_AUTO_TEST_CASE(ScalarToDsc)
 
 	scalar.setToDatetime().set("2018-01-01");
 	auto ts1 = scalar.getValue().datetime->getTS();
-	out = scalar.makeScalarDsc();
+	makeScalarDsc(out);
 	BOOST_CHECK(out.vlu_desc.dsc_dtype == dtype_timestamp_tz);
 
 	auto ts2 = *reinterpret_cast<ISC_TIMESTAMP_TZ*>(out.vlu_desc.dsc_address);

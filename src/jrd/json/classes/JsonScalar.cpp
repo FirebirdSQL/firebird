@@ -216,9 +216,8 @@ void JsonScalar::readScalarFromBytes(Firebird::BlrReader& array)
 	}
 }
 
-Jrd::impure_value JsonScalar::makeScalarDsc() const
+void JsonScalar::makeScalarDsc(Jrd::impure_value& output) const
 {
-	Jrd::impure_value output = {};
 	switch (type)
 	{
 		case ValueType::JNULL:
@@ -244,8 +243,6 @@ Jrd::impure_value JsonScalar::makeScalarDsc() const
 		default:
 			fb_assert(false);
 	}
-
-	return output;
 }
 
 void JsonScalar::reset(const ValueType newType) noexcept

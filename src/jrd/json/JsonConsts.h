@@ -128,8 +128,6 @@ namespace FBJSON
 			inline constexpr JsonToken TIMESTAMP_WITHOUT_TZ = "timestamp without time zone";
 			inline constexpr JsonToken DATE = "date";
 		}
-
-		inline constexpr JsonToken ANY_FIELD("*");
 	}
 }
 

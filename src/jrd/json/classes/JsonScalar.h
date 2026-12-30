@@ -258,7 +258,7 @@ public: // Serialization
 	void writeScalarAsBytes(Firebird::BlrWriter& array) const;
 	void readScalarFromBytes(Firebird::BlrReader& array);
 
-	Jrd::impure_value makeScalarDsc() const;
+	void makeScalarDsc(Jrd::impure_value& output) const;
 
 protected:
 	void reset(const ValueType newType) noexcept;

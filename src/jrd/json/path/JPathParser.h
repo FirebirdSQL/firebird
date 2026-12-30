@@ -269,6 +269,11 @@ private:
 		return injection;
 	}
 
+	void setWildcard(JsonPathContext* context)
+	{
+		context->current->flags |= PathNode::FLAG_WILDCARD;
+	}
+
 	void unwrapPrimary(JsonExprNode* nodeToUnwrap)
 	{
 		if (!nodeToUnwrap->isVariable())

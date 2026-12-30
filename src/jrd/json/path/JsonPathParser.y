@@ -414,7 +414,7 @@ accessor($context)
 %type <stringPtr> object(<jpathContext>)
 object($context)
 	: identifier		{ $$ = $1; }
-	| '*'				{ $$ = mkTempString("*"); }
+	| '*'				{ $$ = mkTempString(""); setWildcard($context); }
 	| PASSING_NAME
 		{
 			auto& injection = addPathInjection($context, *$1);

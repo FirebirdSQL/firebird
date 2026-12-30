@@ -483,7 +483,7 @@ public: // Checkers
 		if (name.isEmpty())
 			return false;
 
-		if (this->field == Tokens::ANY_FIELD)
+		if (this->flags & FLAG_WILDCARD)
 			return true;
 
 		if (this->field == name)
@@ -592,7 +592,8 @@ public:
 		FLAG_WRAP = 1,
 		FLAG_UNWRAP = 2,
 		FLAG_PROCESSED = 4,
-		FLAG_ALL_LEX = FLAG_WRAP | FLAG_UNWRAP
+		FLAG_ALL_LEX = FLAG_WRAP | FLAG_UNWRAP,
+		FLAG_WILDCARD = 8
 	};
 
 	// Common data
