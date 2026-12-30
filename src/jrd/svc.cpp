@@ -2094,6 +2094,10 @@ void Service::start(USHORT spb_length, const UCHAR* spb_data)
 		svc_status->init();
 	}
 
+	// A previous action (for example, a backup to stdout) can leave data mode on.
+	// In data mode the verbose output is lost.
+	setDataMode(false);
+
 	if (serv->serv_thd)
 	{
 		svc_flags &= ~(SVC_evnt_fired | SVC_finished);
