@@ -228,15 +228,11 @@ public:
 		  statements(pool),
 		  onlyAssignments(false)
 	{
+		flags |= FLAG_NOT_PROFILED;
 	}
 
 public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
-
-	bool isProfileAware() const override
-	{
-		return false;
-	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	CompoundStmtNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
@@ -300,7 +296,6 @@ public:
 		  dsqlIntoStmt(aDsqlIntoStmt),
 		  scrollExpr(NULL),
 		  intoStmt(NULL),
-		  cursorNumber(0),
 		  cursorOp(aCursorOp),
 		  scrollOp(0)
 	{
@@ -319,9 +314,12 @@ public:
 public:
 	MetaName dsqlName;
 	ValueListNode* dsqlIntoStmt;
+	ValueListNode* dsqlOuterItems = nullptr;	// outer cursor select list items, for FETCH INTO
 	NestConst<ValueExprNode> scrollExpr;
 	NestConst<StmtNode> intoStmt;
-	USHORT cursorNumber;
+	DeclareCursorNode* dsqlOuterCursor = nullptr;	// DSQL: set when the cursor is declared in the main routine
+	std::optional<USHORT> outerCursorNumber;
+	USHORT cursorNumber = 0;
 	UCHAR cursorOp;
 	UCHAR scrollOp;
 };
@@ -374,24 +372,30 @@ public:
 class DeclareLocalTableNode final : public TypedNode<StmtNode, StmtNode::TYPE_DECLARE_LOCAL_TABLE>
 {
 public:
+	struct Segment
+	{
+		USHORT fieldId;
+		SSHORT length;
+	};
+
 	struct Index
 	{
 		explicit Index(MemoryPool& pool)
 			: name(pool),
-			  fieldIds(pool)
+			  segments(pool)
 		{
 		}
 
 		Index(MemoryPool& pool, const Index& other)
 			: name(pool, other.name),
-			  fieldIds(pool, other.fieldIds),
+			  segments(pool, other.segments),
 			  unique(other.unique),
 			  descending(other.descending)
 		{
 		}
 
 		MetaName name;
-		Firebird::Array<USHORT> fieldIds;
+		Firebird::Array<Segment> segments;
 		bool unique = false;
 		bool descending = false;
 	};
@@ -460,15 +464,11 @@ public:
 		  name(pool, aName),
 		  dsqlSignature(pool, aName)
 	{
+		flags |= FLAG_NOT_PROFILED;
 	}
 
 public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
-
-	bool isProfileAware() const override
-	{
-		return false;
-	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	DeclareSubFuncNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
@@ -523,15 +523,11 @@ public:
 		  name(pool, aName),
 		  dsqlSignature(pool, aName)
 	{
+		flags |= FLAG_NOT_PROFILED;
 	}
 
 public:
 	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
-
-	bool isProfileAware() const override
-	{
-		return false;
-	}
 
 	Firebird::string internalPrint(NodePrinter& printer) const override;
 	DeclareSubProcNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
@@ -639,6 +635,7 @@ public:
 	NestConst<StmtNode> returningStatement;
 	NestConst<ForNode> forNode;			// parent implicit cursor, if present
 	StreamType stream = 0;
+	std::optional<StreamType> outerStream;	// main routine stream, for outer cursors in sub-routines
 	unsigned marks = 0;					// see StmtNode::IUD_MARK_xxx
 	std::optional<USHORT> localTableNumber;
 	bool localTableOuterDecl = false;
@@ -737,6 +734,7 @@ public:
 		  useCallerPrivs(false),
 		  traScope(EDS::traNotSet)	// not defined
 	{
+		flags |= FLAG_PROFILE_ON_RETURN;
 	}
 
 public:
@@ -747,6 +745,7 @@ public:
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
 	ExecStatementNode* pass1(thread_db* tdbb, CompilerScratch* csb) override;
 	ExecStatementNode* pass2(thread_db* tdbb, CompilerScratch* csb) override;
+
 	const StmtNode* execute(thread_db* tdbb, Request* request, ExeState* exeState) const override;
 
 private:
@@ -958,6 +957,7 @@ public:
 		  dsqlForceSingular(false),
 		  withLock(false)
 	{
+		flags |= FLAG_PROFILE_ON_RETURN;
 	}
 
 public:
@@ -968,6 +968,7 @@ public:
 	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
 	StmtNode* pass1(thread_db* tdbb, CompilerScratch* csb) override;
 	StmtNode* pass2(thread_db* tdbb, CompilerScratch* csb) override;
+
 	const StmtNode* execute(thread_db* tdbb, Request* request, ExeState* exeState) const override;
 
 	bool isWriteLockMode(Request* request) const;
@@ -1338,6 +1339,7 @@ public:
 	NestConst<ForNode> forNode;			// parent implicit cursor, if present
 	StreamType orgStream = 0;
 	StreamType newStream = 0;
+	std::optional<StreamType> outerOrgStream;	// main routine stream, for outer cursors in sub-routines
 	unsigned marks = 0;						// see StmtNode::IUD_MARK_xxx
 	USHORT dsqlRseFlags = 0;
 	std::optional<USHORT> dsqlReturningLocalTableNumber;

@@ -238,7 +238,8 @@ FieldFinder::FieldFinder(MemoryPool& pool, USHORT aCheckScopeLevel, FieldMatchTy
 	: PermanentStorage(pool),
 	  checkScopeLevel(aCheckScopeLevel),
 	  matchType(aMatchType),
-	  field(false)
+	  field(false),
+	  ignoreSubSelects(false)
 {
 }
 
@@ -647,6 +648,10 @@ dsql_ctx* PASS1_make_context(DsqlCompilerScratch* dsqlScratch, RecordSourceNode*
 		fb_assert(tableValueFunctionContext);
 		tableValueFunctionContext->outputField = tableValueFunctionNode->makeField(dsqlScratch);
 
+		// Default column name is the function name, needed even if the column is not referenced.
+		if (tableValueFunctionContext->outputField->fld_name.isEmpty())
+			tableValueFunctionContext->outputField->fld_name = tableValueFunctionContext->funName;
+
 		context->ctx_proc_inputs = tableValueFunctionNode->inputList;
 	}
 
@@ -990,9 +995,10 @@ bool PASS1_node_match(DsqlCompilerScratch* dsqlScratch, const ExprNode* node1, c
 
  **/
 DeclareCursorNode* PASS1_cursor_name(DsqlCompilerScratch* dsqlScratch, const MetaName& name,
-	USHORT mask, bool existence_flag)
+	USHORT mask, bool existence_flag, bool* outerDecl)
 {
-	DeclareCursorNode* cursor = NULL;
+	if (outerDecl)
+		*outerDecl = false;
 
 	if (name.isEmpty())
 	{
@@ -1010,14 +1016,16 @@ DeclareCursorNode* PASS1_cursor_name(DsqlCompilerScratch* dsqlScratch, const Met
 		}
 	}
 
-	for (Array<DeclareCursorNode*>::iterator itr = dsqlScratch->cursors.begin();
-		 itr != dsqlScratch->cursors.end();
-		 ++itr)
+	DeclareCursorNode* cursor = dsqlScratch->getCursor(name, mask);
+
+	// Sub-routines may access explicit cursors from the outer scope.
+	// Only enabled when the caller passes outerDecl, so declaration duplicate checks stay local-only.
+	if (!cursor && outerDecl && dsqlScratch->mainScratch)
 	{
-		cursor = *itr;
-		if (cursor->dsqlName == name && (cursor->dsqlCursorType & mask))
-			break;
-		cursor = NULL;
+		cursor = dsqlScratch->mainScratch->getCursor(name, mask);
+
+		if (cursor)
+			*outerDecl = true;
 	}
 
 	if (!cursor && existence_flag)
@@ -1883,6 +1891,8 @@ RecordSourceNode* PASS1_relation(DsqlCompilerScratch* dsqlScratch, RecordSourceN
 static RseNode* pass1_rse(DsqlCompilerScratch* dsqlScratch, RecordSourceNode* input,
 	ValueListNode* order, RowsClause* rows, bool updateLock, bool skipLocked, USHORT flags)
 {
+	fb_utils::checkThreadStackDepth();
+
 	ObjectsArray<QualifiedName> save_alias;
 	RseNode* rseNode = nodeAs<RseNode>(input);
 	const bool isRecursive = rseNode && (rseNode->dsqlFlags & RecordSourceNode::DFLAG_RECURSIVE);
@@ -1923,28 +1933,25 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	if (auto selNode = nodeAs<SelectExprNode>(input))
 	{
 		WithClause* withClause = selNode->withClause;
-		try
+
+		// Use RAII instaed of try/catch because Windows grows stack usage on each catch
+		// witch can lead to stack overflow
+		const Cleanup cteCleanup([&]()
 		{
-			if (withClause)
-				dsqlScratch->addCTEs(withClause);
-
-			RseNode* ret = pass1_rse(dsqlScratch, selNode->querySpec, selNode->orderClause,
-				selNode->rowsClause, updateLock, skipLocked, selNode->dsqlFlags);
-
-			if (withClause)
-			{
-				dsqlScratch->checkUnusedCTEs();
+			if (withClause != nullptr)
 				dsqlScratch->clearCTEs();
-			}
+		});
 
-			return ret;
-		}
-		catch (const Exception&)
-		{
-			if (withClause)
-				dsqlScratch->clearCTEs();
-			throw;
-		}
+		if (withClause)
+			dsqlScratch->addCTEs(withClause);
+
+		RseNode* ret = pass1_rse(dsqlScratch, selNode->querySpec, selNode->orderClause,
+			selNode->rowsClause, updateLock, skipLocked, selNode->dsqlFlags);
+
+		if (withClause)
+			dsqlScratch->checkUnusedCTEs();
+
+		return ret;
 	}
 	else if (auto unionNode = nodeAs<UnionSourceNode>(input))
 	{
@@ -2956,15 +2963,32 @@ static void pass1_union_auto_cast(DsqlCompilerScratch* dsqlScratch, ExprNode* in
 					// the necessary nodes.
 					castNode->setDsqlDesc(desc);
 
-					if ((aliasNode = nodeAs<DsqlAliasNode>(select_item)))
+					// Don't modify the select_item in place, as the original node may be
+					// shared by several select items (e.g. a recursive CTE column
+					// referenced more than once) and must stay intact. Create a shallow
+					// copy of the wrapper and attach the cast to it.
+					// NB: dsqlPass() must not be used for copying here. The underlying
+					// value is already resolved, so passing it again would re-resolve
+					// fields (and rdb$db_key) in the current, wrong scope.
+
+					if (auto orgAliasNode = nodeAs<DsqlAliasNode>(select_item))
 					{
+						aliasNode = FB_NEW_POOL(*tdbb->getDefaultPool()) DsqlAliasNode(
+							*tdbb->getDefaultPool(), orgAliasNode->name, NULL);
+						aliasNode->implicitJoin = orgAliasNode->implicitJoin;
 						aliasNode->value = castNode;
 						aliasNode->setDsqlDesc(desc);
+						list->items[position] = aliasNode;
 					}
-					else if ((derivedField = nodeAs<DerivedFieldNode>(select_item)))
+					else if (auto orgDerivedField = nodeAs<DerivedFieldNode>(select_item))
 					{
+						derivedField = FB_NEW_POOL(*tdbb->getDefaultPool()) DerivedFieldNode(
+							*tdbb->getDefaultPool(), orgDerivedField->name,
+							orgDerivedField->scope, NULL);
+						derivedField->context = orgDerivedField->context;
 						derivedField->value = castNode;
 						derivedField->setDsqlDesc(desc);
+						list->items[position] = derivedField;
 					}
 					else
 					{

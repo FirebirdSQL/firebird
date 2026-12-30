@@ -32,6 +32,9 @@
 #include <cctype>
 #include <string.h>
 #include <type_traits>
+#if !defined(WIN_NT) && defined(HAVE_CLOCK_GETTIME)
+#include <time.h>
+#endif
 
 #include "../common/classes/fb_string.h"
 #include "../common/classes/array.h"
@@ -113,6 +116,13 @@ namespace fb_utils
 	bool private_kernel_object_name(char* name, size_t bufsize);
 	bool privateNameSpaceReady();
 #endif
+
+	// Return the absolute value of a SINT64 number.
+	// The negation is unsigned: -n overflows for MIN_SINT64, this is undefined behaviour in C++.
+	inline constexpr FB_UINT64 abs64(SINT64 n) noexcept
+	{
+		return n >= 0 ? static_cast<FB_UINT64>(n) : 0 - static_cast<FB_UINT64>(n);
+	}
 
 	// Compare the absolute value of two SINT64 numbers.
 	// Return 0 if they are equal, <0 if n1 < n2 and >0 if n1 > n2.
@@ -208,8 +218,21 @@ namespace fb_utils
 	};
 	FetchPassResult fetchPassword(const Firebird::PathName& name, const char*& password);
 
+	inline constexpr SINT64 BILLION = 1'000'000'000;
+
 	// Returns current value of performance counter
-	SINT64 query_performance_counter();
+#if !defined(WIN_NT) && defined(HAVE_CLOCK_GETTIME)
+	inline SINT64 query_performance_counter() noexcept
+	{
+		struct timespec tp;
+		if (clock_gettime(CLOCK_MONOTONIC_RAW, &tp) != 0)
+			return 0;
+
+		return static_cast<SINT64>(tp.tv_sec) * BILLION + tp.tv_nsec;
+	}
+#else
+	SINT64 query_performance_counter() noexcept;
+#endif
 
 	// Returns frequency of performance counter in Hz
 	SINT64 query_performance_frequency();
@@ -365,6 +388,8 @@ namespace fb_utils
 	private:
 		T* m_value;
 	};
+
+	void checkThreadStackDepth();
 
 } // namespace fb_utils
 

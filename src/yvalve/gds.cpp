@@ -443,6 +443,10 @@ static constexpr UCHAR
 				   op_pad, op_line, 0 },
 	list_function[] = { op_line, op_verb, op_verb, op_within_group_order, 0 },
 	agg_function[] = { op_byte, op_literal, op_byte, op_line, op_args, op_within_group_order, 0 },
+	package_reference[] = { op_byte, op_line, op_indent, op_byte, op_literal,
+				   op_line, op_indent, op_byte, op_literal,
+				   op_line, op_indent, op_byte, op_literal,
+				   op_line, 0 },
 	custom_agg_function[] = { op_custom_agg_function, 0 };
 
 
@@ -4094,10 +4098,24 @@ static void blr_print_verb(gds_ctl* control, SSHORT level)
 						while (--n >= 0)
 						{
 							blr_indent(control, level);
+							if (blr_print_byte(control) != blr_dcl_local_table_index_segment)
+								blr_error(control, "*** invalid blr_dcl_local_table_index segment code ***");
+
 							blr_print_word(control);
+
+							if (control->ctl_blr_reader.peekByte() == blr_dcl_local_table_index_seg_length)
+							{
+								blr_print_byte(control);
+								blr_print_word(control);
+							}
+
 							offset = blr_print_line(control, offset);
 						}
 
+						if (control->ctl_blr_reader.peekByte() != blr_end)
+							blr_error(control, "*** invalid blr_dcl_local_table_index terminator ***");
+
+						blr_print_verb(control, level - 1);
 						--level;
 						break;
 
@@ -4121,7 +4139,9 @@ static void blr_print_verb(gds_ctl* control, SSHORT level)
 				nullptr,
 				"message",
 				"variable",
-				"local_table"
+				"local_table",
+				"cursor",
+				"context"
 			};
 
 			while ((blr_operator = control->ctl_blr_reader.getByte()) != blr_end)
@@ -4138,6 +4158,8 @@ static void blr_print_verb(gds_ctl* control, SSHORT level)
 					case blr_outer_map_message:
 					case blr_outer_map_variable:
 					case blr_outer_map_local_table:
+					case blr_outer_map_cursor:
+					case blr_outer_map_context:
 						blr_print_word(control);
 						n = blr_print_word(control);
 						offset = blr_print_line(control, offset);

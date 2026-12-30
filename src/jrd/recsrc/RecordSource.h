@@ -181,6 +181,7 @@ namespace Jrd
 		static Firebird::string printName(thread_db* tdbb, const Firebird::string& name,
 										  const Firebird::string& alias = {});
 
+		static bool isInversionDependent(const InversionNode* node, const StreamList& streams);
 		static void printInversion(thread_db* tdbb, const InversionNode* inversion,
 								   Firebird::ObjectsArray<PlanEntry::Line>& planLines,
 								   bool detailed, unsigned level, bool navigation);
@@ -365,6 +366,8 @@ namespace Jrd
 
 		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
 
+		bool isDependent(const StreamList& streams) const override;
+
 	protected:
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
 		void internalOpen(thread_db* tdbb) const override;
@@ -391,6 +394,8 @@ namespace Jrd
 		void close(thread_db* tdbb) const override;
 
 		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
@@ -440,6 +445,8 @@ namespace Jrd
 			m_inversion = inversion;
 			m_condition = condition;
 		}
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
@@ -1150,6 +1157,22 @@ namespace Jrd
 				Block partitionBlock, windowBlock;
 				impure_value_ex startOffset, endOffset;
 
+				// Positions where the scans for RANGE frame bounds with invariant offsets stopped in the
+				// partition, for the frame start and end.
+				SINT64 rangeScan[2];
+				bool rangeScanCurrent[2];	// the last search found the bound at the current record
+
+				// Peer group of the current record, for RANGE frames located per record and GROUPS frames.
+				SINT64 peerGroupStart, peerGroupEnd;
+				SINT64 groupIndex;		// index of the peer group of the current record in the partition
+
+				// Peer groups where the searches for GROUPS frame bounds stopped, for the frame start and end.
+				SINT64 groupScanIndex[2];
+				SINT64 groupScanStart[2];
+
+				// Exclusion blocks of the last window, for frames with exclusion.
+				Block lastExclusion1, lastExclusion2;
+
 				// Last positions of the peer groups of the partition, found when it is evaluated.
 				// Bit n is set when the record at position peerBase + n ends its peer group.
 				FB_UINT64* peerBits;
@@ -1189,14 +1212,17 @@ namespace Jrd
 
 		private:
 			void getFrameValue(thread_db* tdbb, Request* request,
-				const Frame* frame, impure_value_ex* impureValue) const;
+				const Frame* frame, impure_value_ex* impureValue, bool* changed = nullptr) const;
 
 			Block getPeerBlock(thread_db* tdbb, Request* request, Impure* impure,
 				SINT64 position) const;
 			void getExclusionBlocks(thread_db* tdbb, Request* request, Impure* impure,
 				SINT64 position, Block* exclusion1, Block* exclusion2) const;
 			bool isExcluded(SINT64 position, const Block& exclusion1, const Block& exclusion2) const;
+			unsigned getIncludedBlocks(const Block& window, const Block& exclusion1, const Block& exclusion2,
+				Block* included) const;
 
+			bool reusesPeerFrame() const;
 			SINT64 locateFrameRange(thread_db* tdbb, Request* request, Impure* impure,
 				const Frame* frame, const dsc* offsetDesc, SINT64 position) const;
 			SINT64 locateFrameGroups(thread_db* tdbb, Request* request, Impure* impure,
@@ -1204,6 +1230,10 @@ namespace Jrd
 				bool startFrame) const;
 			SINT64 locatePeerGroupEnd(thread_db* tdbb, Request* request, Impure* impure,
 				SINT64 position) const;
+			bool hasPeerBits(const Impure* impure) const;
+			SINT64 getPeerBitsStart(const Impure* impure, SINT64 position) const;
+			SINT64 getPeerBitsEnd(const Impure* impure, SINT64 position) const;
+			void aggRemove(thread_db* tdbb, Request* request) const;
 
 		private:
 			NestConst<SortNode> m_order;
@@ -1216,6 +1246,8 @@ namespace Jrd
 			UCHAR m_invariantOffsets;	// 0x1 | 0x2 bitmask
 			bool m_needsFrame = false;	// some function depends on the frame
 			bool m_usesPeerGroupEnd = false;	// peer group ends are found when evaluating the partition
+			bool m_supportsAggRemove = false;	// all aggregate functions support aggRemove
+			bool m_supportsExclusionRemove = false;	// excluded records may be removed from the aggregation
 		};
 
 	public:

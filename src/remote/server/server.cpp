@@ -565,6 +565,19 @@ static void getMultiPartConnectParameter(T& putTo, ClumpletReader& id, UCHAR par
 
 // delayed authentication block for auth callback
 
+const FB_SIZE_T MAX_AUTH_HANDSHAKE_BYTES = 8 * MAX_DPB_SIZE;
+
+static void addHandshakeBytes(rem_port* port, FB_SIZE_T length)
+{
+	if (length > MAX_AUTH_HANDSHAKE_BYTES ||
+		port->port_auth_recv_bytes > MAX_AUTH_HANDSHAKE_BYTES - length)
+	{
+		(Arg::Gds(isc_login) << Arg::Gds(isc_auth_handshake_limit)).raise();
+	}
+
+	port->port_auth_recv_bytes += length;
+}
+
 class ServerAuth : public GlobalStorage, public ServerAuthBase
 {
 public:
@@ -579,6 +592,9 @@ public:
 		  hopsCount(0),
 		  authPort(port)
 	{
+		authPort->port_auth_started = time(NULL);
+		authPort->port_auth_recv_bytes = 0;
+
 		if (!authPort->port_srv_auth_block)
 		{
 			authPort->port_srv_auth_block = FB_NEW SrvAuthBlock(authPort);
@@ -624,6 +640,7 @@ public:
 					getMultiPartConnectParameter(u, *aPb, tags->specific_data);
 				else
 					aPb->getData(u);
+				addHandshakeBytes(authPort, u.getCount());
 				authPort->port_srv_auth_block->setDataForPlugin(u);
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: ServerAuth(): plugin data is %u len\n", static_cast<unsigned>(u.getCount())));
 			}
@@ -646,6 +663,7 @@ public:
 				memcpy(u.getBuffer(len), &pwt[2], len);
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: ServerAuth(): CALLED des locally\n"));
 			}
+			addHandshakeBytes(authPort, u.getCount());
 			authPort->port_srv_auth_block->setDataForPlugin(u);
 		}
 #ifdef WIN_NT
@@ -654,6 +672,7 @@ public:
 			authPort->port_srv_auth_block->setPluginName("Win_Sspi");
 			authPort->port_srv_auth_block->setPluginList("Win_Sspi");
 			aPb->getData(u);
+			addHandshakeBytes(authPort, u.getCount());
 			authPort->port_srv_auth_block->setDataForPlugin(u);
 		}
 #endif
@@ -680,6 +699,7 @@ public:
 
 		if (authPort->port_srv_auth_block->authCompleted())
 		{
+			authPort->port_auth_started = 0;
 			accept(send, &authPort->port_srv_auth_block->authBlockWriter);
 			return true;
 		}
@@ -741,6 +761,7 @@ public:
 				loginSuccess(userName, authPort->getRemoteId());
 				authServer = NULL;
 				authPort->port_srv_auth_block->authCompleted(true);
+				authPort->port_auth_started = 0;
 				accept(send, &authPort->port_srv_auth_block->authBlockWriter);
 				return true;
 
@@ -1798,6 +1819,7 @@ void SRVR_multi_thread( rem_port* main_port, USHORT flags)
 							port->setRecvState(recvState);
 							portGuard.leave();
 
+							REMOTE_free_packet(port, &request->req_receive);
 							free_request(request);
 							request = 0;
 							port = 0;
@@ -1935,6 +1957,9 @@ bool wireEncryption(rem_port* port, ClumpletReader& id)
 		port->port_crypt_level = WIRECRYPT_DISABLED;
 		return false;
 	}
+
+	if (id.find(CNCT_wirecrypt_version))
+		port->port_wirecrypt_version = MIN(id.getInt(), CURRENT_WIRECRYPT_VERSION);
 
 	int clientCrypt = id.find(CNCT_client_crypt) ? id.getInt() : WIRE_CRYPT_ENABLED;
 	switch(clientCrypt)
@@ -3985,18 +4010,21 @@ ISC_STATUS rem_port::execute_statement(P_OP op, P_SQLDATA* sqldata, PACKET* send
 	unsigned flags = statement->rsr_iface->getFlags(&status_vector);
 	check(&status_vector);
 
-	statement->rsr_iface->setTimeout(&status_vector, sqldata->p_sqldata_timeout);
-	if ((status_vector.getState() & IStatus::STATE_ERRORS) &&
-		(status_vector.getErrors()[1] == isc_interface_version_too_old))
+	if (port_protocol >= PROTOCOL_STMT_TOUT)
 	{
-		if (sqldata->p_sqldata_timeout)
+		statement->rsr_iface->setTimeout(&status_vector, sqldata->p_sqldata_timeout);
+		if ((status_vector.getState() & IStatus::STATE_ERRORS) &&
+			(status_vector.getErrors()[1] == isc_interface_version_too_old))
 		{
-			(Arg::Gds(isc_wish_list) <<
-			 Arg::Gds(isc_random) << "Timeouts not supported by selected on server provider").raise();
+			if (sqldata->p_sqldata_timeout)
+			{
+				(Arg::Gds(isc_wish_list) <<
+				Arg::Gds(isc_random) << "Timeouts not supported by selected on server provider").raise();
+			}
 		}
+		else
+			check(&status_vector);
 	}
-	else
-		check(&status_vector);
 
 	if ((flags & IStatement::FLAG_HAS_CURSOR) && (out_msg_length == 0))
 	{
@@ -5423,6 +5451,26 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 }
 
 
+static FB_SIZE_T auth_packet_bytes(const PACKET* receive)
+{
+	switch (receive->p_operation)
+	{
+	case op_trusted_auth:
+		return receive->p_trau.p_trau_data.cstr_length;
+
+	case op_cont_auth:
+		return static_cast<FB_SIZE_T>(receive->p_auth_cont.p_data.cstr_length) +
+			receive->p_auth_cont.p_name.cstr_length +
+			receive->p_auth_cont.p_list.cstr_length +
+			receive->p_auth_cont.p_keys.cstr_length;
+
+	default:
+		fb_assert(false);
+		return 0;
+	}
+}
+
+
 static bool continue_authentication(rem_port* port, PACKET* send, PACKET* receive)
 {
 /**************************************
@@ -5451,6 +5499,8 @@ static bool continue_authentication(rem_port* port, PACKET* send, PACKET* receiv
 	{
 		try
 		{
+			addHandshakeBytes(port, auth_packet_bytes(receive));
+
 			if (receive->p_operation == op_trusted_auth)
 			{
 				HANDSHAKE_DEBUG(fprintf(stderr, "Srv: trusted_auth\n"));
@@ -5522,13 +5572,22 @@ ISC_STATUS rem_port::put_segment(P_OP op, P_SGMT * segment, PACKET* sendL)
 
 	while (p < end)
 	{
-		length = *p++;
-		length += *p++ << 8;
-		const ULONG max_length = end - p;
-		if (length > max_length)
+		ULONG remaining = end - p;
+		ULONG needed = sizeof(USHORT);
+
+		if (remaining >= needed)
+		{
+			length = *p++;
+			length += *p++ << 8;
+
+			remaining -= needed;
+			needed = length;
+		}
+
+		if (needed > remaining)
 		{
 			return send_error(this, sendL,
-				Arg::Gds(isc_batch_big_seg2) << Arg::Num(length) << Arg::Num(max_length));
+				Arg::Gds(isc_batch_big_seg2) << Arg::Num(needed) << Arg::Num(remaining));
 		}
 
 		blob->rbl_iface->putSegment(&status_vector, length, p);
@@ -6650,7 +6709,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 {
 	try
 	{
-		ICryptKey* key = NULL;
+		InternalCryptKey* key = NULL;
 		PathName keyName(crypt->p_key.cstr_address, crypt->p_key.cstr_length);
 		if (getPortConfig()->getWireCrypt(WC_SERVER) != WIRE_CRYPT_DISABLED)
 		{
@@ -6695,7 +6754,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 			(Arg::Gds(isc_wirecrypt_plugin) << plugName).raise();
 		}
 
-		// Initialize crypt key
+		// Set initialization vector
 		LocalStatus ls;
 		CheckStatusWrapper st(&ls);
 		const UCharBuffer* specificData = this->findSpecificData(keyName, plugName);
@@ -6704,6 +6763,17 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 			cp.plugin()->setSpecificData(&st, keyName.c_str(), specificData->getCount(), specificData->begin());
 			check(&st, isc_wish_list);
 		}
+
+		// Check dual key derivation support
+		if (port_wirecrypt_version >= WIRECRYPT_VERSION2)
+			key->makeDual(true);
+		if (getPortConfig()->getDualWireKeys() && !key->isDual())
+		{
+			(Arg::Gds(isc_wirecrypt_incompatible) << Arg::Gds(isc_random) <<
+				"Use of dual wire encryption key is required").raise();
+		}
+
+		// Initialize crypt key
 		cp.plugin()->setKey(&st, key);
 		check(&st);
 
@@ -6711,6 +6781,7 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 		port_crypt_plugin = cp.plugin();
 		port_crypt_plugin->addRef();
 		port_crypt_complete = true;
+		port_dual_wire = key->isDual();
 		port_crypt_name = cp.name();
 
 		send_response(sendL, 0, 0, &st, false);
@@ -7039,6 +7110,7 @@ static THREAD_ENTRY_DECLARE loopThread(THREAD_ENTRY_PARAM)
 
 							if (new_request->req_receive.p_operation == op_partial)
 							{
+								REMOTE_free_packet(port, &new_request->req_receive);
 								free_request(new_request);
 								port->setRecvState(recvState);
 							}
@@ -7725,12 +7797,21 @@ bool SrvAuthBlock::extractNewKeys(CSTRING* to, ULONG flags)
 	{
 		for (unsigned n = 0; n < newKeys.getCount(); ++n)
 		{
+			// Skip incompatible keys
+			if (port->getPortConfig()->getDualWireKeys() &&
+				!(newKeys[n]->isDual() || port->port_wirecrypt_version >= WIRECRYPT_VERSION2))
+			{
+				continue;
+			}
+
 			const PathName& t = newKeys[n]->keyName;
 			PathName plugins = knownCryptKeyTypes()[t];
 			if (plugins.hasData())
 			{
 				lastExtractedKeys.insertString(TAG_KEY_TYPE, t);
 				lastExtractedKeys.insertString(TAG_KEY_PLUGINS, plugins);
+				if (port->port_wirecrypt_version > WIRECRYPT_VERSION1)		// This check is for FB3 compatibility
+					lastExtractedKeys.insertInt(TAG_WIRECRYPT_VERSION, WIRECRYPT_VERSION2);
 
 				if (port->port_protocol < PROTOCOL_VERSION16)
 					continue;

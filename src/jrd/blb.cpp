@@ -589,8 +589,7 @@ void BLB_gen_bpb_from_descs(const dsc* fromDesc, const dsc* toDesc, UCharBuffer&
 }
 
 
-blb* blb::get_array(thread_db* tdbb, jrd_tra* transaction, const bid* blob_id,
-				   Ods::InternalArrayDesc* desc)
+blb* blb::get_array(thread_db* tdbb, jrd_tra* transaction, const bid* blob_id, BufferArrayDesc& desc)
 {
 /**************************************
  *
@@ -614,11 +613,19 @@ blb* blb::get_array(thread_db* tdbb, jrd_tra* transaction, const bid* blob_id,
 		IBERROR(193);			// msg 193 null or invalid array
 	}
 
-	blob->BLB_get_segment(tdbb, reinterpret_cast<UCHAR*>(desc), sizeof(Ods::InternalArrayDesc));
+	blob->BLB_get_segment(tdbb, desc, sizeof(Ods::InternalArrayDesc));
+
+	if (desc->iad_length < sizeof(Ods::InternalArrayDesc) ||
+		desc->iad_length > BufferArrayDesc::CAPACITY ||
+		desc->iad_length > blob->blb_length)
+	{
+		blob->BLB_close(tdbb);
+		IBERROR(193);			// msg 193 null or invalid array
+	}
 
 	const USHORT n = desc->iad_length - sizeof(Ods::InternalArrayDesc);
 	if (n) {
-		blob->BLB_get_segment(tdbb, reinterpret_cast<UCHAR*>(desc) + sizeof(Ods::InternalArrayDesc), n);
+		blob->BLB_get_segment(tdbb, static_cast<char*>(desc) + sizeof(Ods::InternalArrayDesc), n);
 	}
 
 	return blob;
@@ -900,8 +907,7 @@ SLONG blb::get_slice(thread_db* tdbb,
 		ERR_punt();
 	}
 
-	SLONG stuff[IAD_LEN(16) / 4];
-	Ods::InternalArrayDesc* desc = (Ods::InternalArrayDesc*) stuff;
+	BufferArrayDesc desc;
 	blb* blob = get_array(tdbb, transaction, blob_id, desc);
 	SLONG length = desc->iad_total_length;
 
@@ -1882,10 +1888,9 @@ void blb::put_slice(thread_db*	tdbb,
 		else
 		{
 			// CVC: maybe char temp[IAD_LEN(16)]; may work but it won't be aligned.
-			SLONG temp[IAD_LEN(16) / 4];
-			Ods::InternalArrayDesc* p_ads = reinterpret_cast<Ods::InternalArrayDesc*>(temp);
-			blb* blob = get_array(tdbb, transaction, blob_id, p_ads);
-			array =	alloc_array(transaction, p_ads);
+			BufferArrayDesc desc;
+			blb* blob = get_array(tdbb, transaction, blob_id, desc);
+			array =	alloc_array(transaction, desc);
 			array->arr_effective_length = blob->blb_length - array->arr_desc.iad_length;
 			blob->BLB_get_data(tdbb, array->arr_data, array->arr_desc.iad_total_length);
 			arg.slice_high_water = array->arr_data + array->arr_effective_length;
@@ -2004,11 +2009,9 @@ void blb::scalar(thread_db*		tdbb,
  **************************************/
 	transaction = transaction->getOuter();
 
-	SLONG stuff[IAD_LEN(16) / 4];
-
 	SET_TDBB(tdbb);
 
-	Ods::InternalArrayDesc* array_desc = (Ods::InternalArrayDesc*) stuff;
+	BufferArrayDesc array_desc;
 	blb* blob = get_array(tdbb, transaction, blob_id, array_desc);
 
 	// Get someplace to put data.

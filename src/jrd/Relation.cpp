@@ -26,6 +26,7 @@
 #include "../jrd/met.h"
 #include "../jrd/tra.h"
 #include "../jrd/btr_proto.h"
+#include "../jrd/cch_proto.h"
 #include "../jrd/dpm_proto.h"
 #include "../jrd/idx_proto.h"
 #include "../jrd/lck.h"
@@ -347,6 +348,34 @@ RelationPermanent::~RelationPermanent()
 
 	for (const auto pages : rel_pagespaces)
 		delete pages;
+
+	// Formats are created while scanning the relation and are owned by it.
+	// Versions of the relation that refer to them are destroyed before the permanent part.
+	if (rel_formats.hasData())
+	{
+		const auto formats = rel_formats.readAccessor();
+		for (FB_SIZE_T i = 0; i < formats->getCount(); ++i)
+			delete formats->value(i);
+	}
+
+	delete rel_primary_dpnds;
+	delete rel_foreign_refs;
+
+	// Page sets are either active (rel_pages_inst) or recycled (rel_pages_free)
+	if (rel_pages_inst)
+	{
+		while (rel_pages_inst->hasData())
+			delete rel_pages_inst->pop();
+
+		delete rel_pages_inst;
+	}
+
+	while (rel_pages_free)
+	{
+		const auto pages = rel_pages_free;
+		rel_pages_free = pages->m_freePages;
+		delete pages;
+	}
 }
 
 bool RelationPermanent::destroy(thread_db* tdbb, RelationPermanent* rel)
@@ -354,6 +383,7 @@ bool RelationPermanent::destroy(thread_db* tdbb, RelationPermanent* rel)
 	if (rel->rel_partners_lock)
 	{
 		LCK_release(tdbb, rel->rel_partners_lock);
+		delete rel->rel_partners_lock;
 		rel->rel_partners_lock = nullptr;
 	}
 
@@ -522,7 +552,7 @@ RelationPages* RelationPermanent::getTempPages(thread_db* tdbb, RelationPages::I
 		if (!newPages)
 			newPages = FB_NEW_POOL(getPool()) RelationPages(getPool(), pageSpaceId, instanceId);
 		else
-			rel_pages_free = newPages->reuse(pageSpaceId, instanceId);
+			rel_pages_free = newPages->reuse(tdbb, pageSpaceId, instanceId);
 
 		newPages->addRef();
 
@@ -560,11 +590,16 @@ RelationPages* RelationPermanent::getTempPages(thread_db* tdbb, RelationPages::I
 		const auto relation = MetadataCache::getVersioned<Cached::Relation>(tdbb, getId(), CacheFlag::AUTOCREATE);
 		fb_assert(relation);
 
-		const auto basePages = relation->getBasePages();
+		const auto basePages = relation->getBasePages(tdbb);
 
 		WIN window(basePages->getPageSpaceId());
 		index_desc idx;
 		idx.idx_id = idx_invalid;
+
+		Cleanup releaseIndexRoot([&] {
+			if (window.win_bdb)
+				CCH_RELEASE(tdbb, &window);
+		});
 
 		while (BTR_next_index(tdbb, relation, idxTran, &idx, &window, basePages))
 		{
@@ -582,8 +617,11 @@ RelationPages* RelationPermanent::getTempPages(thread_db* tdbb, RelationPages::I
 			}
 
 			idx.idx_root = 0;
+
+			IndexCreation creation(IdxCreate::AtOnce, relation, &idx, idx_name, idxTran);
 			SelectivityList selectivity(*pool);
-			IDX_create_index(tdbb, IdxCreate::AtOnce, relation, &idx, idx_name, NULL, idxTran, selectivity);
+
+			IDX_create_index(tdbb, creation, nullptr, selectivity);
 
 #ifdef VIO_DEBUG
 			VIO_trace(DEBUG_WRITES,
@@ -637,7 +675,7 @@ bool RelationPermanent::deletePages(thread_db* tdbb, RelationPages* pages = null
 		return false;
 
 #ifdef VIO_DEBUG
-	const auto firstPointerPage = pages->getPointerPage(0);
+	const auto firstPointerPage = pages->getFirstPointerPage();
 	const auto ppNumber = firstPointerPage ? firstPointerPage.value().getPageNum() : 0;
 	const auto rootPage = pages->getIndexRootPage();
 	const auto irpNumber = rootPage ? rootPage.value().getPageNum() : 0;
@@ -668,7 +706,7 @@ bool RelationPermanent::deletePages(thread_db* tdbb, RelationPages* pages = null
 
 	MutexLockGuard g(rel_pages_mutex, FB_FUNCTION);
 
-	pages->free(rel_pages_free);
+	pages->free(tdbb, rel_pages_free);
 	return true;
 }
 
@@ -688,7 +726,7 @@ void RelationPermanent::freePages(thread_db* tdbb)
 		if (pages->hasData())
 			DPM_delete_relation_pages(tdbb, this, pages);
 
-		pages->free(rel_pages_free);
+		pages->free(tdbb, rel_pages_free);
 	}
 }
 
@@ -743,30 +781,30 @@ bool RelationPermanent::fillPagesSnapshot(PagesSnapshot& snapshot, const bool at
 
 	for (const auto relPages : *rel_pages_inst)
 	{
-		if (!attachmentOnly)
-		{
-			snapshot.add(relPages);
-			relPages->addRef();
-		}
-		else if ((rel_flags & REL_temp_conn) &&
-			PAG_attachment_id(snapshot.spt_tdbb) == relPages->getInstanceId())
-		{
-			snapshot.add(relPages);
-			relPages->addRef();
-		}
-		else if (rel_flags & REL_temp_tran)
-		{
-			const jrd_tra* tran = snapshot.spt_tdbb->getAttachment()->att_transactions;
-			for (; tran; tran = tran->tra_next)
+			if (!attachmentOnly)
 			{
-				if (tran->tra_number == relPages->getInstanceId())
+				snapshot.add(relPages);
+				relPages->addRef();
+			}
+			else if ((rel_flags & REL_temp_conn) &&
+			PAG_attachment_id(snapshot.spt_tdbb) == relPages->getInstanceId())
+			{
+				snapshot.add(relPages);
+				relPages->addRef();
+			}
+			else if (rel_flags & REL_temp_tran)
+			{
+				const jrd_tra* tran = snapshot.spt_tdbb->getAttachment()->att_transactions;
+				for (; tran; tran = tran->tra_next)
 				{
-					snapshot.add(relPages);
-					relPages->addRef();
+					if (tran->tra_number == relPages->getInstanceId())
+					{
+						snapshot.add(relPages);
+						relPages->addRef();
+					}
 				}
 			}
 		}
-	}
 
 	return true;
 }
@@ -852,20 +890,21 @@ Cached::Relation* RelationPermanent::newVersion(thread_db* tdbb, const Qualified
 {
 	auto* relation = MetadataCache::getPerm<Cached::Relation>(tdbb, name, CacheFlag::MINISCAN);
 
-	if (relation)
-		relation->newVersion(tdbb);
-	else
+	if (!relation)
 	{
 		auto id = jrd_rel::getIdByName(tdbb, name);
 		if (id.has_value())
 		{
-			relation = MetadataCache::newVersion<Cached::Relation>(tdbb, id.value());
+			relation = MetadataCache::getPerm<Cached::Relation>(tdbb, id.value(), CacheFlag::MINISCAN | CacheFlag::AUTOCREATE);
 			fb_assert(relation);
 		}
 	}
 
 	if (relation)
+	{
+		relation->newVersion(tdbb);
 		DFW_post_work(tdbb->getTransaction(), dfw_commit_relation, nullptr, nullptr, relation->getId());
+	}
 
 	return relation;
 }
@@ -919,6 +958,23 @@ jrd_rel::jrd_rel(MemoryPool& p, Cached::Relation* r)
 	  rel_ss_definer(false)
 {}
 
+jrd_rel::~jrd_rel()
+{
+	if (rel_fields)
+	{
+		for (const auto field : *rel_fields)
+		{
+			if (field)
+			{
+				delete field->fld_array;
+				delete field;
+			}
+		}
+
+		delete rel_fields;
+	}
+}
+
 jrd_rel* jrd_rel::create(thread_db* tdbb, MemoryPool& pool, Cached::Relation* rlp)
 {
 	return FB_NEW_POOL(pool) jrd_rel(pool, rlp);
@@ -941,7 +997,7 @@ void jrd_rel::releaseTriggers(thread_db* tdbb, bool destroy)
 		rel_triggers[n].release(tdbb, destroy);
 }
 
-RelationPages* jrd_rel::getPages(thread_db* tdbb, RelationPages::InstanceId instanceId, bool allocPages)
+RelationPages* jrd_rel::getBasePages(thread_db* tdbb)
 {
 	const auto relPages = getBasePages();
 
@@ -950,12 +1006,12 @@ RelationPages* jrd_rel::getPages(thread_db* tdbb, RelationPages::InstanceId inst
 
 	Tablespace::lock(tdbb, relPages->getPageSpaceId());
 
-	return rel_perm->useTempPages(tdbb) ? rel_perm->getTempPages(tdbb, instanceId, allocPages) : relPages;
+	return relPages;
 }
 
 void jrd_rel::deletePages(thread_db* tdbb)
 {
-	DPM_delete_relation(tdbb, rel_perm, getBasePages());
+	DPM_delete_relation(tdbb, rel_perm, getBasePages(tdbb));
 }
 
 const char* jrd_rel::objectFamily(RelationPermanent* perm)
@@ -1076,9 +1132,14 @@ void IndexPermanent::reloadAst(thread_db* tdbb, TraNumber tran, bool erase)
 
 void Trigger::free(thread_db* tdbb)
 {
+	MutexLockGuard guard(compileMutex, FB_FUNCTION);
+
+	if (releaseInProgress)
+		return;
+
 	extTrigger.reset();
 
-	if (releaseInProgress || !statement)
+	if (!statement)
 		return;
 
 	AutoSetRestore<bool> autoProgressFlag(&releaseInProgress, true);
@@ -1146,7 +1207,7 @@ Triggers& TrigArray::operator[](int t)
 
 	case TRIGGER_POST_ERASE:
 		return postErase;
-	}
+		}
 
 	fb_assert(false);
 	fatal_exception::raise("Invalid trigger type");

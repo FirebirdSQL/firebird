@@ -58,7 +58,7 @@ runs:
         name: ${{ steps.release-info.outputs.artifacts-tag-description }}
         tag_name: ${{ steps.release-info.outputs.artifacts-tag }}
         prerelease: true
-        overwrite_files: github.ref_type != 'tag'
+        overwrite_files: ${{ github.ref_type != 'tag' }}
         files: ${{ inputs.uploadFiles }}
 
     - name: Release (retry)
@@ -80,5 +80,5 @@ runs:
         name: ${{ steps.release-info.outputs.artifacts-tag-description }}
         tag_name: ${{ steps.release-info.outputs.artifacts-tag }}
         prerelease: true
-        overwrite_files: github.ref_type != 'tag'
+        overwrite_files: ${{ github.ref_type != 'tag' }}
         files: ${{ inputs.uploadFiles }}
