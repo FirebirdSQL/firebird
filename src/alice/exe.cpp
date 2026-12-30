@@ -45,6 +45,7 @@
 #include "../alice/tdr_proto.h"
 #include "../yvalve/gds_proto.h"
 #include "../jrd/constants.h"
+#include "../common/classes/auto.h"
 #include "../common/classes/ClumpletWriter.h"
 
 
@@ -163,6 +164,17 @@ int EXE_two_phase(const TEXT* database, const SINT64 switches)
 		buildDpb(dpb, switches);
 
 		FB_API_HANDLE handle = 0;
+
+		// errors below may be thrown, do not leave the database attached
+		Firebird::Cleanup detachDatabase([&handle]
+			{
+				if (handle)
+				{
+					ISC_STATUS_ARRAY localStatus;
+					isc_detach_database(localStatus, &handle);
+				}
+			});
+
 		isc_attach_database(tdgbl->status, 0, database, &handle,
 			dpb.getBufferLength(), reinterpret_cast<const SCHAR*>(dpb.getBuffer()));
 
