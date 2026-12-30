@@ -17,6 +17,10 @@
 
 #define BOOST_STDLIB "libc++ version " BOOST_STRINGIZE(_LIBCPP_VERSION)
 
+#if (_LIBCPP_VERSION >= 15000) && (__cplusplus >= 201103L)
+#  define BOOST_NO_CXX98_FUNCTION_BASE
+#endif
+
 #define BOOST_HAS_THREADS
 
 #ifdef _LIBCPP_HAS_NO_VARIADICS

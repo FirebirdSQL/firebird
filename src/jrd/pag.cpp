@@ -1148,11 +1148,14 @@ void PAG_header(thread_db* tdbb, bool info)
 	bool present;
 	bool useFSCache = dbb->dbb_config->getUseFileSystemCache(&present);
 
+#ifndef NO_DIRECT_IO
+	// Only an explicit cache setting may request unsupported direct I/O.
 	if (!present)
 	{
 		useFSCache = dbb->dbb_bcb->bcb_count <
 			ULONG(dbb->dbb_config->getFileSystemCacheThreshold());
 	}
+#endif
 
 	if ((header->hdr_flags & hdr_force_write) || !useFSCache)
 	{
