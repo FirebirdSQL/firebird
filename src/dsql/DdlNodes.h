@@ -1708,6 +1708,8 @@ protected:
 		const Firebird::ObjectsArray<MetaName>* pkcols);
 	bool defineDefault(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
 		ValueSourceClause* clause, Firebird::string& source, BlrDebugWriter::BlrData& value);
+	void checkFieldDefault(thread_db* tdbb, dsql_fld* field, ValueExprNode* value);
+	void dropDeferredDefault(const MetaName& fieldName);
 	void makeConstraint(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch, jrd_tra* transaction,
 		AddConstraintClause* clause, Firebird::ObjectsArray<CreateDropConstraint>& constraints,
 		bool* notNull = NULL);
@@ -1765,6 +1767,20 @@ public:
 	Firebird::TriState replicationState;
 	MetaName tableSpace;
 	ModifyIndexList indexList;
+
+protected:
+	// The literal DEFAULTs of an ALTER TABLE, checked against their columns' final types once
+	// all its clauses are done, since a later clause may change, rename or drop the column.
+	struct DeferredDefault
+	{
+		explicit DeferredDefault(MemoryPool&)
+		{}
+
+		MetaName fieldName;
+		ValueExprNode* value = nullptr;
+	};
+
+	Firebird::ObjectsArray<DeferredDefault>* deferredDefaults = nullptr;
 };
 
 
