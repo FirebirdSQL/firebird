@@ -3587,10 +3587,18 @@ void CastNode::setParameterName(dsql_par* parameter) const
 	parameter->par_name = parameter->par_alias = dsqlAlias;
 }
 
-bool CastNode::setParameterType(DsqlCompilerScratch* /*dsqlScratch*/,
+bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 	std::function<void (dsc*)> /*makeDesc*/, bool /*forceVarChar*/)
 {
 	// ASF: Attention: CastNode::dsqlPass calls us with NULL node.
+
+	// The target type decides the parameters' type, so makeDesc and forceVarChar aren't used.
+	const auto makeTargetDesc = [this] (dsc* desc)
+		{
+			DsqlDescMaker::fromField(desc, dsqlField);
+			if (!dsqlField->fullDomain)
+				desc->setNullable(true);
+		};
 
 	ParameterNode* paramNode = nodeAs<ParameterNode>(source);
 
@@ -3601,11 +3609,22 @@ bool CastNode::setParameterType(DsqlCompilerScratch* /*dsqlScratch*/,
 		if (parameter)
 		{
 			parameter->par_node = source;
-			DsqlDescMaker::fromField(&parameter->par_desc, dsqlField);
-			if (!dsqlField->fullDomain)
-				parameter->par_desc.setNullable(true);
+			makeTargetDesc(&parameter->par_desc);
 			return true;
 		}
+	}
+	else if (source && format.isEmpty() &&
+		!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_NAMED_PARAMS))
+	{
+		// Hand the target type to the parameters of a source whose type is still unknown,
+		// e.g. CASE/IIF/DECODE with only parameter results. Not with FORMAT, where the source's
+		// type isn't the target's, nor with named parameters, where a later use of the name
+		// would be merged with this type instead of deciding it.
+		dsc sourceDesc;
+		DsqlDescMaker::fromNode(dsqlScratch, &sourceDesc, source);
+
+		if (sourceDesc.isUnknown())
+			return PASS1_set_parameter_type(dsqlScratch, source, makeTargetDesc, false);
 	}
 
 	return false;
@@ -12994,6 +13013,48 @@ void SysFuncCallNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 bool SysFuncCallNode::deterministic(thread_db* tdbb) const
 {
 	return ExprNode::deterministic(tdbb) && function->isDeterministic();
+}
+
+// The condition can be true for a record where the fields of a stream are NULL.
+// The general rule is "a NULL argument gives NULL". A function like BLOB_APPEND does not obey it.
+bool SysFuncCallNode::possiblyUnknown() const
+{
+	if (function->nullRule != SysFunction::NULL_RULE_ALL)
+	{
+		// An argument that can be NULL and give a value is safe only if it reads no stream
+		const FB_SIZE_T first = (function->nullRule == SysFunction::NULL_RULE_FIRST) ? 1 : 0;
+
+		for (FB_SIZE_T i = first; i < args->items.getCount(); ++i)
+		{
+			SortedStreamList argStreams;
+
+			if (args->items[i])
+				args->items[i]->collectStreams(argStreams);
+
+			if (argStreams.hasData())
+				return true;
+		}
+	}
+
+	return ValueExprNode::possiblyUnknown();
+}
+
+// The result is NULL when the fields of these streams are NULL:
+// only an argument where NULL gives NULL can tell that.
+bool SysFuncCallNode::ignoreNulls(const StreamList& streams) const
+{
+	switch (function->nullRule)
+	{
+		case SysFunction::NULL_RULE_ALL:
+			return ValueExprNode::ignoreNulls(streams);
+
+		case SysFunction::NULL_RULE_FIRST:
+			return args->items.hasData() && args->items[0] && args->items[0]->ignoreNulls(streams);
+
+		default:
+			fb_assert(function->nullRule == SysFunction::NULL_RULE_NONE);
+			return false;
+	}
 }
 
 bool SysFuncCallNode::constant() const

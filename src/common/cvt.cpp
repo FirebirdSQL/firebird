@@ -3187,7 +3187,9 @@ Decimal64 CVT_get_dec64(const dsc* desc, DecimalStatus decSt, ErrorFunction err)
 			make_null_string(desc, ttype_ascii, &p, &buffer, sizeof(buffer) - 1, decSt, err);
 			try
 			{
-				return d64.set(buffer.vary_string, decSt);
+				string str(buffer.vary_string, buffer.vary_length);
+				str.trim();
+				return d64.set(str.c_str(), decSt);
 			}
 			catch (const Exception& e)
 			{
@@ -3271,7 +3273,9 @@ Decimal128 CVT_get_dec128(const dsc* desc, DecimalStatus decSt, ErrorFunction er
 			make_null_string(desc, ttype_ascii, &p, &buffer, sizeof(buffer) - 1, decSt, err);
 			try
 			{
-				return d128.set(buffer.vary_string, decSt);
+				string str(buffer.vary_string, buffer.vary_length);
+				str.trim();
+				return d128.set(str.c_str(), decSt);
 			}
 			catch (const Exception& e)
 			{

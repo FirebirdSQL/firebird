@@ -2665,6 +2665,13 @@ bool BTR_make_bounds(thread_db* tdbb, const IndexRetrieval* retrieval,
 			return false;
 		}
 
+		// A partial key contains only the first bytes of the value key, thus it is also a prefix
+		// of the keys of other values. The index scan can not skip such an excluded bound,
+		// the condition is checked again for every record.
+
+		if (retrieval->irb_generic & irb_starting)
+			forceIncludeUpper = forceIncludeLower = true;
+
 		if (forceIncludeUpper)
 			forceInclFlag |= irb_force_upper;
 
