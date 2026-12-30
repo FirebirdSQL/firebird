@@ -1565,9 +1565,13 @@ void Monitoring::dumpAttachment(thread_db* tdbb, Attachment* attachment, ULONG g
 		putTransaction(record, transaction);
 	}
 
-	// Call stack information
+	const bool fillMonCallStack = dbb->dbb_config->getFillMonCallStack();
+	const bool fillMonCompiledStatements = dbb->dbb_config->getFillMonCompiledStatements();
+	const bool fillMonStatements = dbb->dbb_config->getFillMonStatements();
 
-	if (dbb->dbb_config->getFillMonCallStack())
+	// Call stack information, also adjust caller statistics for each request in the call stack
+
+	if (fillMonCallStack || fillMonStatements)
 	{
 		for (transaction = attachment->att_transactions; transaction;
 			transaction = transaction->tra_next)
@@ -1580,7 +1584,8 @@ void Monitoring::dumpAttachment(thread_db* tdbb, Attachment* attachment, ULONG g
 
 				if (!(request->getStatement()->flags &
 					(Statement::FLAG_INTERNAL | Statement::FLAG_SYS_TRIGGER)) &&
-					request->req_caller)
+					request->req_caller &&
+					fillMonCallStack)
 				{
 					putCall(record, request);
 				}
@@ -1588,7 +1593,7 @@ void Monitoring::dumpAttachment(thread_db* tdbb, Attachment* attachment, ULONG g
 		}
 	}
 
-	if (dbb->getEncodedOdsVersion() >= ODS_13_1 && dbb->dbb_config->getFillMonCompiledStatements())
+	if (dbb->getEncodedOdsVersion() >= ODS_13_1 && fillMonCompiledStatements)
 	{
 		// Statement information, must be put into dump before requests
 
@@ -1604,7 +1609,7 @@ void Monitoring::dumpAttachment(thread_db* tdbb, Attachment* attachment, ULONG g
 
 	// Request information
 
-	if (dbb->dbb_config->getFillMonStatements())
+	if (fillMonStatements)
 	{
 		for (const auto request : attachment->att_requests)
 		{
@@ -1613,7 +1618,7 @@ void Monitoring::dumpAttachment(thread_db* tdbb, Attachment* attachment, ULONG g
 			if (!(statement->flags & (Statement::FLAG_INTERNAL | Statement::FLAG_SYS_TRIGGER)))
 			{
 				const bool fillPlan = (dbb->getEncodedOdsVersion() < ODS_13_1) ||
-					!dbb->dbb_config->getFillMonCompiledStatements();
+					!fillMonCompiledStatements;
 
 				const string plan = fillPlan ? Optimizer::getPlan(tdbb, statement, true) : "";
 				putRequest(record, request, plan);
