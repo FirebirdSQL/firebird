@@ -2735,6 +2735,17 @@ Batch* Statement::createBatch(CheckStatusWrapper* status, IMessageMetadata* inMe
 			inMetadata = meta;
 		}
 
+		// The engine refuses a batch without parameters. With a lazy port it does that only
+		// after the Batch object is created, and this object cannot use an empty message.
+		const unsigned paramCount = inMetadata->getCount(status);
+		check(status);
+
+		if (!paramCount)
+		{
+			(Arg::Gds(isc_dsql_error) << Arg::Gds(isc_sqlerr) << Arg::Num(-901) <<
+				Arg::Gds(isc_batch_param)).raise();
+		}
+
 		BlrFromMessage inBlr(inMetadata, dialect, port->port_protocol);
 		const unsigned int in_blr_length = inBlr.getLength();
 		const UCHAR* const in_blr = inBlr.getBytes();
