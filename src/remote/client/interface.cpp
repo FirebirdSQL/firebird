@@ -2726,6 +2726,14 @@ Batch* Statement::createBatch(CheckStatusWrapper* status, IMessageMetadata* inMe
 		if (port->port_protocol < PROTOCOL_VERSION16)
 			unsupported();
 
+		// Only one batch per statement. The engine checks it too, but with a lazy port
+		// its error comes too late: the rows of the second batch go into the first one.
+		if (statement->rsr_flags.test(Rsr::BATCH_OPEN))
+		{
+			(Arg::Gds(isc_dsql_error) << Arg::Gds(isc_sqlerr) << Arg::Num(-502) <<
+				Arg::Gds(isc_batch_open)).raise();
+		}
+
 		// Build input BLR
 		RefPtr<IMessageMetadata> meta;
 		if (!inMetadata)
@@ -2801,6 +2809,7 @@ Batch* Statement::createBatch(CheckStatusWrapper* status, IMessageMetadata* inMe
 
 		Batch* b = FB_NEW Batch(this, inMetadata, parLength, par);
 		b->addRef();
+		statement->rsr_flags.set(Rsr::BATCH_OPEN);
 		return b;
 	}
 	catch (const Exception& ex)
@@ -3552,6 +3561,10 @@ void Batch::getInfo(CheckStatusWrapper* status, unsigned int itemsLength, const 
 
 void Batch::releaseStatement()
 {
+	Rsr* const statement = stmt->getStatement();
+	if (statement)
+		statement->rsr_flags.clear(Rsr::BATCH_OPEN);
+
 	if (tmpStatement)
 	{
 		stmt->release();
