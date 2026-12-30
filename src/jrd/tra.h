@@ -113,7 +113,6 @@ struct BlobIndex
 };
 
 typedef Firebird::BePlusTree<BlobIndex, ULONG, BlobIndex> BlobIndexTree;
-typedef Firebird::BePlusTree<bid, bid> FetchedBlobIdTree;
 
 // Transaction block
 
