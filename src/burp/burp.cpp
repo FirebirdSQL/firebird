@@ -1547,15 +1547,15 @@ int gbak(Firebird::UtilSvc* uSvc)
 	{
 		if (file->fil_fd != GBAK_STDIN_DESC() && file->fil_fd != GBAK_STDOUT_DESC())
 		{
-			if (file->fil_fd != INVALID_HANDLE_VALUE)
-			{
+			const bool opened = file->fil_fd != INVALID_HANDLE_VALUE;
+
+			if (opened)
 				close_platf(file->fil_fd);
 
-				if (exit_code != FINI_OK &&
-					(tdgbl->action->act_action == ACT_backup_split || tdgbl->action->act_action == ACT_backup))
-				{
-					unlink_platf(tdgbl->toSystem(file->fil_name).c_str());
-				}
+			if ((opened || file->fil_remove) && exit_code != FINI_OK &&
+				(tdgbl->action->act_action == ACT_backup_split || tdgbl->action->act_action == ACT_backup))
+			{
+				unlink_platf(tdgbl->toSystem(file->fil_name).c_str());
 			}
 		}
 	}

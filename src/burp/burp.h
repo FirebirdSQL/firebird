@@ -961,10 +961,12 @@ public:
 	DESC		fil_fd;
 	USHORT		fil_seq;
 	SIZE_CODE	fil_size_code;
+	bool		fil_remove;		// volume already closed, but to be removed if backup fails
 
 burp_fil(Firebird::MemoryPool& p)
 	: fil_next(0), fil_name(p), fil_length(0),
-	  fil_fd(INVALID_HANDLE_VALUE), fil_seq(0), fil_size_code(size_n) { }
+	  fil_fd(INVALID_HANDLE_VALUE), fil_seq(0), fil_size_code(size_n),
+	  fil_remove(false) { }
 };
 
 // Split & Join stuff
