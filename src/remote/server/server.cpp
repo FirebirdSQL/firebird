@@ -6730,11 +6730,11 @@ void rem_port::start_crypt(P_CRYPT * crypt, PACKET* sendL)
 				switch (keyName[i])
 				{
 				case '\n':
-					keyName.replace(i, 1, "\\n");
+					keyName.replace(i++, 1, "\\n");
 					break;
 
 				case '\r':
-					keyName.replace(i, 1, "\\r");
+					keyName.replace(i++, 1, "\\r");
 					break;
 				}
 			}
