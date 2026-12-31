@@ -15479,7 +15479,7 @@ IOBuffer* RestoreRelationTask::read_blob(BurpGlobals* tdgbl, IOBuffer* ioBuf)
 		length |= get(tdgbl) << 8;
 
 		checkSpace(&ioBuf, sizeof(USHORT), &buf, &space);
-		put_short(buf, length);
+		put_vax_short(buf, length);
 		buf += sizeof(USHORT);
 		space -= sizeof(USHORT);
 
