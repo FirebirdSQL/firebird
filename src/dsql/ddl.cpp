@@ -279,6 +279,7 @@ void DDL_resolve_intl_type(DsqlCompilerScratch* dsqlScratch, dsql_fld* field,
 		if (field->collate.object.isEmpty())
 		{
 			field->collationId = storedField->collationId;
+			field->textType = TTypeId(field->charSetId.value_or(CS_NONE), field->collationId);
 			assign_field_length(field,
 				METD_get_charset_bpc(dsqlScratch->getTransaction(), field->charSetId.value_or(CS_NONE)));
 			return;
