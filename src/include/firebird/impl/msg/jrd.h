@@ -1030,3 +1030,7 @@ FB_IMPL_MSG(JRD, 1027, ts_file_dup, -902, "08", "001", "Tablespace file \"@1\" i
 FB_IMPL_MSG(JRD, 1028, stack_size_limit, -901, "54", "001", "The statement is too deeply nested")
 FB_IMPL_MSG(JRD, 1029, too_long_format_string, -901, "54", "000", "FORMAT string is too long")
 FB_IMPL_MSG(JRD, 1030, cursor_busy, -901, "24", "000", "Cursor @1 cannot be used while it is being opened or fetched")
+FB_IMPL_MSG(JRD, 1031, foreign_server, -901, "42", "000", "foreign server @1")
+FB_IMPL_MSG(JRD, 1032, foreign_provider_not_found, -901, "42", "000", "Foreign provider '@1' for server '@2' not found")
+FB_IMPL_MSG(JRD, 1033, foreign_option_length_err, -901, "22", "000", "foreign option length @1 exceeds limit @2")
+FB_IMPL_MSG(JRD, 1034, external_value_err, -901, "42", "000", "Error reading the external value. @1")

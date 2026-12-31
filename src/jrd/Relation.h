@@ -52,6 +52,7 @@ class ExternalFile;
 class RelationPermanent;
 class jrd_rel;
 class Record;
+class ForeignTableInfo;
 
 // trigger types
 inline constexpr int TRIGGER_PRE_STORE		= 1;
@@ -1071,6 +1072,7 @@ inline constexpr ULONG REL_temp_gtt				= 0x0100;	// relation is a GTT
 inline constexpr ULONG REL_temp_ltt				= 0x0200;	// relation is a LTT
 inline constexpr ULONG REL_private				= 0x0400;	// relation is private to its package
 inline constexpr ULONG REL_temp_frame			= 0x0800;	// relation data is scoped to an execution frame
+inline constexpr ULONG REL_foreign_table		= 0x1000;	// relation is a foreign table
 
 // Non-versioned part of relation in cache
 
@@ -1242,7 +1244,13 @@ public:
 		return (rel_flags & REL_temp_ltt);
 	}
 
+	bool isForeign() const noexcept
+	{
+		return rel_flags & REL_foreign_table;
+	}
+
 	bool isReplicating(thread_db* tdbb);
+	bool isPageBased() const noexcept;
 
 	static int partners_ast_relation(void* ast_object);
 
@@ -1372,6 +1380,7 @@ public:
 	vec<jrd_fld*>* rel_fields = nullptr;	// vector of field blocks
 	RseNode* rel_view_rse = nullptr;		// view record select expression
 	ViewContexts rel_view_contexts;			// sorted array of view contexts
+	ForeignTableInfo* rel_foreign_table = nullptr;	// metadata of foreign table
 
 	TrigArray rel_triggers;
 
@@ -1412,6 +1421,11 @@ public:
 		return rel_perm->getOwnerName();
 	}
 
+	bool isPageBased() const noexcept
+	{
+		return rel_perm->isPageBased();
+	}
+
 	bool isTemporary() const noexcept
 	{
 		return rel_perm->isTemporary();
@@ -1450,6 +1464,16 @@ public:
 	bool checkFlags(ULONG mask)
 	{
 		return (rel_perm->rel_flags & mask);
+	}
+
+	bool isForeign() const noexcept
+	{
+		return rel_perm->isForeign();
+	}
+
+	ForeignTableInfo* getForeignTable() const noexcept
+	{
+		return rel_foreign_table;
 	}
 
 	Record* getGCRecord(thread_db* tdbb)
@@ -1540,6 +1564,10 @@ private:
 	RelationPages* m_basePages = nullptr;
 };
 
+inline bool RelationPermanent::isPageBased() const noexcept
+{
+	return (!getExtFile() && !isView() && !isVirtual() && !isForeign());
+}
 
 /// class GCLock::Shared
 

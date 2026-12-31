@@ -36,6 +36,7 @@
 #include "../jrd/ext_proto.h"
 #include "../jrd/dfw_proto.h"
 #include "../jrd/Statement.h"
+#include "../jrd/ForeignServer.h"
 #include "../common/StatusArg.h"
 
 // Pick up relation ids
@@ -960,6 +961,9 @@ jrd_rel::jrd_rel(MemoryPool& p, Cached::Relation* r)
 
 jrd_rel::~jrd_rel()
 {
+	if (rel_foreign_table)
+		delete rel_foreign_table;
+
 	if (rel_fields)
 	{
 		for (const auto field : *rel_fields)
