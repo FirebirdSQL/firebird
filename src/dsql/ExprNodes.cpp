@@ -3326,7 +3326,7 @@ void AtNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	else
 	{
 		ERRD_post(Arg::Gds(isc_expression_eval_err) <<
-			Arg::Gds(isc_at_argmustbe_time_timestamp) <<
+			Arg::Gds(isc_at_arg_mustbe_time_timestamp) <<
 			Arg::Str(DSC_dtype_tostring(dateTimeDesc.dsc_dtype)));
 	}
 
@@ -3346,6 +3346,14 @@ void AtNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 		desc->makeTimeTz();
 	else if (dateTimeDesc.isTimeStamp())
 		desc->makeTimestampTz();
+	else if (dateTimeDesc.isUnknown() || dateTimeDesc.isNull())
+		desc->clear();
+	else
+	{
+		ERR_post(Arg::Gds(isc_expression_eval_err) <<
+			Arg::Gds(isc_at_arg_mustbe_time_timestamp) <<
+			Arg::Str(DSC_dtype_tostring(dateTimeDesc.dsc_dtype)));
+	}
 
 	desc->setNullable(dateTimeDesc.isNullable() || (zoneArg && zoneDesc.isNullable()));
 }
@@ -3411,7 +3419,7 @@ dsc* AtNode::execute(thread_db* tdbb, Request* request) const
 	else
 	{
 		ERR_post(Arg::Gds(isc_expression_eval_err) <<
-			Arg::Gds(isc_at_argmustbe_time_timestamp) <<
+			Arg::Gds(isc_at_arg_mustbe_time_timestamp) <<
 			Arg::Str(DSC_dtype_tostring(dateTimeDesc->dsc_dtype)));
 	}
 
