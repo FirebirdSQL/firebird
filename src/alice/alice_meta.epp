@@ -374,7 +374,8 @@ static tdr* get_description(ISC_QUAD* blob_id)
 			break;
 
 		case TDR_TRANSACTION_ID:
-			if (!get_item(&p, end, &id_data, &id_length) || id_length > sizeof(TraNumber))
+			if (!get_item(&p, end, &id_data, &id_length) ||
+				id_length == 0 || id_length > sizeof(TraNumber))
 			{
 				valid = false;
 				break;
