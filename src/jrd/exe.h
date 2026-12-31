@@ -185,6 +185,8 @@ struct Resource
 	jrd_rel*	rsc_rel;		// Relation block
 	Routine*	rsc_routine;	// Routine block
 	Collation*	rsc_coll;		// Collation block
+	ULONG		rsc_idx_root;	// Index: root page seen by the optimizer (0 - not known)
+	ULONG		rsc_idx_stamp;	// Index: stamp of the definition seen by the optimizer
 
 	static bool greaterThan(const Resource& i1, const Resource& i2)
 	{
@@ -202,7 +204,8 @@ struct Resource
 	}
 
 	Resource(rsc_s type, USHORT id, jrd_rel* rel, Routine* routine, Collation* coll)
-		: rsc_type(type), rsc_id(id), rsc_rel(rel), rsc_routine(routine), rsc_coll(coll)
+		: rsc_type(type), rsc_id(id), rsc_rel(rel), rsc_routine(routine), rsc_coll(coll),
+		  rsc_idx_root(0), rsc_idx_stamp(0)
 	{ }
 };
 

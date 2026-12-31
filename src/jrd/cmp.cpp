@@ -55,6 +55,7 @@
 #include "../jrd/drq.h"
 #include "../jrd/intl.h"
 #include "../jrd/btr.h"
+#include "../jrd/ods.h"
 #include "../jrd/sort.h"
 #include "../common/gdsassert.h"
 #include "../jrd/cmp_proto.h"
@@ -145,58 +146,72 @@ BoolExprNode* CMP_clone_node_opt(thread_db* tdbb, CompilerScratch* csb, BoolExpr
 Statement* CMP_compile(thread_db* tdbb, const UCHAR* blr, ULONG blrLength, bool internalFlag,
 	ULONG dbginfoLength, const UCHAR* dbginfo)
 {
-	Statement* statement = nullptr;
-
 	SET_TDBB(tdbb);
 	const auto att = tdbb->getAttachment();
 
-	// 26.09.2002 Nickolay Samofatov: default memory pool will become statement pool
-	// and will be freed by CMP_release
-	const auto newPool = att->createPool();
+	// An index can be dropped, and its slot can be used by a new index, after the optimizer
+	// has read the index root page and before the statement gets the index existence lock.
+	// The statement detects this. Compile it again then.
 
-	try
+	for (unsigned attempt = 0; ; ++attempt)
 	{
-		Jrd::ContextPoolHolder context(tdbb, newPool);
+		Statement* statement = nullptr;
+		bool indexChanged = false;
 
-		const auto csb = PAR_parse(tdbb, blr, blrLength, internalFlag, dbginfoLength, dbginfo);
+		// 26.09.2002 Nickolay Samofatov: default memory pool will become statement pool
+		// and will be freed by CMP_release
+		const auto newPool = att->createPool();
 
-		statement = Statement::makeStatement(tdbb, csb, internalFlag);
+		try
+		{
+			Jrd::ContextPoolHolder context(tdbb, newPool);
+
+			const auto csb = PAR_parse(tdbb, blr, blrLength, internalFlag, dbginfoLength, dbginfo);
+
+			statement = Statement::makeStatement(tdbb, csb, internalFlag);
 
 #ifdef CMP_DEBUG
-		if (csb->csb_dump.hasData())
-		{
-			csb->dump("streams:\n");
-			for (StreamType i = 0; i < csb->csb_n_stream; ++i)
+			if (csb->csb_dump.hasData())
 			{
-				const CompilerScratch::csb_repeat& s = csb->csb_rpt[i];
-				csb->dump(
-					"\t%2d - view_stream: %2d; alias: %s; relation: %s; procedure: %s; view: %s\n",
-					i, s.csb_view_stream,
-					(s.csb_alias ? s.csb_alias->c_str() : ""),
-					(s.csb_relation ? s.csb_relation->rel_name.c_str() : ""),
-					(s.csb_procedure ? s.csb_procedure->getName().toString().c_str() : ""),
-					(s.csb_view ? s.csb_view->rel_name.c_str() : ""));
-			}
+				csb->dump("streams:\n");
+				for (StreamType i = 0; i < csb->csb_n_stream; ++i)
+				{
+					const CompilerScratch::csb_repeat& s = csb->csb_rpt[i];
+					csb->dump(
+						"\t%2d - view_stream: %2d; alias: %s; relation: %s; procedure: %s; view: %s\n",
+						i, s.csb_view_stream,
+						(s.csb_alias ? s.csb_alias->c_str() : ""),
+						(s.csb_relation ? s.csb_relation->rel_name.c_str() : ""),
+						(s.csb_procedure ? s.csb_procedure->getName().toString().c_str() : ""),
+						(s.csb_view ? s.csb_view->rel_name.c_str() : ""));
+				}
 
-			cmp_trace("\n%s\n", csb->csb_dump.c_str());
-		}
+				cmp_trace("\n%s\n", csb->csb_dump.c_str());
+			}
 #endif
 
-		statement->verifyAccess(tdbb);
+			indexChanged = (attempt < Statement::MAX_INDEX_RETRIES) && statement->isIndexChanged();
 
-		delete csb;
-	}
-	catch (const Firebird::Exception& ex)
-	{
-		ex.stuffException(tdbb->tdbb_status_vector);
-		if (statement)
-			statement->release(tdbb);
-		else
-			att->deletePool(newPool);
-		ERR_punt();
-	}
+			if (!indexChanged)
+				statement->verifyAccess(tdbb);
 
-	return statement;
+			delete csb;
+		}
+		catch (const Firebird::Exception& ex)
+		{
+			ex.stuffException(tdbb->tdbb_status_vector);
+			if (statement)
+				statement->release(tdbb);
+			else
+				att->deletePool(newPool);
+			ERR_punt();
+		}
+
+		if (!indexChanged)
+			return statement;
+
+		statement->release(tdbb);
+	}
 }
 
 Request* CMP_compile_request(thread_db* tdbb, const UCHAR* blr, ULONG blrLength, bool internalFlag)
@@ -359,6 +374,57 @@ void CMP_post_access(thread_db* tdbb,
 
 	if (!csb->csb_access.find(access, i))
 		csb->csb_access.insert(i, access);
+}
+
+
+ULONG CMP_index_stamp(const index_desc* idx)
+{
+/**************************************
+ *
+ *	C M P _ i n d e x _ s t a m p
+ *
+ **************************************
+ *
+ * Functional description
+ *	Make a number from the stable part of an index definition
+ *	(the data of the index root page). The states of an index creation
+ *	are not a part of it.
+ *
+ **************************************/
+	ULONG stamp = idx->idx_count;
+	stamp = stamp * 31 + (idx->idx_flags & ~Ods::irt_in_progress);
+
+	for (USHORT i = 0; i < idx->idx_count; i++)
+	{
+		stamp = stamp * 31 + idx->idx_rpt[i].idx_field;
+		stamp = stamp * 31 + idx->idx_rpt[i].idx_itype;
+	}
+
+	return stamp;
+}
+
+
+void CMP_post_index_resource(ResourceList* rsc_ptr, jrd_rel* relation, const index_desc* idx)
+{
+/**************************************
+ *
+ *	C M P _ p o s t _ i n d e x _ r e s o u r c e
+ *
+ **************************************
+ *
+ * Functional description
+ *	Post an index usage to the compiler scratch block.
+ *	Keep the root page and the definition that the optimizer has seen:
+ *	the statement checks them after it gets the index existence lock.
+ *
+ **************************************/
+	Resource resource(Resource::rsc_index, idx->idx_id, relation, NULL, NULL);
+	resource.rsc_idx_root = idx->idx_root;
+	resource.rsc_idx_stamp = CMP_index_stamp(idx);
+
+	FB_SIZE_T pos;
+	if (!rsc_ptr->find(resource, pos))
+		rsc_ptr->insert(pos, resource);
 }
 
 

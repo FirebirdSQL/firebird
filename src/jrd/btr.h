@@ -257,6 +257,9 @@ public:
 	void disablePageGC(thread_db* tdbb, const PageNumber &page);
 	void enablePageGC(thread_db* tdbb);
 
+	// wait until nobody keeps the lock of this page
+	static void waitPageGCAllowed(thread_db* tdbb, const PageNumber& page);
+
 	// return true if lock is active
 	bool isActive() const
 	{

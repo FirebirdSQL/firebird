@@ -426,59 +426,75 @@ Function* Function::loadMetadata(thread_db* tdbb, USHORT id, bool noscan, USHORT
 			}
 			else if (!X.RDB$ENGINE_NAME.NULL || !X.RDB$FUNCTION_BLR.NULL)
 			{
-				MemoryPool* const csb_pool = attachment->createPool();
-				Jrd::ContextPoolHolder context(tdbb, csb_pool);
-
-				try
+				for (unsigned attempt = 0; ; ++attempt)
 				{
-					AutoPtr<CompilerScratch> csb(FB_NEW_POOL(*csb_pool) CompilerScratch(*csb_pool));
+					MemoryPool* const csb_pool = attachment->createPool();
+					Jrd::ContextPoolHolder context(tdbb, csb_pool);
 
-					if (!X.RDB$ENGINE_NAME.NULL)
+					try
 					{
-						HalfStaticArray<UCHAR, 512> body;
+						AutoPtr<CompilerScratch> csb(FB_NEW_POOL(*csb_pool) CompilerScratch(*csb_pool));
 
-						if (!X.RDB$FUNCTION_SOURCE.NULL)
+						if (!X.RDB$ENGINE_NAME.NULL)
 						{
-							blb* const blob = blb::open(tdbb, sysTransaction, &X.RDB$FUNCTION_SOURCE);
-							const ULONG len = blob->BLB_get_data(tdbb,
-								body.getBuffer(blob->blb_length + 1), blob->blb_length + 1);
-							body[MIN(blob->blb_length, len)] = 0;
+							HalfStaticArray<UCHAR, 512> body;
+
+							if (!X.RDB$FUNCTION_SOURCE.NULL)
+							{
+								blb* const blob = blb::open(tdbb, sysTransaction, &X.RDB$FUNCTION_SOURCE);
+								const ULONG len = blob->BLB_get_data(tdbb,
+									body.getBuffer(blob->blb_length + 1), blob->blb_length + 1);
+								body[MIN(blob->blb_length, len)] = 0;
+							}
+							else
+								body.getBuffer(1)[0] = 0;
+
+							dbb->dbb_extManager->makeFunction(tdbb, csb, function, X.RDB$ENGINE_NAME,
+								(X.RDB$ENTRYPOINT.NULL ? "" : X.RDB$ENTRYPOINT), (char*) body.begin());
+
+							if (!function->fun_external)
+								function->setDefined(false);
 						}
-						else
-							body.getBuffer(1)[0] = 0;
+						else if (!X.RDB$FUNCTION_BLR.NULL)
+						{
+							const string name = function->getName().toString();
 
-						dbb->dbb_extManager->makeFunction(tdbb, csb, function, X.RDB$ENGINE_NAME,
-							(X.RDB$ENTRYPOINT.NULL ? "" : X.RDB$ENTRYPOINT), (char*) body.begin());
+							try
+							{
+								TraceFuncCompile trace(tdbb, name);
 
-						if (!function->fun_external)
-							function->setDefined(false);
+								function->parseBlr(tdbb, csb, &X.RDB$FUNCTION_BLR,
+									X.RDB$DEBUG_INFO.NULL ? NULL : &X.RDB$DEBUG_INFO);
+
+								trace.finish(function->getStatement(), ITracePlugin::RESULT_SUCCESS);
+							}
+							catch (const Exception& ex)
+							{
+								StaticStatusVector temp_status;
+								ex.stuffException(temp_status);
+								(Arg::StatusVector(temp_status.begin()) <<
+									Arg::Gds(isc_bad_fun_BLR) << Arg::Str(name)).raise();
+							}
+						}
 					}
-					else if (!X.RDB$FUNCTION_BLR.NULL)
+					catch (const Exception&)
 					{
-						const string name = function->getName().toString();
-
-						try
-						{
-							TraceFuncCompile trace(tdbb, name);
-
-							function->parseBlr(tdbb, csb, &X.RDB$FUNCTION_BLR,
-								X.RDB$DEBUG_INFO.NULL ? NULL : &X.RDB$DEBUG_INFO);
-
-							trace.finish(function->getStatement(), ITracePlugin::RESULT_SUCCESS);
-						}
-						catch (const Exception& ex)
-						{
-							StaticStatusVector temp_status;
-							ex.stuffException(temp_status);
-							(Arg::StatusVector(temp_status.begin()) <<
-								Arg::Gds(isc_bad_fun_BLR) << Arg::Str(name)).raise();
-						}
+						attachment->deletePool(csb_pool);
+						throw;
 					}
-				}
-				catch (const Exception&)
-				{
-					attachment->deletePool(csb_pool);
-					throw;
+
+					// An index was dropped or changed after the optimizer has read its definition
+					// and before the statement got the index existence lock: compile again.
+					// Not if another statement refers to this function already (recursion):
+					// it can keep pointers into the memory pool of the released statement.
+					if (attempt < Statement::MAX_INDEX_RETRIES && !function->isUsed() &&
+						function->getStatement() && function->getStatement()->isIndexChanged())
+					{
+						function->releaseStatement(tdbb);
+						continue;
+					}
+
+					break;
 				}
 
 				fb_assert(!function->isDefined() || function->getStatement()->function == function);

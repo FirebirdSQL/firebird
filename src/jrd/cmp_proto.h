@@ -31,6 +31,7 @@
 namespace Jrd
 {
 	class RelationSourceNode;
+	struct index_desc;
 }
 
 StreamType* CMP_alloc_map(Jrd::thread_db*, Jrd::CompilerScratch*, StreamType stream);
@@ -52,6 +53,8 @@ void CMP_post_access(Jrd::thread_db*, Jrd::CompilerScratch*, const Jrd::MetaName
 
 void CMP_post_procedure_access(Jrd::thread_db*, Jrd::CompilerScratch*, Jrd::jrd_prc*);
 void CMP_post_resource(Jrd::ResourceList*, void*, Jrd::Resource::rsc_s, USHORT);
+void CMP_post_index_resource(Jrd::ResourceList*, Jrd::jrd_rel*, const Jrd::index_desc*);
+ULONG CMP_index_stamp(const Jrd::index_desc*);
 Jrd::RecordSource* CMP_post_rse(Jrd::thread_db*, Jrd::CompilerScratch*, Jrd::RseNode*);
 void CMP_release(Jrd::thread_db*, Jrd::Request*);
 

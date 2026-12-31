@@ -899,60 +899,74 @@ void Trigger::compile(thread_db* tdbb)
 
 	if (!statement)
 	{
-		// Allocate statement memory pool
-		MemoryPool* new_pool = att->createPool();
-
-		// Trigger request is not compiled yet. Lets do it now
-		USHORT par_flags = (USHORT) (flags & TRG_ignore_perm) ? csb_ignore_perm : 0;
-
-		if (type & 1)
-			par_flags |= csb_pre_trigger;
-		else
-			par_flags |= csb_post_trigger;
-
-		try
+		for (unsigned attempt = 0; ; ++attempt)
 		{
-			Jrd::ContextPoolHolder context(tdbb, new_pool);
+			// Allocate statement memory pool
+			MemoryPool* new_pool = att->createPool();
 
-			AutoPtr<CompilerScratch> auto_csb(FB_NEW_POOL(*new_pool) CompilerScratch(*new_pool));
-			CompilerScratch* csb = auto_csb;
+			// Trigger request is not compiled yet. Lets do it now
+			USHORT par_flags = (USHORT) (flags & TRG_ignore_perm) ? csb_ignore_perm : 0;
 
-			csb->csb_g_flags |= par_flags;
-
-			if (engine.isEmpty())
-			{
-				TraceTrigCompile trace(tdbb, this);
-
-				if (debugInfo.hasData())
-				{
-					DBG_parse_debug_info((ULONG) debugInfo.getCount(), debugInfo.begin(),
-										 *csb->csb_dbg_info);
-				}
-
-				PAR_blr(tdbb, relation, blr.begin(), (ULONG) blr.getCount(), NULL, &csb, &statement,
-					(relation ? true : false), par_flags);
-
-				trace.finish(statement, ITracePlugin::RESULT_SUCCESS);
-			}
+			if (type & 1)
+				par_flags |= csb_pre_trigger;
 			else
+				par_flags |= csb_post_trigger;
+
+			try
 			{
-				dbb->dbb_extManager->makeTrigger(tdbb, csb, this, engine, entryPoint, extBody.c_str(),
-					(relation ?
-						(type & 1 ? IExternalTrigger::TYPE_BEFORE : IExternalTrigger::TYPE_AFTER) :
-						IExternalTrigger::TYPE_DATABASE));
+				Jrd::ContextPoolHolder context(tdbb, new_pool);
+
+				AutoPtr<CompilerScratch> auto_csb(FB_NEW_POOL(*new_pool) CompilerScratch(*new_pool));
+				CompilerScratch* csb = auto_csb;
+
+				csb->csb_g_flags |= par_flags;
+
+				if (engine.isEmpty())
+				{
+					TraceTrigCompile trace(tdbb, this);
+
+					if (debugInfo.hasData())
+					{
+						DBG_parse_debug_info((ULONG) debugInfo.getCount(), debugInfo.begin(),
+											 *csb->csb_dbg_info);
+					}
+
+					PAR_blr(tdbb, relation, blr.begin(), (ULONG) blr.getCount(), NULL, &csb, &statement,
+						(relation ? true : false), par_flags);
+
+					trace.finish(statement, ITracePlugin::RESULT_SUCCESS);
+				}
+				else
+				{
+					dbb->dbb_extManager->makeTrigger(tdbb, csb, this, engine, entryPoint, extBody.c_str(),
+						(relation ?
+							(type & 1 ? IExternalTrigger::TYPE_BEFORE : IExternalTrigger::TYPE_AFTER) :
+							IExternalTrigger::TYPE_DATABASE));
+				}
 			}
-		}
-		catch (const Exception&)
-		{
-			if (statement)
+			catch (const Exception&)
+			{
+				if (statement)
+				{
+					statement->release(tdbb);
+					statement = NULL;
+				}
+				else
+					att->deletePool(new_pool);
+
+				throw;
+			}
+
+			// An index was dropped or changed after the optimizer has read its definition
+			// and before the statement got the index existence lock: compile again
+			if (statement && attempt < Statement::MAX_INDEX_RETRIES && statement->isIndexChanged())
 			{
 				statement->release(tdbb);
 				statement = NULL;
+				continue;
 			}
-			else
-				att->deletePool(new_pool);
 
-			throw;
+			break;
 		}
 
 		statement->triggerName = name;
