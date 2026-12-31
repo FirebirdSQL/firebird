@@ -4008,7 +4008,8 @@ ISC_STATUS rem_port::execute_statement(P_OP op, P_SQLDATA* sqldata, PACKET* send
 	ITransaction* newTra = tra;
 
 	unsigned flags = statement->rsr_iface->getFlags(&status_vector);
-	check(&status_vector);
+	if (status_vector.getState() & IStatus::STATE_ERRORS)
+		return this->send_response(sendL, 0, 0, &status_vector, defer);
 
 	if (port_protocol >= PROTOCOL_STMT_TOUT)
 	{
@@ -5092,6 +5093,24 @@ private:
 	RemPortPtr m_port;
 };
 
+// Disconnect a broken port. Returns false if it's the only port of this server, i.e. server should exit.
+
+static bool disconnect_broken(rem_port* port, PACKET* sendL, PACKET* receive)
+{
+	const bool subPort = port->port_parent;
+
+	if (!subPort && !Worker::isShuttingDown() && !(port->port_flags & (PORT_rdb_shutdown | PORT_detached)) &&
+		((port->port_server_flags & (SRVR_server | SRVR_multi_client)) != SRVR_server))
+	{
+		gds__log("SERVER/process_packet: broken port, server exiting");
+	}
+
+	port->disconnect(sendL, receive);
+
+	return subPort;
+}
+
+
 // Declared in serve_proto.h
 
 static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_port** result)
@@ -5400,17 +5419,9 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 
 		if (port && port->port_state == rem_port::BROKEN)
 		{
-			if (!port->port_parent)
-			{
-				if (!Worker::isShuttingDown() && !(port->port_flags & (PORT_rdb_shutdown | PORT_detached)) &&
-					((port->port_server_flags & (SRVR_server | SRVR_multi_client)) != SRVR_server))
-				{
-					gds__log("SERVER/process_packet: broken port, server exiting");
-				}
-				port->disconnect(sendL, receive);
+			if (!disconnect_broken(port, sendL, receive))
 				return false;
-			}
-			port->disconnect(sendL, receive);
+
 			port = NULL;
 		}
 
@@ -5425,6 +5436,16 @@ static bool process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_p
 
 		// Send it to the user
 		port->send_response(sendL, 0, 0, &local_status, false);
+
+		// After a shutdown error send_response() marks the port as broken. Nobody reads from such port
+		// any more, so close it here too, else the client waits forever for a response to its next request.
+		if (port->port_state == rem_port::BROKEN && !(port->port_flags & PORT_disconnect))
+		{
+			if (!disconnect_broken(port, sendL, receive))
+				return false;
+
+			port = NULL;
+		}
 	}
 	catch (const Exception& ex)
 	{
