@@ -1,8 +1,137 @@
-﻿Serwer Baz Danych Firebird $MAJOR.$MINOR.$RELEASE
+﻿Serwer baz danych Firebird $MAJOR.$MINOR.$RELEASE
 ==================================================
 
 
-------------------------------------------------------
-Documentation for Firebird $MAJOR.$MINOR is not yet available.
--------------------------------------------------------
+Ten dokument jest przewodnikiem po instalacji pakietu
+Firebird $MAJOR.$MINOR na platformie Windows. Uwagi
+dotyczą samego pakietu instalacyjnego, a nie ogólnie
+Firebird $MAJOR.$MINOR. Są przeznaczone przede
+wszystkim dla użytkowników instalatora binarnego.
+
+Zakłada się, że czytelnik zna już serwer Firebird.
+Jeśli oceniasz Firebird $MAJOR.$MINOR przed migracją ze
+starszej wersji, zapoznaj się z dokumentacją Firebird
+$MAJOR.$MINOR, aby poznać zmiany między używaną wersją
+a $MAJOR.$MINOR.
+
+Rozstrzygająca jest angielska wersja tego dokumentu
+(installation_readme.txt).
+
+
+Spis treści
+-----------
+
+o Przed instalacją
+o Instalacja Guardiana
+o Ponowna instalacja Firebird $MAJOR.$MINOR
+o Znane problemy z instalacją
+o Odinstalowanie
+o Instalacja z pliku wsadowego
+
+
+Przed instalacją
+----------------
+
+Przed zainstalowaniem tego pakietu zaleca się
+ODINSTALOWAĆ wszystkie poprzednie wersje Firebird lub
+InterBase. Szczególnie ważne jest sprawdzenie, czy
+pliki fbclient.dll i gds32.dll zostały usunięte z
+katalogu <system32>. Więcej informacji w części
+Odinstalowanie.
+
+
+Instalacja Guardiana
+--------------------
+
+Planujemy wycofanie Guardiana. Nie działa on z Classic
+Server i instalator binarny nie proponuje go, gdy
+wybrano Classic. Przy SuperServer i SuperClassic jest
+dostępny, ale domyślnie niezaznaczony.
+
+
+Ponowna instalacja serwera Firebird
+-----------------------------------
+
+Instalator binarny stara się wykryć i zachować
+poprzednią instalację. Jeśli znajdzie plik
+firebird.conf lub security$MAJOR.fdb, nie zaproponuje
+ustawienia nazwy i hasła SYSDBA.
+
+
+Znane problemy z instalacją
+---------------------------
+
+o Instalatorem binarnym można zainstalować tylko
+  domyślną instancję Firebird $MAJOR.$MINOR. Dodatkowe,
+  nazwane instancje należy instalować ręcznie z
+  archiwum ZIP.
+
+o Instalator nie potrafi niezawodnie wykryć, czy działa
+  poprzednia wersja serwera Firebird Classic.
+
+o Program instsvc używa tej samej domyślnej nazwy
+  instancji dla instalacji 32- i 64-bitowych. Jest to
+  zamierzone, ponieważ nazwy usług tworzą jedną wspólną
+  przestrzeń.
+
+o Instaluj jako administrator: przy instalatorze
+  binarnym kliknij prawym przyciskiem myszy i wybierz
+  "Uruchom jako administrator". W przeciwnym razie
+  instalator może nie zdołać uruchomić usługi Firebird
+  na końcu instalacji.
+
+o Na starszych wersjach Windows (do Windows 8.1 i
+  Windows Server 2008) instalacja może się nie powieść,
+  jeśli nie zainstalowano najnowszych poprawek
+  zabezpieczeń. Dotyczy to też archiwów ZIP, ponieważ
+  przyczyną są zależności bibliotek uruchomieniowych
+  programów takich jak instclient i instsvc.
+
+  W razie tego problemu zapoznaj się z artykułem
+  KB2999226 w bazie wiedzy Microsoft, który opisuje
+  aktualizację systemu do najnowszych bibliotek
+  uruchomieniowych.
+
+
+Odinstalowanie
+--------------
+
+o Pakiet najlepiej usunąć dołączonym programem
+  deinstalacyjnym. Można go uruchomić z Panelu
+  sterowania albo bezpośrednio, plikiem unins000.exe z
+  katalogu instalacji.
+
+o Jeśli Firebird działa jako aplikacja (a nie jako
+  usługa), przed odinstalowaniem zaleca się ręcznie
+  zatrzymać serwer. Deinstalator nie potrafi zatrzymać
+  działającej aplikacji. Gdy serwer działa podczas
+  odinstalowania, kończy się ono z błędami, a
+  pozostałości trzeba usunąć ręcznie.
+
+o Po odinstalowaniu w katalogu instalacji zostaje sześć
+  plików:
+
+  - databases.conf
+  - firebird.conf
+  - fbtrace.conf
+  - replication.conf
+  - firebird.log
+  - security$MAJOR.fdb
+
+  Jest to zamierzone. Użytkownik mógł je zmieniać i
+  mogą być potrzebne przy ponownej instalacji. Jeśli
+  nie są już potrzebne, można je usunąć.
+
+o Deinstalator można uruchomić z parametrem /CLEAN.
+  Sprawdzi on licznik współużytkowania każdego z tych
+  plików i usunie je, jeśli to możliwe.
+
+
+Instalacja z pliku wsadowego
+----------------------------
+
+Program instalacyjny można uruchomić z pliku wsadowego.
+Pełny opis (po angielsku) zawiera dokument:
+
+    installation_scripted.txt
 

@@ -1397,7 +1397,7 @@ begin
       mutex_found := CheckForMutexes(mutexes);
 
       if mutex_found then
-        RunningServerVerString := 'Firebird v2.1 or later'
+        RunningServerVerString := ExpandConstant('{cm:RunningServerV21}')
   end;
 
   if RunningServerVerString <> '' then
