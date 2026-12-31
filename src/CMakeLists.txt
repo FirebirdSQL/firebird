@@ -149,7 +149,7 @@ add_custom_command(
         msg_fdb
     #
     COMMAND ${CMAKE_COMMAND} -E remove firebird.msg
-    COMMAND ${BUILD_MSG_CMD} -F ${CMAKE_CURRENT_BINARY_DIR}/firebird.msg 
+    COMMAND ${BUILD_MSG_CMD} -F ${CMAKE_CURRENT_BINARY_DIR}/firebird.msg
     COMMAND ${CMAKE_COMMAND} -E copy_if_different firebird.msg ${output_dir}/firebird.msg
 )
 # ???
@@ -178,7 +178,7 @@ set(boot_output_dir ${CMAKE_CURRENT_BINARY_DIR})
 add_custom_target(copy_boot_confs
     # need for generate msg.fdb
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}${OWNER_RROJECTS_TREE}/builds/install/misc/fbintl.conf  ${boot_output_dir}/intl/fbintl.conf
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:intl>                                                        ${boot_output_dir}/intl/    
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:intl>                                                        ${boot_output_dir}/intl/
     # need for generate employe2.fdb
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}${OWNER_RROJECTS_TREE}/builds/install/misc/fbintl.conf  ${output_dir}/intl/fbintl.conf
 )
@@ -265,6 +265,34 @@ add_custom_target(parse
 project_group(parse "Boot/Custom build steps")
 set_source_files_properties(dsql/parse.cpp include/gen/parse.h PROPERTIES GENERATED TRUE)
 
+
+set(jpath_parse_src
+    ${CMAKE_CURRENT_SOURCE_DIR}/jrd/json/path/JsonPathParser.y
+    ${CMAKE_CURRENT_SOURCE_DIR}/jrd/json/path/btyacc_json.ske
+)
+add_custom_command(
+    OUTPUT jpath_tab.h jpath_tab.c
+    DEPENDS
+        btyacc
+        ${jpath_parse_src}
+    COMMAND sed -n "/%type .*/p" ${CMAKE_CURRENT_SOURCE_DIR}/jrd/json/path/JsonPathParser.y > jtypes.y
+    COMMAND sed "s/%type .*//" ${CMAKE_CURRENT_SOURCE_DIR}/jrd/json/path/JsonPathParser.y > json_y.y
+    COMMAND btyacc -l -d -b jpath -S ${CMAKE_CURRENT_SOURCE_DIR}/jrd/json/path/btyacc_json.ske json_y.y
+
+    COMMAND sed -i "s/#define \\([A-Z].*\\)/#define TOK_\\1/g" jpath_tab.h
+    COMMAND sed -i "s/#define TOK_YY\\(.*\\)/#define YY\\1/g" jpath_tab.h
+
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different jpath_tab.h include/gen/jparse.h
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different jpath_tab.c dsql/JsonPathParser.cpp
+    COMMENT "Generating JsonPathParser.cpp, JsonPathParser.h"
+    VERBATIM
+)
+add_custom_target(parse_jpath
+    DEPENDS jpath_tab.h jpath_tab.c
+    SOURCES ${jpath_parse_src} jpath_tab.h jpath_tab.c
+)
+project_group(parse_jpath "Boot/Custom build steps")
+set_source_files_properties(dsql/JsonPathParser.cpp include/gen/jparse.h PROPERTIES GENERATED TRUE)
 
 ########################################
 # BUILD_STEP UpdateCloopInterfaces
@@ -364,12 +392,12 @@ add_library                 (burp ${burp_src} ${burp_stub_src} ${burp_generated_
 # LIBRARY common
 ########################################
 
-file(GLOB common_src 
-"common/*.cpp" 
-"common/classes/*.cpp" 
-"common/config/*.cpp" 
-"common/os/${OS_DIR}/*.cpp" 
-"common/os/${OS_DIR}/*.m" 
+file(GLOB common_src
+"common/*.cpp"
+"common/classes/*.cpp"
+"common/config/*.cpp"
+"common/os/${OS_DIR}/*.cpp"
+"common/os/${OS_DIR}/*.m"
 "common/sha2/*.cpp")
 
 file(GLOB_RECURSE common_include "common/*.h")
@@ -431,7 +459,7 @@ target_link_libraries       (boot_yvalve
     PUBLIC ${LIB_iconv}
     PUBLIC ${LIB_CoreFoundation}
     PUBLIC ${LIB_tommath}
-    PUBLIC ${LIB_tomcrypt} 
+    PUBLIC ${LIB_tomcrypt}
 )
 if (LINUX)
     add_dependencies            (boot_yvalve editline-static)
@@ -479,13 +507,18 @@ file(GLOB engine_src
     "jrd/recsrc/*.cpp"
     "jrd/replication/*.cpp"
     "jrd/trace/*.cpp"
+
     "jrd/Package.h"
     "jrd/os/${OS_DIR}/*.cpp"
     "jrd/sys-packages/*.cpp"
 
+    "jrd/json/*.cpp"
+    "jrd/json/classes/*.cpp"
+    "jrd/json/path/*.cpp"
+
     "yvalve/*.cpp"
     "yvalve/config/os/${OS_DIR}/*.c*"
-    
+
     "remote/os/${OS_DIR}/*.cpp"
     "remote/*.cpp"
     "remote/client/*.cpp"
@@ -499,7 +532,7 @@ set(engine_src ${engine_src}
     ${burp_engine_src}
     # parse
     ${GENERATED_DIR}/dsql/parse.cpp
-
+    ${GENERATED_DIR}/dsql/JsonPathParser.cpp
 
     auth/SecurityDatabase/LegacyClient.cpp
     auth/SecureRemotePassword/client/SrpClient.cpp
@@ -536,8 +569,8 @@ add_epp_suffix(engine_generated_src master)
 
 file(GLOB_RECURSE engine_include "dsql/*.h" "jrd/*.h" include/gen/iberror.h)
 
-add_library                 (engine_common ${engine_src} ${engine_include} ${parse_src})
-add_dependencies_cc         (engine_common parse UpdateCloopInterfaces)
+add_library                 (engine_common ${engine_src} ${engine_include} ${parse_src} ${jpath_parse_src})
+add_dependencies_cc         (engine_common parse parse_jpath UpdateCloopInterfaces)
 
 if (NOT CMAKE_CROSSCOMPILING)
 
@@ -617,7 +650,7 @@ set_exported_symbols        (udr_engine fbplugin)
 # SHARED LIBRARY srp
 ########################################
 
-set(srp_src 
+set(srp_src
     auth/SecureRemotePassword/manage/SrpManagement.cpp
 )
 
@@ -680,7 +713,7 @@ add_epp_suffix(gpre_generated_src boot)
 add_epp_suffix(gpre_generated_src master)
 
 file(GLOB gpre_src
-    ${yvalve_src}    
+    ${yvalve_src}
     remote/*.cpp
     remote/os/${OS_DIR}/xnet.cpp
 
@@ -795,7 +828,7 @@ target_link_libraries       (fbtracemgr common yvalve remote yvalve_common)
 # EXECUTABLE boot_gfix
 ########################################
 
-file(GLOB gfix_src     
+file(GLOB gfix_src
     alice/main/aliceMain.cpp
     remote/*.cpp
     remote/os/${OS_DIR}/xnet.cpp
@@ -827,7 +860,7 @@ target_link_libraries       (gfix alice common yvalve yvalve_common remote)
 
 file(GLOB gbak_include "burp/*.h" "burp/engine/*.h")
 
-file(GLOB gbak_src     
+file(GLOB gbak_src
     remote/*.cpp
     remote/os/${OS_DIR}/xnet.cpp
     auth/SecureRemotePassword/srp.cpp
@@ -864,7 +897,7 @@ target_link_libraries       (gsplit burp common yvalve  yvalve_common remote)
 # EXECUTABLE boot_isql
 ########################################
 
-file(GLOB isql_src "isql/*.cpp" "isql/*.h" 
+file(GLOB isql_src "isql/*.cpp" "isql/*.h"
    "yvalve/*.cpp"
    "yvalve/config/os/${OS_DIR}/*.c*"
    "remote/os/${OS_DIR}/*.cpp"
@@ -903,7 +936,7 @@ if (WIN32)
     set(ICU_DATA_DIR    "${CMAKE_CURRENT_SOURCE_DIR}/../extern/icu")
 
     if (EXISTS "${ICU_DATA_DIR}/icudt${ICU_VERSION}l.dat")
-    
+
         add_custom_command(
             TARGET boot_isql
             POST_BUILD
@@ -1001,7 +1034,7 @@ add_custom_target(copy_files
     # examples
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}${OWNER_RROJECTS_TREE}/examples/api ${output_dir}/examples/api
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}${OWNER_RROJECTS_TREE}/examples/dbcrypt ${output_dir}/examples/dbcrypt
-    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}${OWNER_RROJECTS_TREE}/examples/dbcrypt ${output_dir}/examples/extauth    
+    COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}${OWNER_RROJECTS_TREE}/examples/dbcrypt ${output_dir}/examples/extauth
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}${OWNER_RROJECTS_TREE}/examples/empbuild/employe2.sql ${output_dir}/examples/empbuild/employe2.sql
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${NATIVE_BUILD_DIR}/examples/employe2.fdb ${output_dir}/examples/empbuild/employee.fdb
     COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}${OWNER_RROJECTS_TREE}/examples/include ${output_dir}/examples/include
@@ -1015,16 +1048,16 @@ add_custom_target(copy_files
     # headers
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/include/ibase.h          ${output_dir}/include/ibase.h
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/include/iberror.h        ${output_dir}/include/iberror.h
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/misc/pascal/ib_util.pas  ${output_dir}/include/ib_util.pas    
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/include/gen/Firebird.pas ${output_dir}/include/firebird/Firebird.pas    
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/misc/pascal/ib_util.pas  ${output_dir}/include/ib_util.pas
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/include/gen/Firebird.pas ${output_dir}/include/firebird/Firebird.pas
     COMMAND ${CMAKE_COMMAND} -E copy_directory    ${CMAKE_CURRENT_SOURCE_DIR}/include/firebird        ${output_dir}/include/firebird
     # misc
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/misc/intl.sql  ${output_dir}/misc/intl.sql    
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/misc/intl.sql  ${output_dir}/misc/intl.sql
     COMMAND ${CMAKE_COMMAND} -E copy_directory    ${CMAKE_CURRENT_SOURCE_DIR}/misc/upgrade/v3.0    ${output_dir}/misc/upgrade/v3.0
     COMMAND ${CMAKE_COMMAND} -E copy_directory    ${CMAKE_CURRENT_SOURCE_DIR}/misc/upgrade/v4.0    ${output_dir}/misc/upgrade/v4.0
     # tzdata
 )
-add_dependencies_cc     (copy_files databases employee_db) 
+add_dependencies_cc     (copy_files databases employee_db)
 project_group(copy_files "Custom build steps")
 
 # # headers
@@ -1123,7 +1156,7 @@ endif()
 ################################################################################
 #  common test
 ################################################################################
-file(GLOB common_test_src     
+file(GLOB common_test_src
     common/tests/*.h
     common/tests/*.cpp
     common/classes/tests/*.h
@@ -1131,8 +1164,8 @@ file(GLOB common_test_src
     common/ipc/tests/*.h
     common/ipc/tests/*.cpp
 )
-set(common_test_src 
-    ${common_test_src} 
+set(common_test_src
+    ${common_test_src}
     yvalve/gds.cpp
     )
 add_executable             (common_test ${common_test_src})
@@ -1142,10 +1175,10 @@ project_group              (common_test Tests)
 ################################################################################
 #  Engine test
 ################################################################################
-file(GLOB Engine_test_src 
-    jrd/tests/*.cpp 
-    jrd/tests/*.h 
-    lock/tests/*.cpp 
+file(GLOB Engine_test_src
+    jrd/tests/*.cpp
+    jrd/tests/*.h
+    lock/tests/*.cpp
     lock/tests/*.h
     )
 
@@ -1158,14 +1191,14 @@ project_group              (libEngine14_test Tests)
 ################################################################################
 # isql test
 ################################################################################
-file(GLOB isql_test_src 
-    isql/tests/*.h 
+file(GLOB isql_test_src
+    isql/tests/*.h
     isql/tests/*.cpp
     )
-set(isql_test_src 
-    ${isql_test_src} 
-    ${isql_src} 
-    ${isql_generated_src_boot} 
+set(isql_test_src
+    ${isql_test_src}
+    ${isql_src}
+    ${isql_generated_src_boot}
     )
 list(REMOVE_ITEM isql_test_src "${CMAKE_CURRENT_SOURCE_DIR}/isql/main.cpp")
 
@@ -1186,7 +1219,7 @@ add_custom_target(run_tests
 )
 project_group        (run_tests  Tests)
 add_dependencies     (run_tests common_test libEngine14_test isql_test)
-add_dependencies     (run_tests copy_files) 
+add_dependencies     (run_tests copy_files)
 
 
 ################################################################################
@@ -1202,6 +1235,6 @@ add_custom_target(make_distribytive
     COMMAND ${CMAKE_COMMAND} -E tar "cf" "${CMAKE_BINARY_DIR}/../distr/${PROJECT_NAME}-${PROJECT_VERSION_SNAPSHOT}-${platform_ID}.zip" --format=zip -- . WORKING_DIRECTORY "${output_dir}"
 )
 project_group        (make_distribytive distribytive)
-add_dependencies     (make_distribytive copy_files) 
+add_dependencies     (make_distribytive copy_files)
 
 
