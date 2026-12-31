@@ -214,6 +214,14 @@ bool TDR_attach_database(ISC_STATUS* status_vector, tdr* trans, const TEXT* path
 			dpb.insertString(tdgbl->uSvc->isService() ? isc_dpb_password_enc : isc_dpb_password,
 							tdgbl->ALICE_data.ua_password, fb_strlen(tdgbl->ALICE_data.ua_password));
 		}
+
+#ifdef TRUSTED_AUTH
+		if (tdgbl->ALICE_data.ua_trusted)
+		{
+			if (!dpb.find(isc_dpb_trusted_auth))
+				dpb.insertTag(isc_dpb_trusted_auth);
+		}
+#endif
 	}
 
 	if (tdgbl->ALICE_data.ua_role) {
