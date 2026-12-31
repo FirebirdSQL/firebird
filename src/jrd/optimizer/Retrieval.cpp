@@ -1232,18 +1232,12 @@ void Retrieval::getInversionCandidates(InversionCandidateList& inversions,
 // wrapped in IIF, not as a plain concatenation.
 //
 
-ValueExprNode* Retrieval::findDbKey(ValueExprNode* dbkey, SLONG* position) const
+ValueExprNode* Retrieval::findDbKey(ValueExprNode* dbkey) const
 {
 	const auto keyNode = nodeAs<RecordKeyNode>(dbkey);
 
-	if (keyNode && keyNode->blrOp == blr_dbkey)
-	{
-		if (keyNode->recStream == stream)
-			return dbkey;
-
-		++*position;
-		return nullptr;
-	}
+	if (keyNode && keyNode->blrOp == blr_dbkey && keyNode->recStream == stream)
+		return dbkey;
 
 	return nullptr;
 }
@@ -2159,32 +2153,29 @@ InversionCandidate* Retrieval::matchDbKey(BoolExprNode* boolean) const
 	// Find the side of the equality that is potentially a dbkey.
 	// If neither, make the obvious deduction.
 
-	SLONG n = 0;
 	int dbkeyArg = 1;
 	ValueExprNode* dbkey = nullptr;
 
 	if (cmpNode)
 	{
-		dbkey = findDbKey(cmpNode->arg1, &n);
+		dbkey = findDbKey(cmpNode->arg1);
 
 		if (!dbkey)
 		{
-			n = 0;
 			dbkeyArg = 2;
-			dbkey = findDbKey(cmpNode->arg2, &n);
+			dbkey = findDbKey(cmpNode->arg2);
 		}
 
 		if (!dbkey && (cmpNode->blrOp == blr_between))
 		{
-			n = 0;
 			dbkeyArg = 3;
-			dbkey = findDbKey(cmpNode->arg3, &n);
+			dbkey = findDbKey(cmpNode->arg3);
 		}
 	}
 	else
 	{
 		fb_assert(listNode);
-		dbkey = findDbKey(listNode->arg, &n);
+		dbkey = findDbKey(listNode->arg);
 	}
 
 	if (!dbkey)
@@ -2290,7 +2281,7 @@ InversionCandidate* Retrieval::matchDbKey(BoolExprNode* boolean) const
 
 			for (auto value : list->items)
 			{
-				const auto inversion = FB_NEW_POOL(getPool()) InversionNode(value, n);
+				const auto inversion = FB_NEW_POOL(getPool()) InversionNode(value);
 				inversion->impure = csb->allocImpure<impure_inversion>();
 				listInversion = composeInversion(listInversion, inversion, InversionNode::TYPE_OR);
 			}
@@ -2301,13 +2292,12 @@ InversionCandidate* Retrieval::matchDbKey(BoolExprNode* boolean) const
 		{
 			fb_assert(lower == upper);
 
-			const auto inversion = FB_NEW_POOL(getPool()) InversionNode(lower, n);
+			const auto inversion = FB_NEW_POOL(getPool()) InversionNode(lower);
 			inversion->impure = csb->allocImpure<impure_inversion>();
 			invCandidate->inversion = inversion;
 		}
 		else
 		{
-			fb_assert(n == 0);
 			fb_assert(lower || upper);
 
 			const auto dbkeyRange = FB_NEW_POOL(getPool()) DbKeyRangeNode(lower, upper);

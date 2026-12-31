@@ -798,7 +798,7 @@ protected:
 	InversionCandidate* matchDbKey(BoolExprNode* boolean) const;
 	InversionCandidate* matchOnIndexes(IndexScratchList& indexScratches,
 		BoolExprNode* boolean, unsigned scope) const;
-	ValueExprNode* findDbKey(ValueExprNode* dbkey, SLONG* position) const;
+	ValueExprNode* findDbKey(ValueExprNode* dbkey) const;
 	bool validateStarts(IndexScratch* indexScratch, ComparativeBoolNode* cmpNode,
 		unsigned segment) const;
 
