@@ -199,8 +199,10 @@ bool TDR_attach_database(ISC_STATUS* status_vector, tdr* trans, const TEXT* path
 
 	if (authBlockSize)
 	{
+		// Only services have an authentication block, and then there is no user name/password to pass.
 		// The pathname comes from the transaction description, i.e. from data stored in the database.
-		// The authentication block is valid only in this server, never pass it with a remote pathname.
+		// The block is valid only in this server, never pass it with a remote pathname. Such attachment
+		// fails anyway, as services use only the embedded provider.
 		if (!ISC_check_if_remote(pathname, true))
 			dpb.insertBytes(isc_dpb_auth_block, authBlock, authBlockSize);
 	}
