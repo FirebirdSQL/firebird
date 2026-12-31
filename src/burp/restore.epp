@@ -14481,9 +14481,9 @@ void WriteRelationMeta::buildNonFastPathMode(BurpGlobals* tdgbl)
 
 IBatch* WriteRelationMeta::createBatch(BurpGlobals* tdgbl, IAttachment* att)
 {
-	// Create batch
-	m_batchStep = 1000;
+	constexpr unsigned MAX_BATCH_STEP = 1000;
 
+	// Create batch
 	MutexLockGuard guard(m_mutex, FB_FUNCTION);
 	if (m_batchOk)
 		guard.release();
@@ -14493,7 +14493,7 @@ IBatch* WriteRelationMeta::createBatch(BurpGlobals* tdgbl, IAttachment* att)
 
 	pb->insertInt(&tdgbl->throwStatus, IBatch::TAG_MULTIERROR, 1);
 	pb->insertInt(&tdgbl->throwStatus, IBatch::TAG_BLOB_POLICY, IBatch::BLOB_ID_ENGINE);
-	pb->insertInt(&tdgbl->throwStatus, IBatch::TAG_DETAILED_ERRORS, m_batchStep);
+	pb->insertInt(&tdgbl->throwStatus, IBatch::TAG_DETAILED_ERRORS, MAX_BATCH_STEP);
 	pb->insertInt(&tdgbl->throwStatus, IBatch::TAG_BUFFER_BYTES_SIZE, 0);
 
 	IBatch* batch = att->createBatch(fbStatus, gds_trans,
@@ -14509,7 +14509,7 @@ IBatch* WriteRelationMeta::createBatch(BurpGlobals* tdgbl, IAttachment* att)
 	else if (!m_batchOk)
 	{
 		// determine batch parameters
-		m_batchInlineBlobLimit = 0;
+		ULONG blAlign = 0, blHdr = 0, bufSize = 0;
 
 		constexpr UCHAR items[] = {
 			IBatch::INF_BUFFER_BYTES_SIZE,
@@ -14521,15 +14521,19 @@ IBatch* WriteRelationMeta::createBatch(BurpGlobals* tdgbl, IAttachment* att)
 		batch->getInfo(fbStatus, sizeof items, items, sizeof infoBuf, infoBuf);
 		if (fbStatus->hasData())
 		{
-			if (fbStatus->getErrors()[1] == isc_interface_version_too_old)	// v4.0.0
-				m_batchInlineBlobLimit = 255 * 1024;		// 1Kb reserve should be always enough
+			if (fbStatus->getErrors()[1] == isc_interface_version_too_old)
+			{
+				// v4.0.0 can not report these values. Its blob alignment and header size are fixed.
+				// It does not limit the buffer when zero size is requested, so use the hard limit of later versions.
+				bufSize = 256 * 1024 * 1024;
+				blAlign = 4;
+				blHdr = 16;
+			}
 			else
 				BURP_error_redirect(fbStatus, 405);
 		}
-
-		if (!m_batchInlineBlobLimit)
+		else
 		{
-			ULONG blAlign = 0, blHdr = 0, bufSize = 0;
 			ClumpletReader rdr(ClumpletReader::InfoResponse, infoBuf, sizeof infoBuf);
 			for (rdr.rewind(); !rdr.isEof(); rdr.moveNext())
 			{
@@ -14549,24 +14553,31 @@ IBatch* WriteRelationMeta::createBatch(BurpGlobals* tdgbl, IAttachment* att)
 
 			if (!(bufSize && blAlign && blHdr))
 				BURP_error(405, true);
-
-			// correct batchStep if necessary
-			unsigned msgSize = m_batchMeta->getAlignedLength(&tdgbl->throwStatus);
-			if (msgSize * m_batchStep > bufSize)
-			{
-				m_batchStep = bufSize / msgSize;
-				m_blobCount++;		// looks like we are under low ram conditions on server...
-									// make batch step even smaller if we have some blobs
-			}
-			if (m_blobCount)
-				m_batchStep /= m_blobCount;
-
-			// determine maximum blob size for inline transfer
-			m_batchInlineBlobLimit = bufSize / m_batchStep;
-			// take into an account:  blob alignment   header size
-			m_batchInlineBlobLimit -= ((blAlign - 1) + blHdr);
 		}
-		fb_assert(m_batchInlineBlobLimit);
+
+		unsigned step = MAX_BATCH_STEP;
+		unsigned stepDivisor = m_blobCount;
+
+		// correct batch step if necessary
+		const unsigned msgSize = m_batchMeta->getAlignedLength(&tdgbl->throwStatus);
+		if (msgSize * step > bufSize)
+		{
+			step = bufSize / msgSize;
+			stepDivisor++;		// looks like we are under low ram conditions on server...
+								// make batch step even smaller if we have some blobs
+		}
+		if (stepDivisor)
+			step /= stepDivisor;
+
+		m_batchStep = MAX(step, 1);
+
+		// determine maximum blob size for inline transfer:
+		// all blobs of all records in a batch should fit into the buffer
+		m_batchInlineBlobLimit = bufSize / m_batchStep / MAX(m_blobCount, 1);
+		// take into an account:  blob alignment   header size
+		const ULONG blobOverhead = (blAlign - 1) + blHdr;
+		// zero limit means that no blob is transferred inline
+		m_batchInlineBlobLimit -= MIN(m_batchInlineBlobLimit, blobOverhead);
 
 		m_batchOk = true;
 	}
@@ -14589,6 +14600,8 @@ IBatch* WriteRelationMeta::createBatch(BurpGlobals* tdgbl, IAttachment* att)
 
 bool WriteRelationMeta::prepareBatch(BurpGlobals* tdgbl)
 {
+	m_blobCount = 0;	// this object is reused for all tables
+
 	// Number of fields in a message
 
 	unsigned count = 0;
