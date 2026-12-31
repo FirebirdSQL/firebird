@@ -135,9 +135,9 @@ void Int128::toString(int scale, unsigned length, char* to) const
 void Int128::toString(int scale, string& to) const
 {
 	to.erase();
-	absl::int128 vv = v;
+	absl::uint128 vv = v;
 
-	bool sgn = (vv < 0);
+	const bool sgn = (v < 0);
 	if (sgn)
 		vv = -vv;
 
