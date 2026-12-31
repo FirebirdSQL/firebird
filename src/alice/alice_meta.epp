@@ -58,7 +58,7 @@ typedef Firebird::HalfStaticArray<TEXT, 1024> TextBuffer;
 static bool get_item(const TEXT**, const TEXT*, const TEXT**, FB_SIZE_T*);
 static bool get_string(const TEXT**, const TEXT*, Firebird::string&);
 static USHORT get_capabilities(ISC_STATUS*);
-static tdr* get_description(ISC_QUAD*);
+static bool get_description(ISC_QUAD*, tdr**);
 static void parse_fullpath(tdr*);
 static bool snarf_blob(ISC_QUAD*, TextBuffer&);
 
@@ -181,6 +181,7 @@ tdr* MET_get_transaction(ISC_STATUS* user_status, isc_db_handle handle, TraNumbe
 	END_ERROR;
 
 	const USHORT capabilities = get_capabilities(user_status);
+	bool valid = true;
 
 	if (capabilities & CAP_transactions)
 	{
@@ -188,7 +189,7 @@ tdr* MET_get_transaction(ISC_STATUS* user_status, isc_db_handle handle, TraNumbe
 		TRA IN RDB$TRANSACTIONS WITH
 			TRA.RDB$TRANSACTION_ID = id AND
 			TRA.RDB$TRANSACTION_DESCRIPTION NOT MISSING
-			trans = get_description(&TRA.RDB$TRANSACTION_DESCRIPTION);
+			valid = get_description(&TRA.RDB$TRANSACTION_DESCRIPTION, &trans);
 		END_FOR
 		ON_ERROR
 			return_error(user_status);
@@ -204,6 +205,11 @@ tdr* MET_get_transaction(ISC_STATUS* user_status, isc_db_handle handle, TraNumbe
 	ON_ERROR
 		return_error(user_status);
 	END_ERROR;
+
+	// Without its description, the transaction would be taken as a single database one, and
+	// then committed or rolled back only here. The error is already reported, so just stop.
+	if (!valid)
+		ALICE_exit(FINI_ERROR, tdgbl);
 
 	if (trans)
 		trans->tdr_db_caps = capabilities;
@@ -324,24 +330,27 @@ static USHORT get_capabilities(ISC_STATUS* user_status)
  *		Get the description of a transaction in
  *		limbo, including all associated transactions
  *		in other databases.
+ *		Report the error and return false if it cannot be read or is not valid.
  */
 
-static tdr* get_description(ISC_QUAD* blob_id)
+static bool get_description(ISC_QUAD* blob_id, tdr** description)
 {
 	AliceGlobals* tdgbl = AliceGlobals::getSpecific();
 	TextBuffer buffer;
 
+	*description = NULL;
+
 	if (UserBlob::blobIsNull(*blob_id))
-		return NULL;
+		return true;
 
 	if (!snarf_blob(blob_id, buffer))
 	{
 		ALICE_print_status(true, gds_status);
-		return NULL;
+		return false;
 	}
 
 	if (buffer.getCount() < 2)
-		return NULL;
+		return true;
 
 	tdr* trans = NULL;
 	Firebird::string host_site;
@@ -406,11 +415,12 @@ static tdr* get_description(ISC_QUAD* blob_id)
 			ALICE_print(108);
 			// msg 108: Transaction description item unknown.
 
-			return NULL;
+			return false;
 		}
 	}
 
-	return trans;
+	*description = trans;
+	return true;
 }
 
 
