@@ -30,6 +30,7 @@
 #include "../jrd/MetaName.h"
 #include "../common/classes/stack.h"
 #include "../common/classes/alloc.h"
+#include "../common/StatusArg.h"
 #include <initializer_list>
 #include <optional>
 #include <variant>
@@ -306,6 +307,9 @@ public:
 
 	DeclareSubProcNode* getSubProcedure(const MetaName& name);
 	void putSubProcedure(DeclareSubProcNode* subProc, bool replace = false);
+
+	void checkPsqlDefaultValue(ValueExprNode* value, const TypeClause* type,
+		const Firebird::Arg::StatusVector& error);
 
 private:
 	SelectExprNode* pass1RecursiveCte(SelectExprNode* input);

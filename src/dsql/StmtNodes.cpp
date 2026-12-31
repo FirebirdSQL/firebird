@@ -2922,7 +2922,19 @@ DeclareSubFuncNode* DeclareSubFuncNode::dsqlPass(DsqlCompilerScratch* dsqlScratc
 		(dsqlScratch->flags & DsqlCompilerScratch::FLAG_DDL);
 
 	if (!aggregate)
+	{
 		dsqlBlock = dsqlBlock->dsqlPass(blockScratch);
+
+		for (auto& param : dsqlBlock->parameters)
+		{
+			if (param->defaultClause)
+			{
+				blockScratch->checkPsqlDefaultValue(param->defaultClause->value, param->type,
+					Arg::Gds(isc_dyn_invalid_param_default_value) <<
+						param->name.toQuotedString() << name.toQuotedString());
+			}
+		}
+	}
 	else
 	{
 		blockScratch->compileAggregateFunction(
@@ -3270,6 +3282,16 @@ DeclareSubProcNode* DeclareSubProcNode::dsqlPass(DsqlCompilerScratch* dsqlScratc
 		(dsqlScratch->flags & DsqlCompilerScratch::FLAG_DDL);
 
 	dsqlBlock = dsqlBlock->dsqlPass(blockScratch);
+
+	for (auto& param : dsqlBlock->parameters)
+	{
+		if (param->defaultClause)
+		{
+			blockScratch->checkPsqlDefaultValue(param->defaultClause->value, param->type,
+				Arg::Gds(isc_dyn_invalid_param_default_value) <<
+					param->name.toQuotedString() << name.toQuotedString());
+		}
+	}
 
 	return this;
 }
