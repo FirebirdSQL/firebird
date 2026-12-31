@@ -593,6 +593,7 @@ static void		get_peer_info(rem_port*);
 
 static void		inet_gen_error(bool, rem_port*, const Arg::StatusVector& v);
 static void		inet_error(bool, rem_port*, const TEXT*, ISC_STATUS, int);
+static bool		flush(rem_port*);
 static bool		inet_read(RemoteXdr*);
 static rem_port*		inet_try_connect(	PACKET*,
 									Rdb*,
@@ -1780,6 +1781,7 @@ static rem_port* alloc_port(rem_port* const parent, const USHORT flags)
 	port->port_select_multi = select_multi;
 	port->port_send_packet = send_full;
 	port->port_send_partial = send_partial;
+	port->port_flush = flush;
 	port->port_connect = aux_connect;
 	port->port_abort_aux_connection = abort_aux_connection;
 	port->port_request = aux_request;
@@ -2953,6 +2955,23 @@ static int send_partial( rem_port* port, PACKET * packet)
 #endif
 
 	return xdr_protocol(port->port_send, packet);
+}
+
+
+static bool flush(rem_port* port)
+{
+/**************************************
+ *
+ *	f l u s h
+ *
+ **************************************
+ *
+ * Functional description
+ *	Send data left in the output buffer by send_partial.
+ *
+ **************************************/
+
+	return REMOTE_deflate(port->port_send, inet_write, packet_send, true);
 }
 
 

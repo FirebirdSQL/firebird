@@ -64,6 +64,7 @@ static void disconnect(rem_port*);
 static void force_close(rem_port*);
 static int cleanup_ports(const int, const int, void* arg);
 
+static bool flush(rem_port*);
 static rem_port* receive(rem_port*, PACKET*);
 static int send_full(rem_port*, PACKET*);
 static int send_partial(rem_port*, PACKET*);
@@ -701,6 +702,7 @@ static rem_port* alloc_port(rem_port* parent,
 	port->port_receive_packet = receive;
 	port->port_send_packet = send_full;
 	port->port_send_partial = send_partial;
+	port->port_flush = flush;
 	port->port_connect = aux_connect;
 	port->port_request = aux_request;
 	port->port_buff_size = send_length;
@@ -1652,6 +1654,33 @@ static int send_partial( rem_port* port, PACKET* packet)
  **************************************/
 
 	return xdr_protocol(port->port_send, packet);
+}
+
+
+static bool flush(rem_port* port)
+{
+/**************************************
+ *
+ *	f l u s h
+ *
+ **************************************
+ *
+ * Functional description
+ *	Send data left in the output buffer by send_partial.
+ *
+ **************************************/
+
+	RemoteXdr* const xdrs = port->port_send;
+
+	// xnet_write() signals another side even if there is nothing to read
+	if (xdrs->x_private == xdrs->x_base)
+		return true;
+
+	if (xnet_write(xdrs))
+		return true;
+
+	xnet_error(port, isc_net_write_err, ERRNO);
+	return false;
 }
 
 void XnetClientEndPoint::server_shutdown(rem_port* port)

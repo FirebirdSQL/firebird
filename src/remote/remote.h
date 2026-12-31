@@ -1319,6 +1319,7 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	rem_port*		(*port_receive_packet)(rem_port*, PACKET*);
 	XDR_INT			(*port_send_packet)(rem_port*, PACKET*);
 	XDR_INT			(*port_send_partial)(rem_port*, PACKET*);
+	bool			(*port_flush)(rem_port*);				// Send what send_partial() left in the buffer
 	t_port_connect	port_connect;		// Establish secondary connection
 	rem_port*		(*port_request)(rem_port*, PACKET*);	// Request to establish secondary connection
 	bool			(*port_select_multi)(rem_port*, UCHAR*, SSHORT, SSHORT*, RemPortPtr&);	// get packet from active port
@@ -1384,6 +1385,7 @@ struct rem_port : public Firebird::GlobalStorage, public Firebird::RefCounted
 	Firebird::AtomicCounter	port_requests_queued;	// requests currently queued
 	xcc*			port_xcc;				// interprocess structure
 	PacketQueue*	port_deferred_packets;	// queue of deferred packets
+	bool			port_flush_pending;		// output buffer holds a response the client waits for
 	OBJCT			port_last_object_id;	// cached last id
 	Firebird::ObjectsArray< Firebird::Array<char> > port_queue;
 	FB_SIZE_T		port_qoffset;			// current packet in the queue
@@ -1516,7 +1518,7 @@ public:
 		port_write_sync(FB_NEW_POOL(getPool()) Firebird::RefMutex()),
 		port_cancel_sync(FB_NEW_POOL(getPool()) Firebird::RefMutex()),
 		port_accept(0), port_disconnect(0), port_force_close(0), port_receive_packet(0), port_send_packet(0),
-		port_send_partial(0), port_connect(0), port_request(0), port_select_multi(0),
+		port_send_partial(0), port_flush(0), port_connect(0), port_request(0), port_select_multi(0),
 		port_type(t), port_state(PENDING), port_clients(0), port_next(0),
 		port_parent(0), port_async(0), port_async_receive(0),
 		port_server(0), port_server_flags(0), port_protocol(0), port_buff_size((USHORT)(rpt / 2)),
@@ -1536,7 +1538,8 @@ public:
 		port_user_name(getPool()), port_peer_name(getPool()),
 		port_protocol_id(getPool()), port_address(getPool()),
 		port_rpr(0), port_statement(0), port_receive_rmtque(0),
-		port_requests_queued(0), port_xcc(0), port_deferred_packets(0), port_last_object_id(0),
+		port_requests_queued(0), port_xcc(0), port_deferred_packets(0),
+		port_flush_pending(false), port_last_object_id(0),
 		port_queue(getPool()), port_qoffset(0),
 		port_srv_auth(NULL), port_srv_auth_block(NULL), port_crypt_keys(getPool()),
 		port_crypt_complete(false), port_dual_wire(false), port_wirecrypt_version(WIRECRYPT_VERSION1),
@@ -1666,6 +1669,7 @@ public:
 	rem_port*	receive(PACKET* pckt);
 	XDR_INT	send(PACKET* pckt);
 	XDR_INT	send_partial(PACKET* pckt);
+	bool	flush();
 	rem_port*	connect(PACKET* pckt);
 	rem_port*	request(PACKET* pckt);
 	bool		select_multi(UCHAR* buffer, SSHORT bufsize, SSHORT* length, RemPortPtr& port);
