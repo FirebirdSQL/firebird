@@ -54,6 +54,7 @@ using MsgFormat::SafeArg;
 
 constexpr SINT64 NO_RESPONSE = ~SINT64(0);
 
+static bool all_prepared(const tdr*);
 static SINT64 ask();
 static void print_description(const tdr*);
 static void reattach_database(tdr*);
@@ -393,6 +394,7 @@ void TDR_list_limbo(FB_API_HANDLE handle, const TEXT* name, const SINT64 switche
 bool TDR_reconnect_multiple(FB_API_HANDLE handle, TraNumber id, const TEXT* name, SINT64 switches)
 {
 	ISC_STATUS_ARRAY status_vector;
+	AliceGlobals* tdgbl = AliceGlobals::getSpecific();
 
 	// get the state of all the associated transactions
 
@@ -414,8 +416,14 @@ bool TDR_reconnect_multiple(FB_API_HANDLE handle, TraNumber id, const TEXT* name
 
 	if (!advice)
 	{
-		print_description(trans);
-		switches = ask();
+		// When all the subtransactions are prepared, both commit and rollback preserve two-phase commit.
+		// A service cannot ask for confirmation, so in this case do what was explicitly requested.
+
+		if (!tdgbl->uSvc->isService() || !(switches & (sw_commit | sw_rollback)) || !all_prepared(trans))
+		{
+			print_description(trans);
+			switches = ask();
+		}
 	}
 	else
 	{
@@ -512,6 +520,25 @@ bool TDR_reconnect_multiple(FB_API_HANDLE handle, TraNumber id, const TEXT* name
 	}
 
 	return error;
+}
+
+
+
+//____________________________________________________________
+//
+//		Check if all the subtransactions of a
+//		multidatabase transaction are in limbo.
+//
+
+static bool all_prepared(const tdr* trans)
+{
+	for (const tdr* ptr = trans; ptr; ptr = ptr->tdr_next)
+	{
+		if (ptr->tdr_state != TRA_limbo)
+			return false;
+	}
+
+	return true;
 }
 
 
