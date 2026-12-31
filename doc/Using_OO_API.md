@@ -759,7 +759,7 @@ size of stream portions passed to addBlobStream() which should be a multiple of 
 i.e. one will always find next blob in the stream in blob-size bytes after the header (taking into account the
 alignment). BPB (if present, i.e. if BPB size is not zero) is placed right after the header. After BPB blob data goes,
 it’s format depends upon blob type – stream or segmented. In case of stream blob it’s a plain sequence of bytes having
-size blob-size – BPB-size. With segmented blob things are a bit more compicated: blob data is a set of segments where
+size blob-size – BPB-size. With segmented blob things are a bit more complicated: blob data is a set of segments where
 each segment has the following format – 2-bytes size of segment (this should be aligned at IBatch::BLOB_SEGHDR_ALIGN
 boundary) followed by stored in this 2 bytes number of bytes.
 
@@ -847,7 +847,7 @@ svc->start(&status, spb2->getBufferLength(&status), spb2->getBuffer(&status));
 ```
 
 Many started services (including mentioned here gstat) return text information during execution. To display it one
-should query started service anout that information line by line. This is done by calling query() method of
+should query started service about that information line by line. This is done by calling query() method of
 [IService](#Service) interface with appropriate send and receive blocks of parameters. Send block may contain various
 helper information (like timeout when querying service) or information to be passed to stdin of service utility or may
 be empty in the simplest case. Receive block must contain list of tags you want to receive from service. For most of
@@ -1182,7 +1182,7 @@ execution.
   unsigned char* bpb) – adds single blob having length bytes from inBuffer to the batch, blob identifier is located at
   blobId address. If blob should be created with non-default parameters BPB may be passed (format matches one used in
   [Attachment](#Attachment)::createBlob).Total size of inline blobs that can be added to the batch (including optional
-  BPBs, blob headers, segment sizes and taking into an accoount alignment) is limited by TAG_BUFFER_BYTES_SIZE
+  BPBs, blob headers, segment sizes and taking into account alignment) is limited by TAG_BUFFER_BYTES_SIZE
   [parameter](#Batch_PB) of batch creation (affects all blob-oriented methods except registerBlob()).
 - void appendBlobData(StatusType* status, unsigned length, const void* inBuffer) – extend last added blob: append length
   bytes taken from inBuffer address to it.

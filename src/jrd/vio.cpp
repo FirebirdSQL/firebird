@@ -755,7 +755,7 @@ inline void waitGCActive(thread_db* tdbb, const record_param* rpb)
 	SSHORT wait = LCK_WAIT;
 
 	jrd_tra* transaction = tdbb->getTransaction();
-	if (transaction->tra_number == rpb->rpb_transaction_nr)
+	if (transaction && transaction->tra_number == rpb->rpb_transaction_nr)
 	{
 		// There is no sense to wait for self
 		wait = LCK_NO_WAIT;
@@ -871,39 +871,49 @@ void VIO_backout(thread_db* tdbb, record_param* rpb, const jrd_tra* transaction)
 	// will need it eventually to clean up blobs and indices. If the record
 	// has changed in between, stop now before things get worse.
 
-	record_param temp = *rpb;
-	if (!DPM_get(tdbb, &temp, LCK_read))
-		return;
+	record_param temp;
+	AutoLock gcLockGuard(tdbb);
+
+	while (true)
+	{
+		temp = *rpb;
+		if (!DPM_get(tdbb, &temp, LCK_read))
+			return;
 
 #ifdef VIO_DEBUG
-	VIO_trace(DEBUG_WRITES_INFO,
-		"   record  %" SLONGFORMAT":%d, rpb_trans %" SQUADFORMAT
-		", flags %d, back %" SLONGFORMAT":%d, fragment %" SLONGFORMAT":%d\n",
-		temp.rpb_page, temp.rpb_line, temp.rpb_transaction_nr,
-		temp.rpb_flags, temp.rpb_b_page, temp.rpb_b_line,
-		temp.rpb_f_page, temp.rpb_f_line);
-
-	if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
-		temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
-	{
 		VIO_trace(DEBUG_WRITES_INFO,
-			"    wrong record!)\n");
-	}
+			"   record  %" SLONGFORMAT":%d, rpb_trans %" SQUADFORMAT
+			", flags %d, back %" SLONGFORMAT":%d, fragment %" SLONGFORMAT":%d\n",
+			temp.rpb_page, temp.rpb_line, temp.rpb_transaction_nr,
+			temp.rpb_flags, temp.rpb_b_page, temp.rpb_b_line,
+			temp.rpb_f_page, temp.rpb_f_line);
+
+		if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
+			temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
+		{
+			VIO_trace(DEBUG_WRITES_INFO,
+				"    wrong record!)\n");
+		}
 #endif
 
-	if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
-		temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
-	{
-		CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
-		return;
-	}
+		if (temp.rpb_b_page != rpb->rpb_b_page || temp.rpb_b_line != rpb->rpb_b_line ||
+			temp.rpb_transaction_nr != rpb->rpb_transaction_nr)
+		{
+			CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
+			return;
+		}
 
-	AutoLock gcLockGuard(tdbb, lockGCActive(tdbb, transaction, &temp));
+		gcLockGuard = lockGCActive(tdbb, transaction, &temp);
 
-	if (!gcLockGuard)
-	{
+		if (gcLockGuard)
+			break;
+
 		CCH_RELEASE(tdbb, &temp.getWindow(tdbb));
-		return;
+
+		// Wait until the other attachment finishes backing out this record.
+		// The page latch is released first so blocking ASTs can deliver the
+		// page lock while LCK_lock() checks out of the attachment.
+		waitGCActive(tdbb, &temp);
 	}
 
 	RecordStack going, staying;
@@ -1398,9 +1408,15 @@ bool VIO_chase_record_version(thread_db* tdbb, record_param* rpb,
 					return false;
 				}
 
-				record_param temp = *rpb;
-				if ((!(rpb->rpb_flags & rpb_deleted)) || (rpb->rpb_flags & rpb_delta))
+				if (rpb->rpb_flags & rpb_chained)
 				{
+					// Keep the back version's page locked, see the tra_active case below
+					if ((!(rpb->rpb_flags & rpb_deleted)) || (rpb->rpb_flags & rpb_delta))
+						VIO_data(tdbb, rpb, pool, true);
+				}
+				else if ((!(rpb->rpb_flags & rpb_deleted)) || (rpb->rpb_flags & rpb_delta))
+				{
+					record_param temp = *rpb;
 					VIO_data(tdbb, rpb, pool);
 					rpb->rpb_page = temp.rpb_page;
 					rpb->rpb_line = temp.rpb_line;
@@ -1527,22 +1543,26 @@ bool VIO_chase_record_version(thread_db* tdbb, record_param* rpb,
 				// the first record back may disappear because the primary record was backed
 				// out, and now the first backup back in the primary record's place.
 
-				record_param temp = *rpb;
-				VIO_data(tdbb, rpb, pool);
-				if (temp.rpb_flags & rpb_chained)
+				if (rpb->rpb_flags & rpb_chained)
 				{
-					rpb->rpb_page = temp.rpb_b_page;
-					rpb->rpb_line = temp.rpb_b_line;
-					if (!DPM_fetch(tdbb, rpb, LCK_read))
+					// A back version cannot be re-checked after its page is released:
+					// intermediate GC of another attachment may replace the version
+					// chain meanwhile, and the slot at the saved back pointer may get
+					// a version of another record. So keep the page latched and
+					// follow the back pointer with a handoff.
+
+					VIO_data(tdbb, rpb, pool, true);
+
+					if (!DPM_fetch_back(tdbb, rpb, LCK_read, -1))
 					{
-						// Things have changed, start all over again.
 						if (!DPM_get(tdbb, rpb, LCK_read))
-							return false;	// entire record disappeared
-						break;	// start from the primary version again
+							return false;
 					}
 				}
 				else
 				{
+					record_param temp = *rpb;
+					VIO_data(tdbb, rpb, pool);
 					rpb->rpb_page = temp.rpb_page;
 					rpb->rpb_line = temp.rpb_line;
 					if (!DPM_fetch(tdbb, rpb, LCK_read))
@@ -1778,7 +1798,7 @@ void VIO_copy_record(thread_db* tdbb, jrd_rel* relation, Record* orgRecord, Reco
 }
 
 
-void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool)
+void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool, bool keepActive)
 {
 /**************************************
  *
@@ -1793,6 +1813,10 @@ void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool)
  *	an INactive record_param.  Yes, Virginia, getting the data for a
  *	record means losing control of the record.  This turns out
  *	to matter a lot.
+ *
+ *	If keepActive is true, the record_param stays active: the page with
+ *	the last fragment of the record stays locked, so the caller can
+ *	follow the back pointer with a handoff.
  **************************************/
 	SET_TDBB(tdbb);
 
@@ -1877,7 +1901,8 @@ void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool)
 		rpb->rpb_f_line = save_f_line;
 	}
 
-	CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
+	if (!keepActive)
+		CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
 
 	// If this is a delta version, apply changes
 	ULONG length;
@@ -1904,6 +1929,9 @@ void VIO_data(thread_db* tdbb, record_param* rpb, MemoryPool* pool)
 			rpb->rpb_page, rpb->rpb_line, rpb->rpb_transaction_nr, rpb->rpb_flags,
 			rpb->rpb_b_page, rpb->rpb_b_line, rpb->rpb_f_page, rpb->rpb_f_line);
 #endif
+		if (keepActive)
+			CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
+
 		BUGCHECK(183);			// msg 183 wrong record length
 	}
 
@@ -7100,6 +7128,21 @@ static void purge(thread_db* tdbb, record_param* rpb)
 	{
 		CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
 		return; // true;
+	}
+
+	// The record could be in the middle of an update by another transaction,
+	// see fragment() in dpm.epp: the header still has the old transaction number
+	// but the back pointer already refers to the new back version. That version
+	// could be stored at the address we saw before, so the check above passes.
+	// Such a record is marked as gc_active and its owner holds the record GC lock.
+	if (rpb->rpb_flags & rpb_gc_active)
+	{
+		int state;
+		if (checkGCActive(tdbb, rpb, state))
+		{
+			CCH_RELEASE(tdbb, &rpb->getWindow(tdbb));
+			return;
+		}
 	}
 
 	rpb->rpb_b_page = 0;

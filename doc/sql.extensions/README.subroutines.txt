@@ -46,11 +46,30 @@ Syntax:
 Limitations:
     1) Subroutines may not be nested in another subroutine. They are only supported in the main
        routine.
-    2) Currently, a subroutine may not directly access cursors of the main routine/block.
-       This may be allowed in the future.
+    2) Since FB 6 subroutines may access explicit cursors declared in the main routine/block using
+       OPEN, FETCH, CLOSE, cursor variables (<cursor>.<field>) and positioned UPDATE/DELETE
+       (WHERE CURRENT OF). They share the cursor state with the main routine: opening, fetching
+       or closing a cursor in a subroutine affects the same cursor seen by the main routine (and
+       vice-versa), and changes made by positioned UPDATE/DELETE are seen in subsequent reads of
+       the cursor variable in both. If the subroutine declares a cursor with the same name, it
+       shadows the outer cursor.
+       Usage of outer cursors in subroutines has these limitations:
+       a) Only explicit cursors (DECLARE CURSOR) are accessible. Cursors of the main routine's
+          FOR SELECT ... AS CURSOR are not.
+       b) As OPEN, FETCH and CLOSE are not allowed inside IN AUTONOMOUS TRANSACTION blocks, a
+          subroutine called (directly or indirectly) inside such a block raises a runtime error
+          when it executes OPEN, FETCH or CLOSE of an outer cursor.
+       c) A subroutine cannot open, fetch, close, read cursor variables of or do positioned
+          UPDATE/DELETE with an outer cursor while that cursor is being opened or fetched,
+          for example, when the subroutine is called in the cursor's query. Doing so
+          raises the error "Cursor <name> cannot be used while it is being opened or fetched".
     3) Since FB 5 subroutines may use variables and parameters from the main routine/block.
     4) Variables and parameters that are accessed by subroutines may have a small performance
        penalty (even in the main routine) when being read.
+    5) Subroutines of triggers may not directly reference the trigger's NEW and OLD contexts.
+       Their values may be passed as parameters or assigned to variables of the trigger.
+       Since FB 6, cursor variables (<cursor>.<field>) of trigger cursors whose select list
+       references NEW or OLD may be used in subroutines.
 
 Notes:
     1) Starting in FB 4, subroutines may be recursive or call others subroutines.
@@ -162,4 +181,42 @@ Examples:
     begin
         execute procedure p1 returning_values o;
         suspend;
+    end!
+
+
+    -- 5) Sub-procedure using a cursor of the main routine.
+
+    execute block returns (name varchar(63))
+    as
+        declare c cursor for (
+            select rdb$relation_name name
+              from rdb$relations
+              order by rdb$relation_name
+        );
+
+        declare procedure next_name returns (name varchar(63))
+        as
+        begin
+            fetch c;
+
+            if (row_count = 0) then
+                name = null;
+            else
+                name = :c.name;
+        end
+    begin
+        open c;
+
+        while (true)
+        do
+        begin
+            execute procedure next_name returning_values name;
+
+            if (name is null) then
+                leave;
+
+            suspend;
+        end
+
+        close c;
     end!

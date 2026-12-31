@@ -111,7 +111,6 @@ class VersionIncr;
 class jrd_prc : public Routine
 {
 public:
-	const Format*	prc_record_format;
 	prc_t			prc_type;					// procedure type
 
 	const ExtEngineManager::Procedure* getExternal() const { return prc_external; }
@@ -120,11 +119,11 @@ public:
 private:
 	Cached::Procedure* cachedProcedure;
 	const ExtEngineManager::Procedure* prc_external;
+	Firebird::AutoPtr<const Format> prc_record_format;
 
 public:
 	explicit jrd_prc(Cached::Procedure* perm)
 		: Routine(perm->getPool()),
-		  prc_record_format(NULL),
 		  prc_type(prc_legacy),
 		  cachedProcedure(perm),
 		  prc_external(NULL)
@@ -133,7 +132,6 @@ public:
 
 	explicit jrd_prc(MemoryPool& p)
 		: Routine(p),
-		  prc_record_format(NULL),
 		  prc_type(prc_legacy),
 		  cachedProcedure(FB_NEW_POOL(p) Cached::Procedure(p)),
 		  prc_external(NULL)
@@ -151,12 +149,6 @@ public:
 		return obj_procedures;
 	}
 
-	void releaseFormat() override
-	{
-		delete prc_record_format;
-		prc_record_format = NULL;
-	}
-
 private:
 	virtual ~jrd_prc() override
 	{
@@ -167,6 +159,9 @@ public:
 	static jrd_prc* create(thread_db* tdbb, MemoryPool& p, Cached::Procedure* perm);
 	ScanResult scan(thread_db* tdbb, ObjectBase::Flag);
 	static std::optional<MetaId> getIdByName(thread_db* tdbb, ExName<> name);
+
+	const Format* getRecordFormat() const noexcept { return prc_record_format; }
+	void setRecordFormat(const Format* value) noexcept { prc_record_format.reset(value); }
 
 	void releaseExternal() override
 	{

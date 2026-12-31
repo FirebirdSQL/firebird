@@ -1503,8 +1503,24 @@ pag* CCH_handoff(thread_db*	tdbb, WIN* window, PageNumber pageNumber, int lock, 
 	WIN temp = *window;
 	window->win_page = pageNumber;
 
+	const bool exclusive = (bdb->bdb_bcb->bcb_flags & BCB_exclusive);
+
 	LockState must_read;
-	if (bdb->bdb_bcb->bcb_flags & BCB_exclusive)
+	bool noWaitFailed = false;
+	if (wait < 0)
+	{
+		// Both page latches and page locks are granted in the order of
+		// requests, so a shared request waits when an exclusive one is
+		// pending. Two readers that follow pointers in the opposite
+		// directions then block each other if writers wait for both pages,
+		// and only the timeout breaks this cycle.
+		// The caller is ready for a failure, so don't wait for the next page
+		// while the current one is held.
+
+		must_read = CCH_fetch_lock(tdbb, window, lock, LCK_NO_WAIT, page_type);
+		noWaitFailed = (must_read == lsLatchTimeout || must_read == lsLockTimeout);
+	}
+	else if (exclusive)
 	{
 		// This prevents a deadlock with the precedence queue, as shown by
 		// mwrite mwrite1 2 mwrite2 2 test.fdb
@@ -1526,6 +1542,33 @@ pag* CCH_handoff(thread_db*	tdbb, WIN* window, PageNumber pageNumber, int lock, 
 	{
 		*window = temp;
 		CCH_RELEASE(tdbb, window);
+
+		if (noWaitFailed)
+		{
+			// The current page is already released. Don't return at once,
+			// else the caller repeats the attempt in a busy loop.
+
+			if (exclusive)
+			{
+				// The latch is refused while a writer waits for the page or
+				// holds it. Let the other threads run.
+
+				Thread::yield();
+				JRD_reschedule(tdbb, true);
+			}
+			else
+			{
+				// A request without a wait doesn't ask the owner of the page
+				// lock to release it. Wait for the next page now: the owner
+				// gets the blocking AST, and the page lock stays in the cache
+				// for the next attempt.
+
+				WIN next(pageNumber);
+				if (CCH_fetch(tdbb, &next, lock, pag_undefined, wait, true))
+					CCH_RELEASE(tdbb, &next);
+			}
+		}
+
 		return NULL;
 	}
 
@@ -2323,7 +2366,6 @@ bool CCH_try_write(thread_db* tdbb, WIN* window)
 	fb_assert(bdb->bdb_writers == 1);
 	fb_assert(bdb->ourExclusiveLock());
 	fb_assert(bdb->ourIOLock());
-	fb_assert(QUE_EMPTY(bdb->bdb_higher));
 
 	bdb->bdb_flags &= ~CLEAR_FLAGS;
 
@@ -3427,7 +3469,7 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
  **************************************/
 	SET_TDBB(tdbb);
 
-	const bool oldBlocking = (bdb->bdb_ast_flags.exchangeBitOr(BDB_blocking) & BDB_blocking);
+	bdb->bdb_ast_flags |= BDB_blocking;
 	Lock* lock = bdb->bdb_lock;
 	Database* dbb = tdbb->getDatabase();
 	BufferControl* bcb = bdb->bdb_bcb;
@@ -3456,7 +3498,6 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 		// our (high) buffer to clear precedence and thus allow blocked (low)
 		// buffer to be downgraded. IO lock guarantees that there is no buffer
 		// modification in progress currently and it is safe to write it right now.
-		// No need to mark our buffer as blocking nor to change state of our lock.
 
 		bdb->lockIO(tdbb);
 		if (!(bdb->bdb_flags & BDB_dirty))
@@ -3465,9 +3506,6 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 			return; // true
 		}
 
-		if (!oldBlocking)
-			bdb->bdb_ast_flags &= ~BDB_blocking;
-
 		justWrite = true;
 	}
 
@@ -3475,9 +3513,15 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 
 	if (!(bdb->bdb_flags & BDB_dirty))
 	{
-		bdb->bdb_ast_flags &= ~BDB_blocking;
-		LCK_downgrade(tdbb, lock);
-		bdb->release(tdbb, false);
+		// The loop below could run no more than twice (EX -> SH -> None) and is
+		// more efficient than re-post plus AST call.
+		do
+		{
+			bdb->bdb_ast_flags &= ~BDB_blocking;
+			LCK_downgrade(tdbb, lock);
+		} while (bdb->bdb_ast_flags & BDB_blocking);
+
+		bdb->release(tdbb, true);
 		return; // true;
 	}
 
@@ -3514,8 +3558,14 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 				syncPrec.unlock();
 				down_grade(tdbb, blocking_bdb, high + 1);
 
-				if ((blocking_bdb->bdb_flags & BDB_dirty) && !(precedence->pre_flags & PRE_cleared))
+				syncPrec.lock(SYNC_EXCLUSIVE);
+				if ((blocking_bdb->bdb_flags & BDB_dirty) &&
+					(precedence->pre_low == bdb) && (precedence->pre_hi == blocking_bdb) &&
+					!(precedence->pre_flags & PRE_cleared))
+				{
 					in_use = true;
+				}
+				syncPrec.unlock();
 
 				if (blocking_bdb->bdb_flags & BDB_not_valid)
 				{
@@ -3535,7 +3585,7 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 			if (justWrite)
 				bdb->unLockIO(tdbb);
 			else
-				bdb->release(tdbb, false);
+				bdb->release(tdbb, true);
 
 			return; // false;
 		}
@@ -3566,8 +3616,11 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 	}
 	else if (!justWrite)
 	{
-		bdb->bdb_ast_flags &= ~BDB_blocking;
-		LCK_downgrade(tdbb, lock);
+		do
+		{
+			bdb->bdb_ast_flags &= ~BDB_blocking;
+			LCK_downgrade(tdbb, lock);
+		} while (bdb->bdb_ast_flags & BDB_blocking);
 	}
 
 	// Clear precedence relationships to lower precedence buffers.  Since it
@@ -3611,7 +3664,7 @@ static void down_grade(thread_db* tdbb, BufferDesc* bdb, int high)
 	if (justWrite)
 		bdb->unLockIO(tdbb);
 	else
-		bdb->release(tdbb, false);
+		bdb->release(tdbb, true);
 
 	return; // true;
 }

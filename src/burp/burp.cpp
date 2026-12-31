@@ -1547,15 +1547,15 @@ int gbak(Firebird::UtilSvc* uSvc)
 	{
 		if (file->fil_fd != GBAK_STDIN_DESC() && file->fil_fd != GBAK_STDOUT_DESC())
 		{
-			if (file->fil_fd != INVALID_HANDLE_VALUE)
-			{
+			const bool opened = file->fil_fd != INVALID_HANDLE_VALUE;
+
+			if (opened)
 				close_platf(file->fil_fd);
 
-				if (exit_code != FINI_OK &&
-					(tdgbl->action->act_action == ACT_backup_split || tdgbl->action->act_action == ACT_backup))
-				{
-					unlink_platf(tdgbl->toSystem(file->fil_name).c_str());
-				}
+			if ((opened || file->fil_remove) && exit_code != FINI_OK &&
+				(tdgbl->action->act_action == ACT_backup_split || tdgbl->action->act_action == ACT_backup))
+			{
+				unlink_platf(tdgbl->toSystem(file->fil_name).c_str());
 			}
 		}
 	}
@@ -2968,6 +2968,18 @@ void BurpGlobals::print_stats_header()
 	}
 
 	burp_output(false, "\n");
+}
+
+// Check whether the contents of the tablespace with the given name are mapped to the
+// PRIMARY tablespace, i.e. should be restored into the main database file leaving the
+// tablespace itself uncreated. Unlike the tablespace name, that has to match the name
+// stored in the metadata, PRIMARY here is a keyword rather than a path, therefore it's
+// recognized in any case.
+
+bool BurpGlobals::isMappedToPrimary(const char* tablespaceName) const
+{
+	const auto fileName = tablespaceFileMap.get(tablespaceName);
+	return fileName && fileName->equalsNoCase(PRIMARY_TABLESPACE_NAME);
 }
 
 void BurpGlobals::loadMapping(const char* mapping_file, StringMap& map, bool clearMap, bool caseSensitive)

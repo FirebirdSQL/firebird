@@ -448,7 +448,7 @@ private:
 		unsigned pos, bool returnArg, ParameterClause* parameter,
 		const CollectedParameter* collectedParameter);
 	void compile(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch);
-	void collectParameters(thread_db* tdbb, CollectedParameterMap& items);
+	void collectParameters(thread_db* tdbb, CollectedParameterMap& items, jrd_tra* transaction);
 
 public:
 	QualifiedName name;
@@ -602,7 +602,7 @@ private:
 		USHORT parameterType, unsigned pos, ParameterClause* parameter,
 		const CollectedParameter* collectedParameter);
 	void compile(thread_db* tdbb, DsqlCompilerScratch* dsqlScratch);
-	void collectParameters(thread_db* tdbb, CollectedParameterMap& items);
+	void collectParameters(thread_db* tdbb, CollectedParameterMap& items, jrd_tra* transaction);
 
 public:
 	QualifiedName name;
