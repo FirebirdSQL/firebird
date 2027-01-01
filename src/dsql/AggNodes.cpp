@@ -52,8 +52,29 @@
 using namespace Firebird;
 using namespace Jrd;
 
-namespace Jrd {
+namespace
+{
+	// Variance is mathematically non-negative, but cancellation in the one-pass
+	// formula can round it to a small negative value. Clamp it to zero so that
+	// SQRT() neither returns NaN for DOUBLE nor raises for DECFLOAT.
 
+	double clampVariance(double variance)
+	{
+		return (variance < 0.0) ? 0.0 : variance;
+	}
+
+	Decimal128 clampVariance(DecimalStatus decSt, const Decimal128& variance)
+	{
+		if (!variance.isNan() && variance.compare(decSt, CDecimal128(0)) < 0)
+			return CDecimal128(0);
+
+		return variance;
+	}
+
+} // namespace
+
+
+namespace Jrd {
 
 static RegisterNode<AggNode> regAggNode({blr_agg_function});
 
@@ -3960,6 +3981,7 @@ dsc* StdDevAggNode::aggExecute(thread_db* tdbb, Request* request) const
 				dec = impure2->dec.x.mul(decSt, impure2->dec.x).div(decSt, cnt);
 				dec = impure2->dec.x2.sub(decSt, dec);
 				dec = dec.div(decSt, cntMinus1);
+				dec = clampVariance(decSt, dec);
 
 				if (type == TYPE_STDDEV_SAMP)
 					dec = dec.sqrt(decSt);
@@ -3968,6 +3990,7 @@ dsc* StdDevAggNode::aggExecute(thread_db* tdbb, Request* request) const
 			{
 				d = (impure2->dbl.x2 - impure2->dbl.x * impure2->dbl.x / impure->vlux_count) /
 					(impure->vlux_count - 1);
+				d = clampVariance(d);
 
 				if (type == TYPE_STDDEV_SAMP)
 					d = sqrt(d);
@@ -3984,6 +4007,7 @@ dsc* StdDevAggNode::aggExecute(thread_db* tdbb, Request* request) const
 				dec = impure2->dec.x.mul(decSt, impure2->dec.x).div(decSt, cnt);
 				dec = impure2->dec.x2.sub(decSt, dec);
 				dec = dec.div(decSt, cnt);
+				dec = clampVariance(decSt, dec);
 
 				if (type == TYPE_STDDEV_POP)
 					dec = dec.sqrt(decSt);
@@ -3992,6 +4016,7 @@ dsc* StdDevAggNode::aggExecute(thread_db* tdbb, Request* request) const
 			{
 				d = (impure2->dbl.x2 - impure2->dbl.x * impure2->dbl.x / impure->vlux_count) /
 					impure->vlux_count;
+				d = clampVariance(d);
 
 				if (type == TYPE_STDDEV_POP)
 					d = sqrt(d);
@@ -4233,11 +4258,11 @@ dsc* CorrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 
 				dec = impure2->dec.x.mul(decSt, impure2->dec.x).div(decSt, cnt);
 				dec = impure2->dec.x2.sub(decSt, dec);
-				const Decimal128 varPopX = dec.div(decSt, cnt);
+				const Decimal128 varPopX = clampVariance(decSt, dec.div(decSt, cnt));
 
 				dec = impure2->dec.y.mul(decSt, impure2->dec.y).div(decSt, cnt);
 				dec = impure2->dec.y2.sub(decSt, dec);
-				const Decimal128 varPopY = dec.div(decSt, cnt);
+				const Decimal128 varPopY = clampVariance(decSt, dec.div(decSt, cnt));
 
 				const Decimal128 divisor = varPopX.sqrt(decSt).mul(decSt, varPopY.sqrt(decSt));
 
@@ -4250,10 +4275,12 @@ dsc* CorrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 			{
 				const double covarPop = (impure2->dbl.xy - impure2->dbl.y * impure2->dbl.x / impure->vlux_count) /
 					impure->vlux_count;
-				const double varPopX = (impure2->dbl.x2 - impure2->dbl.x * impure2->dbl.x / impure->vlux_count) /
-					impure->vlux_count;
-				const double varPopY = (impure2->dbl.y2 - impure2->dbl.y * impure2->dbl.y / impure->vlux_count) /
-					impure->vlux_count;
+				const double varPopX = clampVariance(
+					(impure2->dbl.x2 - impure2->dbl.x * impure2->dbl.x / impure->vlux_count) /
+					impure->vlux_count);
+				const double varPopY = clampVariance(
+					(impure2->dbl.y2 - impure2->dbl.y * impure2->dbl.y / impure->vlux_count) /
+					impure->vlux_count);
 				const double divisor = sqrt(varPopX) * sqrt(varPopY);
 
 				if (divisor == 0.0)
@@ -4478,17 +4505,16 @@ dsc* RegrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 		DecimalStatus safeDivide = decSt;
 		safeDivide.decExtFlag &= ~DEC_Division_by_zero;
 
-		const Decimal128 sxx = impure2->dec.x2.sub(decSt, impure2->dec.x.mul(decSt, impure2->dec.x).div(decSt, cnt));
-		const Decimal128 syy = impure2->dec.y2.sub(decSt, impure2->dec.y.mul(decSt, impure2->dec.y).div(decSt, cnt));
+		const Decimal128 sxx = clampVariance(decSt,
+			impure2->dec.x2.sub(decSt, impure2->dec.x.mul(decSt, impure2->dec.x).div(decSt, cnt)));
+		const Decimal128 syy = clampVariance(decSt,
+			impure2->dec.y2.sub(decSt, impure2->dec.y.mul(decSt, impure2->dec.y).div(decSt, cnt)));
 		const Decimal128 sxy = impure2->dec.xy.sub(decSt, impure2->dec.x.mul(decSt, impure2->dec.y).div(decSt, cnt));
 		const Decimal128 varPopX = sxx.div(decSt, cnt);
 		const Decimal128 varPopY = syy.div(decSt, cnt);
 		const Decimal128 covarPop = sxy.div(decSt, cnt);
 		const Decimal128 avgX = impure2->dec.x.div(decSt, cnt);
 		const Decimal128 avgY = impure2->dec.y.div(decSt, cnt);
-		const Decimal128 slope = covarPop.div(safeDivide, varPopX);
-		const Decimal128 sq = varPopX.sqrt(decSt).mul(decSt, varPopY.sqrt(decSt));
-		const Decimal128 corr = covarPop.div(safeDivide, sq);
 
 		switch (type)
 		{
@@ -4501,28 +4527,38 @@ dsc* RegrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 				break;
 
 			case TYPE_REGR_INTERCEPT:
+			{
 				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
 					return NULL;
-				else
-					decimal128Val = avgY.sub(decSt, slope.mul(decSt, avgX));
+
+				const Decimal128 slope = covarPop.div(safeDivide, varPopX);
+				decimal128Val = avgY.sub(decSt, slope.mul(decSt, avgX));
 				break;
+			}
 
 			case TYPE_REGR_R2:
+			{
 				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
 					return NULL;
 				else if (varPopY.compare(decSt, CDecimal128(0)) == 0)
 					decimal128Val.set(1, decSt, 0);
-				else if (sq.compare(decSt, CDecimal128(0)) == 0)
-					return NULL;
 				else
+				{
+					const Decimal128 sq = varPopX.sqrt(decSt).mul(decSt, varPopY.sqrt(decSt));
+					if (sq.compare(decSt, CDecimal128(0)) == 0)
+						return NULL;
+
+					const Decimal128 corr = covarPop.div(safeDivide, sq);
 					decimal128Val = corr.mul(decSt, corr);
+				}
 				break;
+			}
 
 			case TYPE_REGR_SLOPE:
 				if (varPopX.compare(decSt, CDecimal128(0)) == 0)
 					return NULL;
-				else
-					decimal128Val = slope;
+
+				decimal128Val = covarPop.div(safeDivide, varPopX);
 				break;
 
 			case TYPE_REGR_SXX:
@@ -4542,8 +4578,12 @@ dsc* RegrAggNode::aggExecute(thread_db* tdbb, Request* request) const
 	}
 	else
 	{
-		const double varPopX = (impure2->dbl.x2 - impure2->dbl.x * impure2->dbl.x / impure->vlux_count) / impure->vlux_count;
-		const double varPopY = (impure2->dbl.y2 - impure2->dbl.y * impure2->dbl.y / impure->vlux_count) / impure->vlux_count;
+		const double varPopX = clampVariance(
+			(impure2->dbl.x2 - impure2->dbl.x * impure2->dbl.x / impure->vlux_count) /
+			impure->vlux_count);
+		const double varPopY = clampVariance(
+			(impure2->dbl.y2 - impure2->dbl.y * impure2->dbl.y / impure->vlux_count) /
+			impure->vlux_count);
 		const double covarPop = (impure2->dbl.xy - impure2->dbl.y * impure2->dbl.x / impure->vlux_count) / impure->vlux_count;
 		const double avgX = impure2->dbl.x / impure->vlux_count;
 		const double avgY = impure2->dbl.y / impure->vlux_count;
