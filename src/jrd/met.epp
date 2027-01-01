@@ -4632,7 +4632,8 @@ void MET_store_dependency(thread_db* tdbb,
 				 X.RDB$DEPENDED_ON_NAME = dpdo_name->object.c_str() AND
 				 X.RDB$DEPENDED_ON_TYPE = dpdo_type AND
 				 X.RDB$FIELD_NAME = field_name.c_str() AND
-				 X.RDB$DEPENDENT_TYPE = dependency_type
+				 X.RDB$DEPENDENT_TYPE = dependency_type AND
+				 X.RDB$PACKAGE_NAME EQUIV NULLIF(dpdo_name->package.c_str(), '')
 		{
 			found = true;
 		}
