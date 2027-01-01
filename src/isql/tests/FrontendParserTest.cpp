@@ -508,6 +508,10 @@ BOOST_AUTO_TEST_CASE(ParseShowTest)
 		"show depen")).name);
 	BOOST_TEST((std::get<FrontendParser::ShowDependenciesNode>(parseShow(
 		"show depen name")).name == QualifiedMetaString("NAME")));
+	BOOST_TEST((std::get<FrontendParser::ShowDependenciesNode>(parseShow(
+		"show depen schema.package.name")).name == QualifiedMetaString("NAME", "SCHEMA", "PACKAGE")));
+	BOOST_TEST((std::get<FrontendParser::ShowDependenciesNode>(parseShow(
+		"show dependency schema.package.name")).name == QualifiedMetaString("NAME", "SCHEMA", "PACKAGE")));
 
 	BOOST_TEST(!std::get<FrontendParser::ShowDomainsNode>(parseShow(
 		"show domain")).name);

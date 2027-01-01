@@ -69,6 +69,9 @@
 #include <ctype.h>
 #endif
 
+#include <map>
+#include <string>
+
 using namespace Firebird;
 using MsgFormat::SafeArg;
 
@@ -195,6 +198,21 @@ static const char* get_object_type_name(int obj_type) noexcept
 	}
 
 	return "Unknown object type";
+}
+
+
+// Check if an object found in the database is the one asked by the user.
+// An unqualified name matches the object in any schema and package. With a single qualifier, it is the schema of
+// an object that is not packaged or the package of a packaged one, as in other SHOW commands.
+static bool match_qualifiers(const QualifiedMetaString& name, const QualifiedMetaString& found)
+{
+	if (name.package.hasData())
+		return name.schema == found.schema && name.package == found.package;
+
+	if (name.schema.isEmpty())
+		return true;
+
+	return name.schema == (found.package.hasData() ? found.package : found.schema);
 }
 
 
@@ -3644,95 +3662,81 @@ static processing_state show_dependencies(const std::optional<QualifiedMetaStrin
 // - if it's procedure, list parameters that depend on other objects (unlikely for now)
 static processing_state show_dependencies(const QualifiedMetaString& name, int obj_type)
 {
-	SortedArray<QualifiedMetaString> dependsOn;
+	struct Dependencies
+	{
+		std::string dependents;
+		std::string dependsOn;
+		std::string members;	// fields or parameters
+	};
+
+	// The same name may exist in different schemas and packages, so keep the dependencies of each object apart.
+	std::map<QualifiedMetaString, Dependencies> objects;
+
+	const auto addItem = [](std::string& list, const string& item)
+	{
+		if (!list.empty())
+			list += ", ";
+
+		list += item.c_str();
+	};
 
 	FOR DEP1 IN RDB$DEPENDENCIES
 		WITH DEP1.RDB$DEPENDED_ON_NAME EQ name.object.c_str() AND
 			 DEP1.RDB$DEPENDED_ON_TYPE EQ obj_type
-		SORTED BY DEP1.RDB$DEPENDED_ON_SCHEMA_NAME
+		SORTED BY DEP1.RDB$DEPENDENT_SCHEMA_NAME, DEP1.RDB$DEPENDENT_NAME, DEP1.RDB$DEPENDENT_TYPE,
+			DEP1.RDB$FIELD_NAME
 	{
-		const QualifiedMetaString dependedOnName(DEP1.RDB$DEPENDED_ON_NAME, DEP1.RDB$DEPENDED_ON_SCHEMA_NAME);
+		const QualifiedMetaString dependedOnName(
+			DEP1.RDB$DEPENDED_ON_NAME, DEP1.RDB$DEPENDED_ON_SCHEMA_NAME, DEP1.RDB$PACKAGE_NAME);
 
-		if (name.schema.hasData() && name.schema != dependedOnName.schema)
+		if (!match_qualifiers(name, dependedOnName))
 			continue;
 
 		const QualifiedMetaString dependentName(DEP1.RDB$DEPENDENT_NAME, DEP1.RDB$DEPENDENT_SCHEMA_NAME);
 
-		if (dependsOn.hasData())
-			isqlGlob.prints(", ");
+		string item = IUTILS_name_to_string(dependentName);
+		item += ":";
+		item += get_object_type_name(DEP1.RDB$DEPENDENT_TYPE);
 
-		if (FB_SIZE_T pos; !dependsOn.find(dependedOnName, pos))
-				dependsOn.insert(pos, dependedOnName);
-
-		const char* type_name = get_object_type_name(DEP1.RDB$DEPENDENT_TYPE);
-		if (DEP1.RDB$FIELD_NAME.NULL)
-			isqlGlob.printf("%s:%s", IUTILS_name_to_string(dependentName).c_str(), type_name);
-		else
+		if (!DEP1.RDB$FIELD_NAME.NULL)
 		{
-			isqlGlob.printf(
-				"%s:%s->%s",
-				IUTILS_name_to_string(dependentName).c_str(),
-				type_name,
-				IUTILS_name_to_string(DEP1.RDB$FIELD_NAME).c_str());
+			item += "->";
+			item += IUTILS_name_to_string(DEP1.RDB$FIELD_NAME);
 		}
+
+		addItem(objects[dependedOnName].dependents, item);
 	}
 	END_FOR
 	ON_ERROR
 		ISQL_errmsg(fbStatus);
 		return ps_ERR;
 	END_ERROR
-
-	bool target_done = false;
-	if (dependsOn.hasData())
-	{
-		for (const auto& dependsOnName : dependsOn)
-		{
-			const char* type_name = get_object_type_name(obj_type);
-			isqlGlob.printf("%s%s[%s:%s]", NEWLINE, TAB_AS_SPACES, IUTILS_name_to_string(dependsOnName).c_str(), type_name);
-			target_done = true;
-		}
-	}
-
-	bool missing2 = true;
 
 	FOR DEP2 IN RDB$DEPENDENCIES
 		WITH DEP2.RDB$DEPENDENT_NAME EQ name.object.c_str() AND
 			 DEP2.RDB$DEPENDENT_TYPE EQ obj_type
-		SORTED BY DEP2.RDB$DEPENDENT_SCHEMA_NAME
+		SORTED BY DEP2.RDB$DEPENDED_ON_SCHEMA_NAME, DEP2.RDB$PACKAGE_NAME, DEP2.RDB$DEPENDED_ON_NAME,
+			DEP2.RDB$DEPENDED_ON_TYPE, DEP2.RDB$FIELD_NAME
 	{
 		const QualifiedMetaString dependentName(DEP2.RDB$DEPENDENT_NAME, DEP2.RDB$DEPENDENT_SCHEMA_NAME);
 
-		if (name.schema.hasData() && name.schema != dependentName.schema)
+		if (!match_qualifiers(name, dependentName))
 			continue;
 
-		const QualifiedMetaString dependedOnName(DEP2.RDB$DEPENDED_ON_NAME, DEP2.RDB$DEPENDED_ON_SCHEMA_NAME);
+		const QualifiedMetaString dependedOnName(
+			DEP2.RDB$DEPENDED_ON_NAME, DEP2.RDB$DEPENDED_ON_SCHEMA_NAME, DEP2.RDB$PACKAGE_NAME);
 
-		if (missing2)
+		string item = IUTILS_name_to_string(dependedOnName);
+		item += ":";
+		item += get_object_type_name(DEP2.RDB$DEPENDED_ON_TYPE);
+
+		if (!DEP2.RDB$FIELD_NAME.NULL)
 		{
-			if (!target_done)
-			{
-				const char* type_name = get_object_type_name(obj_type);
-				isqlGlob.printf("%s[%s:%s]", TAB_AS_SPACES, IUTILS_name_to_string(dependentName).c_str(), type_name);
-				target_done = true;
-			}
-
-			isqlGlob.prints(NEWLINE);
-			missing2 = false;
+			item += "<-";
+			item += IUTILS_name_to_string(DEP2.RDB$FIELD_NAME);
 		}
-		else
-			isqlGlob.prints(", ");
 
-		const char* type_name = get_object_type_name(DEP2.RDB$DEPENDED_ON_TYPE);
-		if (DEP2.RDB$FIELD_NAME.NULL)
-			isqlGlob.printf("%s:%s", IUTILS_name_to_string(dependedOnName).c_str(), type_name);
-		else
-		{
-			isqlGlob.printf(
-				"%s:%s<-%s",
-				IUTILS_name_to_string(dependedOnName).c_str(),
-				type_name,
-				IUTILS_name_to_string(DEP2.RDB$FIELD_NAME).c_str());
-		}
+		addItem(objects[dependentName].dependsOn, item);
 	}
 	END_FOR
 	ON_ERROR
@@ -3740,7 +3744,6 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 		return ps_ERR;
 	END_ERROR
 
-	bool missing3 = true;
 	if (obj_type == obj_relation || obj_type == obj_view)
 	{
 		FOR RFR IN RDB$RELATION_FIELDS
@@ -3749,17 +3752,20 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 			CROSS DEP3 IN RDB$DEPENDENCIES
 			WITH RFR.RDB$RELATION_NAME = name.object.c_str() AND
 				 REL.RDB$SCHEMA_NAME EQUIV RFR.RDB$SCHEMA_NAME AND
+				 REL.RDB$PACKAGE_NAME EQUIV RFR.RDB$PACKAGE_NAME AND
 				 REL.RDB$RELATION_NAME = RFR.RDB$RELATION_NAME AND
 				 RFR.RDB$FIELD_SOURCE_SCHEMA_NAME EQUIV FLD.RDB$SCHEMA_NAME AND
 				 RFR.RDB$FIELD_SOURCE = FLD.RDB$FIELD_NAME AND
 				 DEP3.RDB$DEPENDENT_SCHEMA_NAME EQUIV RFR.RDB$FIELD_SOURCE_SCHEMA_NAME AND
 				 DEP3.RDB$DEPENDENT_NAME = RFR.RDB$FIELD_SOURCE AND
 				 DEP3.RDB$DEPENDENT_TYPE EQ obj_computed
-			SORTED BY RFR.RDB$FIELD_POSITION
+			SORTED BY RFR.RDB$FIELD_POSITION, DEP3.RDB$DEPENDED_ON_SCHEMA_NAME, DEP3.RDB$PACKAGE_NAME,
+				DEP3.RDB$DEPENDED_ON_NAME, DEP3.RDB$DEPENDED_ON_TYPE, DEP3.RDB$FIELD_NAME
 		{
-			const QualifiedMetaString relationName(RFR.RDB$RELATION_NAME, RFR.RDB$SCHEMA_NAME);
+			const QualifiedMetaString relationName(
+				RFR.RDB$RELATION_NAME, RFR.RDB$SCHEMA_NAME, RFR.RDB$PACKAGE_NAME);
 
-			if (name.schema.hasData() && name.schema != relationName.schema)
+			if (!match_qualifiers(name, relationName))
 				continue;
 
 			const bool isTable = REL.RDB$VIEW_BLR.NULL && (REL.RDB$DBKEY_LENGTH.NULL || REL.RDB$DBKEY_LENGTH == 8);
@@ -3770,32 +3776,19 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 				continue;
 			}
 
-			const QualifiedMetaString dependedOnName(DEP3.RDB$DEPENDED_ON_NAME, DEP3.RDB$DEPENDED_ON_SCHEMA_NAME);
+			const QualifiedMetaString dependedOnName(
+				DEP3.RDB$DEPENDED_ON_NAME, DEP3.RDB$DEPENDED_ON_SCHEMA_NAME, DEP3.RDB$PACKAGE_NAME);
 
-			if (missing3)
-			{
-				if (!target_done)
-				{
-					const char* type_name = get_object_type_name(obj_type);
-					isqlGlob.printf("%s[%s:%s]", TAB_AS_SPACES, IUTILS_name_to_string(relationName).c_str(), type_name);
-					target_done = true;
-				}
-
-				isqlGlob.prints(NEWLINE);
-				missing3 = false;
-			}
-			else
-				isqlGlob.prints(", ");
-
-			const char* type_name = get_object_type_name(DEP3.RDB$DEPENDED_ON_TYPE);
-
-			isqlGlob.printf(
+			string item;
+			item.printf(
 				"Field-%s(%s):%s->%s:%s",
 				IUTILS_name_to_string(RFR.RDB$FIELD_NAME).c_str(),
 				IUTILS_name_to_string(FLD.RDB$FIELD_NAME).c_str(),
 				get_object_type_name(obj_computed),
 				IUTILS_name_to_string(dependedOnName).c_str(),
-				type_name);
+				get_object_type_name(DEP3.RDB$DEPENDED_ON_TYPE));
+
+			addItem(objects[relationName].members, item);
 		}
 		END_FOR
 		ON_ERROR
@@ -3815,43 +3808,32 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 				 DEP3.RDB$DEPENDENT_SCHEMA_NAME EQUIV PAR.RDB$FIELD_SOURCE_SCHEMA_NAME AND
 				 DEP3.RDB$DEPENDENT_NAME = PAR.RDB$FIELD_SOURCE AND
 				 DEP3.RDB$DEPENDENT_TYPE EQ obj_computed
-			SORTED BY PAR.RDB$PARAMETER_TYPE, PAR.RDB$PARAMETER_NUMBER
+			SORTED BY PAR.RDB$PARAMETER_TYPE, PAR.RDB$PARAMETER_NUMBER, DEP3.RDB$DEPENDED_ON_SCHEMA_NAME,
+				DEP3.RDB$PACKAGE_NAME, DEP3.RDB$DEPENDED_ON_NAME, DEP3.RDB$DEPENDED_ON_TYPE, DEP3.RDB$FIELD_NAME
 		{
-			const QualifiedMetaString procedureName(PAR.RDB$PROCEDURE_NAME, PAR.RDB$SCHEMA_NAME);
+			const QualifiedMetaString procedureName(
+				PAR.RDB$PROCEDURE_NAME, PAR.RDB$SCHEMA_NAME, PAR.RDB$PACKAGE_NAME);
 
-			if (name.schema.hasData() && name.schema != procedureName.schema)
+			if (!match_qualifiers(name, procedureName))
 				continue;
 
 			if (FLD.RDB$COMPUTED_BLR.NULL) // redundant
 				continue;
 
-			const QualifiedMetaString dependedOnName(DEP3.RDB$DEPENDED_ON_NAME, DEP3.RDB$DEPENDED_ON_SCHEMA_NAME);
+			const QualifiedMetaString dependedOnName(
+				DEP3.RDB$DEPENDED_ON_NAME, DEP3.RDB$DEPENDED_ON_SCHEMA_NAME, DEP3.RDB$PACKAGE_NAME);
 
-			if (missing3)
-			{
-				if (!target_done)
-				{
-					const char* type_name = get_object_type_name(obj_type);
-					isqlGlob.printf("%s[%s:%s]", TAB_AS_SPACES, IUTILS_name_to_string(procedureName).c_str(), type_name);
-					target_done = true;
-				}
-
-				isqlGlob.prints(NEWLINE);
-				missing3 = false;
-			}
-			else
-				isqlGlob.prints(", ");
-
-			const char* type_name = get_object_type_name(DEP3.RDB$DEPENDED_ON_TYPE);
-
-			isqlGlob.printf(
+			string item;
+			item.printf(
 				"%s-%s(%s):%s->%s:%s",
 				(PAR.RDB$PARAMETER_TYPE ? "Output" : "Input"),
 				IUTILS_name_to_string(PAR.RDB$PARAMETER_NAME).c_str(),
 				IUTILS_name_to_string(FLD.RDB$FIELD_NAME).c_str(),
 				get_object_type_name(obj_computed),
 				IUTILS_name_to_string(dependedOnName).c_str(),
-				type_name);
+				get_object_type_name(DEP3.RDB$DEPENDED_ON_TYPE));
+
+			addItem(objects[procedureName].members, item);
 		}
 		END_FOR
 		ON_ERROR
@@ -3860,10 +3842,31 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 		END_ERROR
 	}
 
-	if (!target_done)
+	if (objects.empty())
 		return OBJECT_NOT_FOUND;
 
-	isqlGlob.prints(NEWLINE);
+	bool first = true;
+
+	for (const auto& [objectName, dependencies] : objects)
+	{
+		if (first)
+			first = false;
+		else
+			isqlGlob.printf("+++%s", NEWLINE);
+
+		if (!dependencies.dependents.empty())
+			isqlGlob.printf("%s%s", dependencies.dependents.c_str(), NEWLINE);
+
+		isqlGlob.printf("%s[%s:%s]%s", TAB_AS_SPACES, IUTILS_name_to_string(objectName).c_str(),
+			get_object_type_name(obj_type), NEWLINE);
+
+		if (!dependencies.dependsOn.empty())
+			isqlGlob.printf("%s%s", dependencies.dependsOn.c_str(), NEWLINE);
+
+		if (!dependencies.members.empty())
+			isqlGlob.printf("%s%s", dependencies.members.c_str(), NEWLINE);
+	}
+
 	return SKIP;
 }
 
@@ -4257,12 +4260,15 @@ static processing_state show_functions(const std::optional<QualifiedMetaString>&
 
 				FOR DEP IN RDB$DEPENDENCIES
 					WITH DEP.RDB$DEPENDENT_SCHEMA_NAME EQUIV NULLIF(functionName.schema.c_str(), '') AND
-						 DEP.RDB$DEPENDENT_NAME EQ functionName.object.c_str()
-					REDUCED TO DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$DEPENDED_ON_TYPE, DEP.RDB$DEPENDED_ON_NAME
-					SORTED BY DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$DEPENDED_ON_TYPE, DEP.RDB$DEPENDED_ON_NAME
+						 DEP.RDB$DEPENDENT_NAME EQ functionName.object.c_str() AND
+						 DEP.RDB$DEPENDENT_TYPE EQ obj_udf
+					REDUCED TO DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$DEPENDED_ON_TYPE, DEP.RDB$DEPENDED_ON_NAME,
+						DEP.RDB$PACKAGE_NAME
+					SORTED BY DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$DEPENDED_ON_TYPE, DEP.RDB$DEPENDED_ON_NAME,
+						DEP.RDB$PACKAGE_NAME
 				{
 					const QualifiedMetaString dependendOnName(
-						DEP.RDB$DEPENDED_ON_NAME, DEP.RDB$DEPENDED_ON_SCHEMA_NAME);
+						DEP.RDB$DEPENDED_ON_NAME, DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$PACKAGE_NAME);
 
 
 					if (first_dep)
@@ -5294,12 +5300,15 @@ static processing_state show_proc(const std::optional<QualifiedMetaString>& name
 					bool first_dep = true;
 					FOR DEP IN RDB$DEPENDENCIES
 						WITH DEP.RDB$DEPENDENT_SCHEMA_NAME EQUIV NULLIF(procedureName.schema.c_str(), '') AND
-							 DEP.RDB$DEPENDENT_NAME EQ procedureName.object.c_str()
-						REDUCED TO DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$DEPENDED_ON_TYPE, DEP.RDB$DEPENDED_ON_NAME
-						SORTED BY DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$DEPENDED_ON_TYPE, DEP.RDB$DEPENDED_ON_NAME
+							 DEP.RDB$DEPENDENT_NAME EQ procedureName.object.c_str() AND
+							 DEP.RDB$DEPENDENT_TYPE EQ obj_procedure
+						REDUCED TO DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$DEPENDED_ON_TYPE, DEP.RDB$DEPENDED_ON_NAME,
+							DEP.RDB$PACKAGE_NAME
+						SORTED BY DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$DEPENDED_ON_TYPE, DEP.RDB$DEPENDED_ON_NAME,
+							DEP.RDB$PACKAGE_NAME
 					{
 						const QualifiedMetaString dependendOnName(
-							DEP.RDB$DEPENDED_ON_NAME, DEP.RDB$DEPENDED_ON_SCHEMA_NAME);
+							DEP.RDB$DEPENDED_ON_NAME, DEP.RDB$DEPENDED_ON_SCHEMA_NAME, DEP.RDB$PACKAGE_NAME);
 
 						if (first_dep)
 						{
