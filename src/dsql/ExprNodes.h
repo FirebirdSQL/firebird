@@ -1024,6 +1024,96 @@ public:
 };
 
 
+class GroupingNode final : public TypedNode<ValueExprNode, ExprNode::TYPE_GROUPING>
+{
+public:
+	static constexpr FB_SIZE_T MAX_ARGS = 63;
+
+	explicit GroupingNode(MemoryPool& pool, ValueListNode* aArgs = nullptr,
+			bool aDsqlGroupingIdFunction = false)
+		: TypedNode<ValueExprNode, ExprNode::TYPE_GROUPING>(pool),
+		  args(aArgs),
+		  dimIndices(pool),
+		  dsqlContext(nullptr),
+		  dsqlScopeLevel(0),
+		  dsqlGroupingIdFunction(aDsqlGroupingIdFunction),
+		  dsqlResolved(false),
+		  groupingStream(INVALID_STREAM),
+		  maskImpureOffset(0)
+	{
+		setDsqlDesc();
+	}
+
+	static DmlNode* parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp);
+
+	void getChildren(NodeRefsHolder& holder, bool dsql) const override
+	{
+		ValueExprNode::getChildren(holder, dsql);
+		if (dsql)
+			holder.add(args);
+	}
+
+	Firebird::string internalPrint(NodePrinter& printer) const override;
+	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
+	bool dsqlAggregateFinder(AggregateFinder& visitor) override;
+	bool dsqlAggregate2Finder(Aggregate2Finder& visitor) override;
+	bool dsqlInvalidReferenceFinder(InvalidReferenceFinder& visitor) override;
+	bool dsqlFieldFinder(FieldFinder& visitor) override;
+	ValueExprNode* dsqlFieldRemapper(FieldRemapper& visitor) override;
+	void setParameterName(dsql_par* parameter) const override;
+	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
+	void make(DsqlCompilerScratch* dsqlScratch, dsc* desc) override;
+
+	void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc) override;
+	ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override;
+	bool dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const override;
+	bool sameAs(const ExprNode* other, bool ignoreStreams) const override;
+	bool deterministic(thread_db* /*tdbb*/) const override { return true; }
+	bool computable(CompilerScratch* /*csb*/, StreamType /*stream*/,
+		bool /*allowOnlyCurrentStream*/, ValueExprNode* /*value*/ = nullptr) override
+	{
+		return true;
+	}
+	void findDependentFromStreams(const CompilerScratch* /*csb*/,
+		StreamType /*currentStream*/, SortedStreamList* /*streamList*/) override
+	{
+	}
+	void collectStreams(SortedStreamList& /*streamList*/) const override
+	{
+	}
+	ValueExprNode* pass2(thread_db* tdbb, CompilerScratch* csb) override;
+	dsc* execute(thread_db* tdbb, Request* request) const override;
+
+	const char* getDsqlFunctionName() const
+	{
+		return dsqlGroupingIdFunction ? "GROUPING_ID" : "GROUPING";
+	}
+
+	bool returnsInt64() const
+	{
+		return (args && args->items.getCount() > 1) || dimIndices.getCount() > 1;
+	}
+
+	void setDsqlDesc()
+	{
+		if (returnsInt64())
+			dsqlDesc.makeInt64(0);
+		else
+			dsqlDesc.makeLong(0);
+	}
+
+public:
+	NestConst<ValueListNode> args;
+	Firebird::Array<UCHAR> dimIndices;
+	dsql_ctx* dsqlContext;
+	USHORT dsqlScopeLevel;
+	bool dsqlGroupingIdFunction;
+	bool dsqlResolved;
+	StreamType groupingStream;
+	ULONG maskImpureOffset;
+};
+
+
 class LiteralNode final : public TypedNode<ValueExprNode, ExprNode::TYPE_LITERAL>
 {
 public:

@@ -270,5 +270,7 @@ static inline constexpr struct
 	{"within_group_order", zero},	// part of blr_agg_list[_distinct] and blr_agg_function
 	{"package_reference", package_reference},
 	{"invoke_agg_function", custom_agg_function},
+	{"grouping_sets", grouping_sets},
+	{"grouping", grouping},
 	{0, 0}
 };

@@ -128,6 +128,238 @@ public:
 	const StreamType shellStream;	// stream whose fields are used in targetList
 };
 
+class GroupingClause final : public DsqlNode<GroupingClause, ExprNode::TYPE_GROUPING_CLAUSE>
+{
+public:
+	struct Element
+	{
+		enum class Type : UCHAR
+		{
+			SIMPLE,
+			EMPTY,
+			ROLLUP,
+			CUBE,
+			GROUPING_SETS
+		};
+
+		explicit Element(Type aType = Type::SIMPLE, ValueListNode* aItems = nullptr,
+				GroupingClause* aGroupingSets = nullptr)
+			: type(aType),
+			  items(aItems),
+			  groupingSets(aGroupingSets)
+		{
+		}
+
+		Type type = Type::SIMPLE;
+		NestConst<ValueListNode> items;
+		NestConst<GroupingClause> groupingSets;
+	};
+
+	explicit GroupingClause(MemoryPool& pool)
+		: DsqlNode<GroupingClause, ExprNode::TYPE_GROUPING_CLAUSE>(pool),
+		  elements(pool)
+	{
+	}
+
+	GroupingClause* addElement(Element::Type type, ValueListNode* items = nullptr,
+		GroupingClause* groupingSets = nullptr)
+	{
+		elements.add(Element(type, items, groupingSets));
+		return this;
+	}
+
+	GroupingClause* append(GroupingClause* clause)
+	{
+		for (const auto& element : clause->elements)
+			elements.add(element);
+
+		if (legacyGroup && clause->legacyGroup && legacyGroup->items.hasData() &&
+				clause->legacyGroup->items.hasData())
+		{
+			for (auto item = clause->legacyGroup->items.begin();
+				 item != clause->legacyGroup->items.end(); ++item)
+			{
+				legacyGroup->add(*item);
+			}
+		}
+		else
+			legacyGroup = nullptr;
+
+		return this;
+	}
+
+	bool hasAdvancedGrouping() const
+	{
+		return !legacyGroup;
+	}
+
+	void getChildren(NodeRefsHolder& holder, bool dsql) const override
+	{
+		ValueExprNode::getChildren(holder, dsql);
+
+		for (const auto& element : elements)
+		{
+			holder.add(element.items);
+			holder.add(element.groupingSets);
+		}
+	}
+
+	Firebird::string internalPrint(NodePrinter& printer) const override
+	{
+		ValueExprNode::internalPrint(printer);
+
+		NODE_PRINT(printer, legacyGroup);
+		NODE_PRINT(printer, distinct);
+
+		printer.begin("elements");
+
+		unsigned n = 0;
+
+		for (const auto& element : elements)
+		{
+			Firebird::string name;
+			name.printf("element%u", n++);
+
+			printer.begin(name);
+			printer.print("type", static_cast<int>(element.type));
+			printer.print("items", element.items);
+			printer.print("groupingSets", element.groupingSets);
+			printer.end();
+		}
+
+		printer.end();
+
+		return "GroupingClause";
+	}
+
+	GroupingClause* dsqlPass(DsqlCompilerScratch* dsqlScratch) override
+	{
+		GroupingClause* node = FB_NEW_POOL(dsqlScratch->getPool()) GroupingClause(dsqlScratch->getPool());
+
+		for (auto& element : elements)
+		{
+			node->addElement(element.type,
+				Node::doDsqlPass(dsqlScratch, element.items),
+				Node::doDsqlPass(dsqlScratch, element.groupingSets));
+		}
+
+		node->legacyGroup = Node::doDsqlPass(dsqlScratch, legacyGroup);
+		node->distinct = distinct;
+
+		return node;
+	}
+
+	GroupingClause* dsqlFieldRemapper(FieldRemapper& visitor) override
+	{
+		ExprNode::dsqlFieldRemapper(visitor);
+		return this;
+	}
+
+	GroupingClause* pass1(thread_db* tdbb, CompilerScratch* csb) override
+	{
+		ExprNode::pass1(tdbb, csb);
+		return this;
+	}
+
+	GroupingClause* pass2(thread_db* tdbb, CompilerScratch* csb) override
+	{
+		ExprNode::pass2(tdbb, csb);
+		return this;
+	}
+
+public:
+	Firebird::Array<Element> elements;
+	NestConst<ValueListNode> legacyGroup;
+	bool distinct = false;
+};
+
+
+class GroupingSpec final : public Firebird::PermanentStorage, public Printable
+{
+public:
+	struct Dimension final : public Printable
+	{
+		explicit Dimension(MemoryPool&)
+		{
+		}
+
+		Dimension(MemoryPool&, const Dimension& other)
+			: expr(other.expr),
+			  index(other.index)
+		{
+		}
+
+		Firebird::string internalPrint(NodePrinter& printer) const override
+		{
+			NODE_PRINT(printer, expr);
+			NODE_PRINT(printer, index);
+
+			return "GroupingSpec::Dimension";
+		}
+
+		NestConst<ValueExprNode> expr;
+		unsigned index = 0;
+	};
+
+	struct Set final : public Printable
+	{
+		explicit Set(MemoryPool& pool)
+			: dimensions(pool)
+		{
+		}
+
+		Set(MemoryPool& pool, const Set& other)
+			: ordinal(other.ordinal),
+			  dimensions(pool)
+		{
+			dimensions = other.dimensions;
+		}
+
+		Firebird::string internalPrint(NodePrinter& printer) const override
+		{
+			NODE_PRINT(printer, ordinal);
+
+			printer.begin("dimensions");
+
+			unsigned n = 0;
+
+			for (auto dimension = dimensions.begin(); dimension != dimensions.end(); ++dimension)
+			{
+				Firebird::string name;
+				name.printf("%u", n++);
+				printer.print(name, *dimension);
+			}
+
+			printer.end();
+
+			return "GroupingSpec::Set";
+		}
+
+		unsigned ordinal = 0;
+		Firebird::SortedArray<unsigned> dimensions;
+	};
+
+	explicit GroupingSpec(MemoryPool& pool)
+		: PermanentStorage(pool),
+		  dimensions(pool),
+		  sets(pool)
+	{
+	}
+
+	Firebird::string internalPrint(NodePrinter& printer) const override
+	{
+		NODE_PRINT(printer, dimensions);
+		NODE_PRINT(printer, sets);
+		NODE_PRINT(printer, distinct);
+
+		return "GroupingSpec";
+	}
+
+	Firebird::ObjectsArray<Dimension> dimensions;
+	Firebird::ObjectsArray<Set> sets;
+	bool distinct = false;
+};
+
 class PlanNode : public Firebird::PermanentStorage, public Printable
 {
 public:
@@ -530,6 +762,68 @@ private:
 class AggregateSourceNode final : public TypedNode<RecordSourceNode, RecordSourceNode::TYPE_AGGREGATE_SOURCE>
 {
 public:
+	static constexpr FB_SIZE_T MAX_GROUPING_SETS = 4096;
+
+	struct GroupingSet
+	{
+		explicit GroupingSet(MemoryPool& pool)
+			: dims(pool)
+		{
+		}
+
+		GroupingSet(MemoryPool& pool, const GroupingSet& other)
+			: dims(pool)
+		{
+			dims = other.dims;
+		}
+
+		Firebird::Array<USHORT> dims;
+	};
+
+	struct RollupLevel
+	{
+		explicit RollupLevel(MemoryPool& pool)
+			: activeDims(pool)
+		{
+		}
+
+		RollupLevel(MemoryPool& pool, const RollupLevel& other)
+			: prefixLen(other.prefixLen),
+			  repeatCount(other.repeatCount),
+			  activeDims(pool),
+			  aggMap(other.aggMap)
+		{
+			activeDims = other.activeDims;
+		}
+
+		USHORT prefixLen = 0;
+		ULONG repeatCount = 1;
+		Firebird::Array<USHORT> activeDims;
+		NestConst<MapNode> aggMap;
+	};
+
+	struct RollupChain
+	{
+		explicit RollupChain(MemoryPool& pool)
+			: keyDims(pool),
+			  levels(pool)
+		{
+		}
+
+		RollupChain(MemoryPool& pool, const RollupChain& other)
+			: keyDims(pool),
+			  sort(other.sort),
+			  levels(pool)
+		{
+			keyDims = other.keyDims;
+			levels = other.levels;
+		}
+
+		Firebird::Array<USHORT> keyDims;
+		NestConst<SortNode> sort;
+		Firebird::ObjectsArray<RollupLevel> levels;
+	};
+
 	explicit AggregateSourceNode(MemoryPool& pool)
 		: TypedNode<RecordSourceNode, RecordSourceNode::TYPE_AGGREGATE_SOURCE>(pool),
 		  dsqlGroup(NULL),
@@ -537,11 +831,21 @@ public:
 		  group(NULL),
 		  map(NULL),
 		  rse(NULL),
-		  dsqlWindow(false)
+		  groupingSets(pool),
+		  mapDimIndices(pool),
+		  rollupChains(pool),
+		  dsqlWindow(false),
+		  hasGroupingSets(false),
+		  groupingMaskImpure(0)
 	{
 	}
 
-	static AggregateSourceNode* parse(thread_db* tdbb, CompilerScratch* csb);
+	static AggregateSourceNode* parse(thread_db* tdbb, CompilerScratch* csb,
+		SSHORT blrOp = blr_aggregate);
+
+	static void decomposeGroupingSets(MemoryPool& pool,
+		const Firebird::ObjectsArray<GroupingSet>& sets,
+		Firebird::ObjectsArray<RollupChain>& chains);
 
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor);
@@ -579,6 +883,7 @@ private:
 
 public:
 	NestConst<ValueListNode> dsqlGroup;
+	NestConst<GroupingSpec> dsqlGroupingSpec;
 	NestConst<RseNode> dsqlRse;
 	NestConst<SortNode> group;
 	NestConst<MapNode> map;
@@ -587,7 +892,12 @@ private:
 	NestConst<RseNode> rse;
 
 public:
+	Firebird::ObjectsArray<GroupingSet> groupingSets;
+	Firebird::Array<USHORT> mapDimIndices;
+	Firebird::ObjectsArray<RollupChain> rollupChains;
 	bool dsqlWindow;
+	bool hasGroupingSets;
+	ULONG groupingMaskImpure;
 };
 
 class UnionSourceNode final : public TypedNode<RecordSourceNode, RecordSourceNode::TYPE_UNION>
@@ -824,6 +1134,7 @@ public:
 		obj->dsqlWhere = dsqlWhere;
 		obj->dsqlJoinUsing = dsqlJoinUsing;
 		obj->dsqlGroup = dsqlGroup;
+		obj->dsqlGrouping = dsqlGrouping;
 		obj->dsqlHaving = dsqlHaving;
 		obj->dsqlNamedWindows = dsqlNamedWindows;
 		obj->dsqlOrder = dsqlOrder;
@@ -912,6 +1223,7 @@ public:
 	NestConst<BoolExprNode> dsqlWhere;
 	NestConst<ValueListNode> dsqlJoinUsing;
 	NestConst<ValueListNode> dsqlGroup;
+	NestConst<GroupingClause> dsqlGrouping;
 	NestConst<BoolExprNode> dsqlHaving;
 	NestConst<ValueListNode> dsqlOrder;
 	NestConst<RecSourceListNode> dsqlStreams;

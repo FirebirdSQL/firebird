@@ -564,4 +564,12 @@
 #define blr_invoke_agg_function_args					(unsigned char) 3
 #define blr_invoke_agg_function_filter				(unsigned char) 4
 
+#define blr_grouping_sets				(unsigned char) 238
+// subcodes of blr_grouping_sets
+#define blr_grouping_sets_dims			(unsigned char) 1
+#define blr_grouping_sets_sets			(unsigned char) 2
+#define blr_grouping_sets_map			(unsigned char) 3
+
+#define blr_grouping					(unsigned char) 239
+
 #endif // FIREBIRD_IMPL_BLR_H
