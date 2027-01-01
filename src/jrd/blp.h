@@ -214,7 +214,7 @@ static inline constexpr struct
 	{"trim", trim},
 	// New BLR in FB2.1
 	{"init_variable", one_word},
-	{"recurse", union_ops},
+	{"recurse", recurse},
 	{"sys_function", function},
 	// New BLR in FB2.5
 	{"auto_trans", byte_verb},

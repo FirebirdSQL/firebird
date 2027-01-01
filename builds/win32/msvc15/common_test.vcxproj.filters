@@ -15,6 +15,9 @@
     </ResourceCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="..\..\..\src\common\tests\BlrPrintTest.cpp">
+      <Filter>source</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\common\tests\CommonTest.cpp">
       <Filter>source</Filter>
     </ClCompile>
