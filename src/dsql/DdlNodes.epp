@@ -314,6 +314,11 @@ static void checkLttNotInUse(thread_db* tdbb, jrd_tra* transaction, const LocalT
 // its master relations.
 static void checkRelationTempScope(thread_db* tdbb, const QualifiedName& childRelName, const rel_t childType)
 {
+	// RDB$RELATION_CONSTRAINTS has no package, so the query below would find the foreign keys of a
+	// non-packaged table with the same name.
+	if (childRelName.package.hasData())
+		return;
+
 	if (childType != rel_persistent &&
 		childType != rel_temp_preserve &&
 		childType != rel_temp_delete)
@@ -369,6 +374,7 @@ static void checkSpTrigDependency(thread_db* tdbb, const QualifiedName& relation
 		FIRST 1
 		DEP IN RDB$DEPENDENCIES
 		WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ relationName.schema.c_str() AND
+			 DEP.RDB$PACKAGE_NAME EQUIV NULLIF(relationName.package.c_str(), '') AND
 			 DEP.RDB$DEPENDED_ON_NAME EQ relationName.object.c_str() AND
 			 DEP.RDB$DEPENDED_ON_TYPE EQ obj_relation AND
 			 DEP.RDB$FIELD_NAME EQ fieldName.c_str()

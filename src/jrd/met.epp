@@ -253,6 +253,7 @@ void MET_get_relation_field(thread_db* tdbb, MemoryPool& csbPool, const Qualifie
 		RFL IN RDB$RELATION_FIELDS CROSS
 		FLD IN RDB$FIELDS WITH
 			RFL.RDB$SCHEMA_NAME EQ relationName.schema.c_str() AND
+			RFL.RDB$PACKAGE_NAME EQUIV NULLIF(relationName.package.c_str(), '') AND
 			RFL.RDB$RELATION_NAME EQ relationName.object.c_str() AND
 			RFL.RDB$FIELD_NAME EQ fieldName.c_str() AND
 			FLD.RDB$SCHEMA_NAME EQ RFL.RDB$FIELD_SOURCE_SCHEMA_NAME AND
@@ -1266,6 +1267,7 @@ DmlNode* MET_get_dependencies(thread_db* tdbb,
 			RFL IN RDB$RELATION_FIELDS CROSS
 				FLD IN RDB$FIELDS
 				WITH RFL.RDB$SCHEMA_NAME EQ relation->getName().schema.c_str() AND
+					 RFL.RDB$PACKAGE_NAME EQUIV NULLIF(relation->getName().package.c_str(), '') AND
 					 RFL.RDB$RELATION_NAME EQ relation->getName().object.c_str() AND
 					 RFL.RDB$FIELD_NAME EQ object_name.object.c_str() AND
 					 FLD.RDB$SCHEMA_NAME EQ RFL.RDB$FIELD_SOURCE_SCHEMA_NAME AND
@@ -1915,6 +1917,7 @@ ElementBase::ReturnedId MET_lookup_field(thread_db* tdbb, jrd_rel* relation, con
 	FOR(REQUEST_HANDLE request1 TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$RELATION_FIELDS
 		WITH X.RDB$SCHEMA_NAME EQ relation->getName().schema.c_str() AND
+			 X.RDB$PACKAGE_NAME EQUIV NULLIF(relation->getName().package.c_str(), '') AND
 			 X.RDB$RELATION_NAME EQ relation->getName().object.c_str() AND
 			 X.RDB$FIELD_ID NOT MISSING AND
 			 X.RDB$FIELD_NAME EQ name.c_str()
