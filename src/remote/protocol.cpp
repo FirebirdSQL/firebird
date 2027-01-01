@@ -752,7 +752,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 
 	case op_fetch:
 	case op_fetch_scroll:
-		// Keep xdr_is_complete_fetch and xdr_protocol_overhead in sync with this layout.
+		// Keep xdr_can_bypass_queue and xdr_protocol_overhead in sync with this layout.
 		sqldata = &p->p_sqldata;
 		MAP(xdr_short, reinterpret_cast<SSHORT&>(sqldata->p_sqldata_statement));
 		if (!xdr_sql_blr(xdrs, (SLONG) sqldata->p_sqldata_statement,
@@ -1247,47 +1247,74 @@ static bool_t xdr_bytes(RemoteXdr* xdrs, void* bytes, ULONG size)
 }
 
 
-// The caller holds port_que_sync. Do not decode the fetch here: xdr_sql_blr
-// would change the statement while the worker is still opening the cursor.
-bool xdr_is_complete_fetch(const RemoteXdr* xdrs) noexcept
+// The caller holds port_que_sync. Inspect the unread data without moving the
+// receive cursor or calling xdr_sql_blr, which would change the statement.
+bool xdr_can_bypass_queue(const RemoteXdr* xdrs) noexcept
 {
-	// The operation, statement and BLR length can span receive buffers.
-	SLONG header[3];
-	FB_UINT64 size = 0;
-	const auto addBuffer = [&](const void* data, size_t count)
+	const auto port = xdrs->x_public;
+	auto next = port->port_qoffset;
+	const char* data = reinterpret_cast<const char*>(xdrs->x_private);
+	size_t available = xdrs->x_handy;
+
+	// A single XDR field can span several receive buffers.
+	const auto readBytes = [&](void* dest, FB_UINT64 count)
 	{
-		if (size < sizeof(header) && count)
+		auto out = static_cast<UCHAR*>(dest);
+		while (count)
 		{
-			const auto offset = static_cast<size_t>(size);
-			memcpy(reinterpret_cast<UCHAR*>(header) + offset, data,
-				MIN(count, sizeof(header) - offset));
+			if (!available)
+			{
+				if (next == port->port_queue.getCount())
+					return false;
+
+				const auto& buffer = port->port_queue[next++];
+				data = buffer.begin();
+				available = buffer.getCount();
+			}
+
+			const size_t n = count < available ? static_cast<size_t>(count) : available;
+			if (out)
+			{
+				memcpy(out, data, n);
+				out += n;
+			}
+			data += n;
+			available -= n;
+			count -= n;
 		}
-		size += count;
+		return true;
 	};
 
-	addBuffer(xdrs->x_private, xdrs->x_handy);
-
-	const auto port = xdrs->x_public;
-	for (auto i = port->port_qoffset; i < port->port_queue.getCount(); ++i)
+	// Keepalives have no payload. Allow at most one deferred fetch among them.
+	bool haveFetch = false;
+	while (available || next < port->port_queue.getCount())
 	{
-		const auto& buffer = port->port_queue[i];
-		addBuffer(buffer.begin(), buffer.getCount());
+		SLONG header[3];
+		if (!readBytes(header, sizeof(SLONG)))
+			return false;
+
+		const auto op = xdr_peek_long(xdrs, header, sizeof(SLONG));
+		if (op == op_dummy)
+			continue;
+
+		if (haveFetch || (op != op_fetch && op != op_fetch_scroll))
+			return false;
+		haveFetch = true;
+
+		// Read the statement and BLR length, then skip the padded BLR and trailing fields.
+		if (!readBytes(&header[1], sizeof(header) - sizeof(SLONG)))
+			return false;
+
+		ULONG length = xdr_peek_long(xdrs, &header[2], sizeof(SLONG));
+		fixupLength(xdrs, length);
+
+		const auto overhead = xdr_protocol_overhead(static_cast<P_OP>(op));
+		const FB_UINT64 paddedLength = length + FB_UINT64((4 - length) & 3);
+		if (!readBytes(nullptr, paddedLength + overhead - sizeof(header)))
+			return false;
 	}
 
-	if (size < sizeof(header))
-		return false;
-
-	const auto op = xdr_peek_long(xdrs, header, sizeof(header));
-	if (op != op_fetch && op != op_fetch_scroll)
-		return false;
-
-	ULONG length = xdr_peek_long(xdrs, &header[2], sizeof(SLONG));
-	fixupLength(xdrs, length);
-
-	// Require exactly one fetch, including the XDR padding of the BLR.
-	const auto overhead = xdr_protocol_overhead(static_cast<P_OP>(op));
-	const FB_UINT64 paddedLength = length + FB_UINT64((4 - length) & 3);
-	return size == overhead + paddedLength;
+	return true;
 }
 
 

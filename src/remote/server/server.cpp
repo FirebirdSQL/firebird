@@ -7258,16 +7258,16 @@ SSHORT rem_port::asyncReceive(PACKET* asyncPacket, const UCHAR* buffer, SSHORT d
 	{
 		RefMutexGuard queGuard(*port_que_sync, FB_FUNCTION);
 
-		// A deferred execute can leave its first fetch in the queue while the
-		// worker opens the cursor. Only let fb_cancel_raise bypass a complete
-		// fetch. Otherwise the new data may be part of a previous packet.
+		// While the worker is busy, the client can send keepalives and the
+		// first fetch of a deferred execute. Only bypass complete packets.
+		// Otherwise the new data may be part of the previous packet.
 		if (haveRecvData())
 		{
 			if (original_op != op_cancel)
 				return 0;
 
 			const auto kind = xdr_peek_long(port_receive, buffer + sizeof(SLONG), dataSize - sizeof(SLONG));
-			if (kind != fb_cancel_raise || !xdr_is_complete_fetch(port_receive))
+			if (kind != fb_cancel_raise || !xdr_can_bypass_queue(port_receive))
 				return 0;
 		}
 	}
