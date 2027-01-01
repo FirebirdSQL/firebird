@@ -42,11 +42,13 @@ class LocalDeclarationsNode;
 class DeclareCursorNode;
 class DeclareLocalTableNode;
 class DeclareVariableNode;
+class GroupingSpec;
 class ParameterClause;
 class RseNode;
 class SelectExprNode;
 class StmtNode;
 class TypeClause;
+class ValueExprNode;
 class VariableNode;
 class WithClause;
 
@@ -349,6 +351,23 @@ public:
 	USHORT inGroupByClause = 0;				// processing "group by clause"
 	USHORT inHavingClause = 0;				// processing "having clause"
 	USHORT inOrderByClause = 0;				// processing "order by clause"
+	USHORT inAggregateFunction = 0;			// processing aggregate function arguments
+	bool windowAggregate = false;			// direct aggregate of an OVER clause
+
+	// Clause counters span subqueries. Only increases within this query block
+	// restrict the use of its grouping indicators.
+	struct GroupingScope
+	{
+		USHORT level = 0;
+		USHORT whereDepth = 0;
+		USHORT groupByDepth = 0;
+		USHORT aggregateDepth = 0;
+		GroupingSpec* spec = nullptr;
+		ValueListNode* selectList = nullptr;
+	};
+
+	GroupingScope groupingScope;
+
 	USHORT errorHandlers = 0;				// count of active error handlers
 	USHORT clientDialect = 0;				// dialect passed into the API call
 	USHORT inOuterJoin = 0;					// processing inside outer-join part

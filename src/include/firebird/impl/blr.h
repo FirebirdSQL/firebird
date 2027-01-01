@@ -564,4 +564,8 @@
 #define blr_invoke_agg_function_args					(unsigned char) 3
 #define blr_invoke_agg_function_filter				(unsigned char) 4
 
+// Alternative to blr_group_by inside blr_aggregate.
+#define blr_grouping_sets							(unsigned char) 238
+#define blr_grouping_sets_version1					(unsigned char) 1
+
 #endif // FIREBIRD_IMPL_BLR_H

@@ -272,6 +272,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\..\src\jrd\tests\EngineTest.cpp" />
+    <ClCompile Include="..\..\..\src\jrd\tests\GroupingSetsBlrTest.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\..\src\jrd\tests\RecordNumberTest.cpp" />

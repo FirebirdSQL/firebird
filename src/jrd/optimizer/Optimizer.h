@@ -493,6 +493,12 @@ public:
 		return selectivity;
 	}
 
+	// Copy records into and out of the sort buffer and charge for quicksort.
+	static double estimateSortCost(double rows)
+	{
+		return rows * (2 * COST_FACTOR_MEMCOPY + std::log2(rows) * COST_FACTOR_QUICKSORT);
+	}
+
 	static RecordSource* compile(thread_db* tdbb, CompilerScratch* csb, RseNode* rse)
 	{
 		bool firstRows = false;
@@ -512,7 +518,14 @@ public:
 
 	~Optimizer();
 
-	RecordSource* compile(RseNode* subRse, BoolExprNodeStack* parentStack);
+	RecordSource* compile(RseNode* subRse, BoolExprNodeStack* parentStack,
+		GroupingCardinality* grouping = nullptr);
+
+	GroupingSetsStream::Graph* getGroupingGraph() const
+	{
+		return groupingCardinality ? groupingCardinality->graph : nullptr;
+	}
+
 	void compileLocalTable(StreamType stream);
 	void compileRelation(StreamType stream);
 	unsigned decomposeBoolean(BoolExprNode* boolNode, BoolExprNodeStack& stack, bool transformed = false);
@@ -636,6 +649,7 @@ private:
 	CompilerScratch* const csb;
 	RseNode* const rse;
 
+	GroupingCardinality* groupingCardinality = nullptr;
 	bool firstRows = false;					// optimize for first rows
 	double cardinality = 0;					// self or parent cardinality
 
@@ -779,6 +793,7 @@ public:
 
 	InversionCandidate* getInversion();
 	IndexTableScan* getNavigation();
+	static bool checkIndexExpression(const index_desc* idx, const ValueExprNode* node, StreamType stream);
 
 protected:
 	void analyzeNavigation(const InversionCandidateList& inversions);
@@ -786,7 +801,6 @@ protected:
 	bool betterInversion(const InversionCandidate* inv1, const InversionCandidate* inv2,
 						 bool navigation) const;
 	bool checkIndexCondition(index_desc& idx, BooleanList& matches) const;
-	bool checkIndexExpression(const index_desc* idx, ValueExprNode* node) const;
 	InversionNode* composeInversion(InversionNode* node1, InversionNode* node2,
 		InversionNode::Type node_type) const;
 	const Firebird::string& getAlias();
@@ -825,6 +839,7 @@ private:
 	InversionCandidateList inversionCandidates;
 	Firebird::AutoPtr<InversionCandidate> finalCandidate;
 	Firebird::AutoPtr<InversionCandidate> navigationCandidate;
+	unsigned navigationRoot = 0;
 };
 
 

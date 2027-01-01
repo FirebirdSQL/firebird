@@ -16,6 +16,7 @@
  * All Rights Reserved.
  * Contributor(s): ______________________________________.
  * Adriano dos Santos Fernandes - refactored from pass1.cpp, gen.cpp, cmp.cpp, par.cpp and evl.cpp
+ * Karol Bieniaszewski - grouping sets
  */
 
 #include "firebird.h"
@@ -3716,7 +3717,32 @@ bool CastNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other
 	const CastNode* o = nodeAs<CastNode>(other);
 	fb_assert(o);
 
-	return dsqlField == o->dsqlField && format == o->format;
+	if (format != o->format)
+		return false;
+
+	if (dsqlField == o->dsqlField)
+		return true;
+
+	// Match bound grouping expressions by their resolved target type.
+	// Implicit casts introduced by IN lists only have a field descriptor.
+	if (!dsqlScratch->groupingScope.spec || !dsqlField || !o->dsqlField)
+		return false;
+
+	auto left = castDesc;
+	auto right = o->castDesc;
+	if (left.isUnknown())
+		DsqlDescMaker::fromField(&left, dsqlField);
+	if (right.isUnknown())
+		DsqlDescMaker::fromField(&right, o->dsqlField);
+
+	return !left.isUnknown() && DSC_EQUIV(&left, &right, true) &&
+		left.dsc_sub_type == right.dsc_sub_type &&
+		dsqlField->precision == o->dsqlField->precision &&
+		dsqlField->notNull == o->dsqlField->notNull &&
+		dsqlField->fullDomain == o->dsqlField->fullDomain &&
+		dsqlField->fieldSource == o->dsqlField->fieldSource &&
+		dsqlField->typeOfTable == o->dsqlField->typeOfTable &&
+		dsqlField->typeOfName == o->dsqlField->typeOfName;
 }
 
 bool CastNode::sameAs(const ExprNode* other, bool ignoreStreams) const
@@ -7928,7 +7954,110 @@ ValueExprNode* InternalInfoNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 //--------------------
 
 
+string GroupingNode::internalPrint(NodePrinter& printer) const
+{
+	ValueExprNode::internalPrint(printer);
+
+	NODE_PRINT(printer, args);
+	NODE_PRINT(printer, dsqlGroupingIdFunction);
+
+	return "GroupingNode";
+}
+
+void GroupingNode::setParameterName(dsql_par* parameter) const
+{
+	parameter->par_name = parameter->par_alias = getDsqlFunctionName();
+}
+
+void GroupingNode::genBlr(DsqlCompilerScratch* /*dsqlScratch*/)
+{
+	ERRD_post(Arg::Gds(isc_wish_list) << Arg::Gds(isc_random) <<
+			  Arg::Str(string(getDsqlFunctionName()) + " expression was not lowered"));
+}
+
+void GroupingNode::make(DsqlCompilerScratch* /*dsqlScratch*/, dsc* desc)
+{
+	makeDesc(desc);
+}
+
+void GroupingNode::getDesc(thread_db* /*tdbb*/, CompilerScratch* /*csb*/, dsc* desc)
+{
+	makeDesc(desc);
+}
+
+ValueExprNode* GroupingNode::copy(thread_db* tdbb, NodeCopier& copier) const
+{
+	MemoryPool& pool = *tdbb->getDefaultPool();
+	return FB_NEW_POOL(pool) GroupingNode(pool, copier.copy(tdbb, args), dsqlGroupingIdFunction);
+}
+
+bool GroupingNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other,
+	bool ignoreMapCast) const
+{
+	if (!ExprNode::dsqlMatch(dsqlScratch, other, ignoreMapCast))
+		return false;
+
+	const GroupingNode* otherNode = nodeAs<GroupingNode>(other);
+	fb_assert(otherNode);
+
+	if (!args || !otherNode->args)
+		return !args && !otherNode->args;
+
+	if (args->items.getCount() != otherNode->args->items.getCount())
+		return false;
+
+	for (FB_SIZE_T i = 0; i < args->items.getCount(); ++i)
+	{
+		const ValueExprNode* left = args->items[i];
+		const ValueExprNode* right = otherNode->args->items[i];
+
+		if (!PASS1_node_match(dsqlScratch, left, right, ignoreMapCast))
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+bool GroupingNode::sameAs(const ExprNode* other, bool ignoreStreams) const
+{
+	if (!ExprNode::sameAs(other, ignoreStreams))
+		return false;
+
+	const GroupingNode* otherNode = nodeAs<GroupingNode>(other);
+	fb_assert(otherNode);
+
+	if (!args || !otherNode->args)
+		return !args && !otherNode->args;
+
+	if (args->items.getCount() != otherNode->args->items.getCount())
+		return false;
+
+	for (FB_SIZE_T i = 0; i < args->items.getCount(); ++i)
+	{
+		const ValueExprNode* left = args->items[i];
+		const ValueExprNode* right = otherNode->args->items[i];
+
+		if (!left || !right || !left->sameAs(right, ignoreStreams))
+			return false;
+	}
+
+	return true;
+}
+
+dsc* GroupingNode::execute(thread_db* /*tdbb*/, Request* /*request*/) const
+{
+	fb_assert(false);
+	return nullptr;
+}
+
+
+//--------------------
+
+
 static RegisterNode<LiteralNode> regLiteralNode({blr_literal});
+
 
 // Parse a literal value.
 DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR /*blrOp*/)
@@ -7937,31 +8066,51 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 
 	PAR_desc(tdbb, csb, &node->litDesc);
 
+	auto& reader = csb->csb_blr_reader;
 	USHORT l = node->litDesc.dsc_length;
-	USHORT dataLen = l;
+
+	// Zoned values omit padding in BLR. Numeric strings carry their own length.
+	switch (node->litDesc.dsc_dtype)
+	{
+		case dtype_sql_time_tz:
+			l = 6;
+			break;
+		case dtype_timestamp_tz:
+			l = 10;
+			break;
+		case dtype_double:
+		case dtype_dec128:
+		case dtype_int128:
+			l = reader.getWord();
+			break;
+	}
+
+	// Check before reading the literal. At least the next BLR verb (possibly
+	// blr_eoc) must remain after the payload.
+	if (l >= reader.getLength() - reader.getOffset())
+		(Arg::Gds(isc_invalid_blr) << Arg::Num(reader.getOffset())).raise();
+
+	USHORT dataLen = node->litDesc.dsc_length;
 	if (dataLen < sizeof(Decimal128))
 		dataLen = sizeof(Decimal128);	// we anyway have min.allocation size == 16
 	UCHAR* p = FB_NEW_POOL(csb->csb_pool) UCHAR[dataLen];
 	node->litDesc.dsc_address = p;
 	node->litDesc.dsc_flags = 0;
-	const UCHAR* q = csb->csb_blr_reader.getPos();
+	const UCHAR* q = reader.getPos();
 
 	switch (node->litDesc.dsc_dtype)
 	{
 		case dtype_short:
-			l = 2;
 			*(SSHORT*) p = (SSHORT) gds__vax_integer(q, l);
 			break;
 
 		case dtype_long:
 		case dtype_sql_date:
 		case dtype_sql_time:
-			l = 4;
 			*(SLONG*) p = gds__vax_integer(q, l);
 			break;
 
 		case dtype_sql_time_tz:
-			l = 6;
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
@@ -7970,7 +8119,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			break;
 
 		case dtype_timestamp:
-			l = 8;
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
@@ -7978,7 +8126,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			break;
 
 		case dtype_timestamp_tz:
-			l = 10;
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
@@ -7990,7 +8137,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			break;
 
 		case dtype_int64:
-			l = sizeof(SINT64);
 			*(SINT64*) p = isc_portable_integer(q, l);
 			break;
 
@@ -8001,13 +8147,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			// The double literal could potentially be used for any numeric literal - the value is
 			// passed as if it were a text string. Convert the numeric string to its binary value
 			// (int64, long or double as appropriate).
-
-			l = csb->csb_blr_reader.getWord();
-			q = csb->csb_blr_reader.getPos();
-
-			unsigned int offset = csb->csb_blr_reader.getOffset();
-			if (offset + l > csb->csb_blr_reader.getLength())
-				(Arg::Gds(isc_invalid_blr) << Arg::Num(offset)).raise();
 
 			SSHORT scale = 0;
 			UCHAR dtype = CVT_get_numeric(q, l, &scale, p);
@@ -8040,7 +8179,6 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			break;
 
 		case dtype_boolean:
-			l = 1;
 			*p = *q;
 			break;
 
@@ -8048,7 +8186,7 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			fb_assert(FALSE);
 	}
 
-	csb->csb_blr_reader.seekForward(l);
+	reader.seekForward(l);
 
 	return node;
 }
@@ -8874,7 +9012,9 @@ string DsqlMapNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* DsqlMapNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
-	return FB_NEW_POOL(dsqlScratch->getPool()) DsqlMapNode(dsqlScratch->getPool(), context, map);
+	auto result = FB_NEW_POOL(dsqlScratch->getPool()) DsqlMapNode(dsqlScratch->getPool(), context, map);
+	result->nameSource = nameSource;
+	return result;
 }
 
 bool DsqlMapNode::dsqlAggregateFinder(AggregateFinder& visitor)
@@ -8932,25 +9072,35 @@ ValueExprNode* DsqlMapNode::dsqlFieldRemapper(FieldRemapper& visitor)
 	}
 
 	if (visitor.window && context->ctx_scope_level == visitor.context->ctx_scope_level)
-		return PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
+	{
+		auto mapped = PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
+		mapped->nameSource = nameSource;
+		return mapped;
+	}
 
 	return this;
 }
 
 void DsqlMapNode::setParameterName(dsql_par* parameter) const
 {
-	const ValueExprNode* nestNode = map->map_node;
-	const DsqlMapNode* mapNode;
+	const ValueExprNode* nestNode = this;
 
-	while ((mapNode = nodeAs<DsqlMapNode>(nestNode)))
+	while (const auto mapNode = nodeAs<DsqlMapNode>(nestNode))
 	{
-		// Skip all the DsqlMapNodes.
+		// A grouping set maps the whole expression. Use the name of this
+		// occurrence even if the underlying map entry is shared.
+		if (mapNode->nameSource)
+		{
+			mapNode->nameSource->setParameterName(parameter);
+			return;
+		}
+
 		nestNode = mapNode->map->map_node;
 	}
 
 	const char* nameAlias = NULL;
 	const FieldNode* fieldNode = NULL;
-	const ValueExprNode* alias;
+	const ValueExprNode* alias = nullptr;
 
 	const AggNode* aggNode;
 	const DsqlAliasNode* aliasNode;
@@ -8964,7 +9114,6 @@ void DsqlMapNode::setParameterName(dsql_par* parameter) const
 	{
 		parameter->par_alias = aliasNode->name;
 		alias = aliasNode->value;
-		fieldNode = nodeAs<FieldNode>(alias);
 	}
 	else if ((literalNode = nodeAs<LiteralNode>(nestNode)))
 		literalNode->setParameterName(parameter);
@@ -8974,10 +9123,21 @@ void DsqlMapNode::setParameterName(dsql_par* parameter) const
 	{
 		parameter->par_alias = derivedField->name;
 		alias = derivedField->value;
-		fieldNode = nodeAs<FieldNode>(alias);
 	}
 	else if ((fieldNode = nodeAs<FieldNode>(nestNode)))
 		nameAlias = fieldNode->dsqlField->fld_name.c_str();
+
+	if (alias)
+	{
+		// A UNION can map an alias wrapped around the grouping map.
+		if (const auto mapped = nodeAs<DsqlMapNode>(alias); mapped && mapped->nameSource)
+		{
+			nestNode->setParameterName(parameter);
+			return;
+		}
+
+		fieldNode = nodeAs<FieldNode>(alias);
+	}
 
 	const dsql_ctx* context = NULL;
 	const dsql_fld* field;
@@ -9871,7 +10031,7 @@ ValueExprNode* OverNode::dsqlFieldRemapper(FieldRemapper& visitor)
 			for (auto child : holder.refs)
 			{
 				if (*child)
-					*child = (*child)->dsqlFieldRemapper(visitor);
+					*child = visitor.visit(*child);
 			}
 
 			doDsqlFieldRemapper(visitor, window);
@@ -9937,7 +10097,15 @@ ValueExprNode* OverNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	else
 		refWindow = window;
 
-	ValueExprNode* const compiledAggExpr = doDsqlPass(dsqlScratch, aggExpr);
+	ValueExprNode* compiledAggExpr;
+	{
+		// A window aggregate consumes already grouped rows. Its arguments
+		// and FILTER can reference indicators from the underlying grouping.
+		AutoSetRestore<bool> windowAggregate(&dsqlScratch->windowAggregate,
+			dsqlScratch->groupingScope.spec != nullptr);
+		compiledAggExpr = doDsqlPass(dsqlScratch, aggExpr);
+	}
+
 	const auto aggNode = nodeAs<AggNode>(compiledAggExpr);
 
 	if (!aggNode)

@@ -49,6 +49,11 @@ public:
 		return count;
 	}
 
+	bool hasSpilled() const
+	{
+		return spilled;
+	}
+
 	Record* getTempRecord()
 	{
 		return record.get();

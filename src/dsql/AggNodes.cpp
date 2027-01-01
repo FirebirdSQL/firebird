@@ -123,6 +123,16 @@ AggNode* AggNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 				  Arg::Gds(isc_dsql_agg_ref_err));
 	}
 
+	if (dsqlScratch->windowAggregate)
+	{
+		// A nested ordinary aggregate still sees the ungrouped input.
+		AutoSetRestore<bool> windowAggregate(&dsqlScratch->windowAggregate, false);
+		return dsqlCopy(dsqlScratch);
+	}
+
+	AutoSetRestore<USHORT> autoInAggregateFunction(&dsqlScratch->inAggregateFunction,
+		static_cast<USHORT>(dsqlScratch->inAggregateFunction + 1));
+
 	return dsqlCopy(dsqlScratch);
 }
 
@@ -304,16 +314,7 @@ ValueExprNode* AggNode::dsqlFieldRemapper(FieldRemapper& visitor)
 			return PASS1_post_map(visitor.dsqlScratch, this, visitor.context, visitor.windowNode);
 	}
 
-	NodeRefsHolder holder(visitor.getPool());
-	getChildren(holder, true);
-
-	for (auto i : holder.refs)
-	{
-		if (*i)
-			*i = (*i)->dsqlFieldRemapper(visitor);
-	}
-
-	return this;
+	return ValueExprNode::dsqlFieldRemapper(visitor);
 }
 
 bool AggNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const
@@ -407,6 +408,47 @@ void AggNode::aggInit(thread_db* tdbb, Request* request) const
 	}
 }
 
+// The value has already been evaluated and checked for NULL. ROLLUP can
+// replay the same argument for several groups without running its expression again.
+void AggNode::putDistinct(thread_db* tdbb, Request* request, dsc* desc) const
+{
+	fb_assert(distinct && asb && desc);
+
+	impure_agg_sort* asbImpure = request->getImpure<impure_agg_sort>(asb->impure);
+	UCHAR* data;
+	asbImpure->iasb_sort->put(tdbb, reinterpret_cast<ULONG**>(&data));
+
+	MOVE_CLEAR(data, asb->length);
+
+	if (asb->intl)
+	{
+		// Convert to an international byte array.
+		dsc to;
+		to.dsc_dtype = dtype_text;
+		to.dsc_flags = 0;
+		to.dsc_sub_type = 0;
+		to.dsc_scale = 0;
+		to.setTextType(ttype_sort_key);
+		to.dsc_length = asb->keyItems[0].getSkdLength();
+		to.dsc_address = data;
+		INTL_string_to_key(tdbb, INTL_TEXT_TO_INDEX(desc->getTextType()),
+			desc, &to, INTL_KEY_UNIQUE);
+	}
+
+	dsc toDesc = asb->desc;
+	toDesc.dsc_address = data +
+		(asb->intl ? asb->keyItems[1].getSkdOffset() : 0);
+	MOV_move(tdbb, desc, &toDesc);
+
+	// dimitr:	Here we add a monotonically increasing value to the sort record.
+	// 			It allows the record to look more random than it was originally.
+	//			This helps the quick sort algorithm to avoid the worst-case of
+	//			all equal values (see CORE-214).
+
+	ULONG* const pDummy = reinterpret_cast<ULONG*>(data + asb->length - sizeof(ULONG));
+	*pDummy = asbImpure->iasb_dummy++;
+}
+
 bool AggNode::aggPass(thread_db* tdbb, Request* request) const
 {
 	dsc* desc = NULL;
@@ -419,43 +461,7 @@ bool AggNode::aggPass(thread_db* tdbb, Request* request) const
 
 		if (distinct)
 		{
-			fb_assert(asb);
-
-			// "Put" the value to sort.
-			impure_agg_sort* asbImpure = request->getImpure<impure_agg_sort>(asb->impure);
-			UCHAR* data;
-			asbImpure->iasb_sort->put(tdbb, reinterpret_cast<ULONG**>(&data));
-
-			MOVE_CLEAR(data, asb->length);
-
-			if (asb->intl)
-			{
-				// Convert to an international byte array.
-				dsc to;
-				to.dsc_dtype = dtype_text;
-				to.dsc_flags = 0;
-				to.dsc_sub_type = 0;
-				to.dsc_scale = 0;
-				to.setTextType(ttype_sort_key);
-				to.dsc_length = asb->keyItems[0].getSkdLength();
-				to.dsc_address = data;
-				INTL_string_to_key(tdbb, INTL_TEXT_TO_INDEX(desc->getTextType()),
-					desc, &to, INTL_KEY_UNIQUE);
-			}
-
-			dsc toDesc = asb->desc;
-			toDesc.dsc_address = data +
-				(asb->intl ? asb->keyItems[1].getSkdOffset() : 0);
-			MOV_move(tdbb, desc, &toDesc);
-
-			// dimitr:	Here we add a monotonically increasing value to the sort record.
-			// 			It allows the record to look more random than it was originally.
-			//			This helps the quick sort algorithm to avoid the worst-case of
-			//			all equal values (see CORE-214).
-
-			ULONG* const pDummy = reinterpret_cast<ULONG*>(data + asb->length - sizeof(ULONG));
-			*pDummy = asbImpure->iasb_dummy++;
-
+			putDistinct(tdbb, request, desc);
 			return true;
 		}
 		else if (sort)
@@ -1564,7 +1570,7 @@ AggNode* AnyValueAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
 static AggNode::Register<AvgAggNode> avgAggInfo("AVG", blr_agg_average, blr_agg_average_distinct);
 
 AvgAggNode::AvgAggNode(MemoryPool& pool, bool aDistinct, bool aDialect1, ValueExprNode* aArg)
-	: AggNode(pool, avgAggInfo, aDistinct, aDialect1, aArg),
+	: StatefulAggNode(pool, avgAggInfo, aDistinct, aDialect1, aArg),
 	  tempImpure(0)
 {
 }
@@ -1629,6 +1635,7 @@ void AvgAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 void AvgAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	arg->getDesc(tdbb, csb, desc);
+	m_inputType = desc->dsc_dtype;
 	outputDesc(desc);
 
 	switch (desc->dsc_dtype)
@@ -1755,36 +1762,80 @@ string AvgAggNode::internalPrint(NodePrinter& printer) const
 	return "AvgAggNode";
 }
 
+const StatefulAggNode* AvgAggNode::getIndependentAgg() const
+{
+	const bool supported = (DTYPE_IS_EXACT(m_inputType) && m_inputType != dtype_int128) ||
+		DTYPE_IS_APPROX(m_inputType);
+	return supported && !distinct && !sort && !dialect1 ? this : nullptr;
+}
+
+bool AvgAggNode::supportsMerge() const
+{
+	return DTYPE_IS_EXACT(m_inputType) && getIndependentAgg();
+}
+
+void AvgAggNode::initState(impure_value_ex& state) const
+{
+	if (dialect1)
+		state.make_double(0);
+	else
+		state.make_int64(0, nodScale);
+}
+
+void AvgAggNode::addValue(thread_db* tdbb, State& state, const dsc* value) const
+{
+	addToTotal(tdbb, state, value);
+}
+
+void AvgAggNode::mergeStates(thread_db* tdbb, State& target, const State& source) const
+{
+	// An average is a sum and its non-NULL count. Divide only at output.
+	if (source.vlux_count)
+		addToTotal(tdbb, target, &source.vlu_desc, source.vlux_count);
+}
+
+static Int128 averageInt128(const impure_value_ex& state)
+{
+	fb_assert(state.vlu_desc.dsc_dtype == dtype_int128 && state.vlux_count);
+	Int128 divisor;
+	divisor.set(state.vlux_count, 0);
+	return state.vlu_misc.vlu_int128.div(divisor, 0);
+}
+
+dsc* AvgAggNode::getResult(impure_value_ex& state, impure_value& temp) const
+{
+	if (!state.vlux_count)
+		return nullptr;
+
+	if (DTYPE_IS_APPROX(m_inputType))
+	{
+		fb_assert(state.vlu_desc.dsc_dtype == dtype_double);
+		temp.make_double(state.vlu_misc.vlu_double / state.vlux_count);
+		return &temp.vlu_desc;
+	}
+
+	// Exact inputs through BIGINT use an INT128 total and return a scaled BIGINT.
+	temp.make_int64(averageInt128(state).toInt64(0), nodScale);
+	return &temp.vlu_desc;
+}
+
 void AvgAggNode::aggInit(thread_db* tdbb, Request* request) const
 {
 	AggNode::aggInit(tdbb, request);
-
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
-	if (dialect1)
-	{
-		impure->vlu_desc.makeDouble(&impure->vlu_misc.vlu_double);
-		impure->vlu_misc.vlu_double = 0;
-	}
-	else
-	{
-		// Initialize the result area as an int64. If the field being aggregated is approximate
-		// numeric, the first call to add will convert the descriptor.
-		impure->make_int64(0, nodScale);
-	}
+	initState(*request->getImpure<impure_value_ex>(impureOffset));
 }
 
 void AvgAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 {
 	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-	if (impure->vlux_count++ == 0)		// first call to aggPass()
+	if (!impure->vlux_count)	// first call to aggPass()
 	{
 		impure_value_ex* impureTemp = request->getImpure<impure_value_ex>(tempImpure);
 		impureTemp->vlu_desc = *desc;
 		outputDesc(&impureTemp->vlu_desc);
 	}
 
-	ArithmeticNode::add(tdbb, desc, &impure->vlu_desc, impure, blr_add, dialect1, nodScale, nodFlags);
+	addToTotal(tdbb, *impure, desc);
 }
 
 bool AvgAggNode::supportsAggRemove(bool /*ignoreOrder*/) const
@@ -1825,8 +1876,7 @@ dsc* AvgAggNode::aggExecute(thread_db* tdbb, Request* request) const
 	}
 	else if (!dialect1 && impure->vlu_desc.dsc_dtype == dtype_int128)
 	{
-		i128.set(impure->vlux_count, 0);
-		i128 = ((Int128*) impure->vlu_desc.dsc_address)->div(i128, 0);
+		i128 = averageInt128(*impure);
 		if (dtype == dtype_int128)
 			temp.makeInt128(impure->vlu_desc.dsc_scale, &i128);
 		else
@@ -1971,6 +2021,19 @@ void ListAggNode::aggInit(thread_db* tdbb, Request* request) const
 	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
 	impure->vlu_blob = NULL;
 	impure->vlu_desc.dsc_dtype = 0;
+}
+
+void ListAggNode::aggFinish(thread_db* tdbb, Request* request) const
+{
+	AggNode::aggFinish(tdbb, request);
+
+	// If accumulation failed, the partial blob never reached execute().
+	const auto impure = request->getImpure<impure_value_ex>(impureOffset);
+	if (auto blob = impure->vlu_blob)
+	{
+		impure->vlu_blob = nullptr;
+		blob->BLB_cancel(tdbb);
+	}
 }
 
 void ListAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
@@ -2956,12 +3019,139 @@ AggNode* RankAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
 //--------------------
 
 
+bool AggregateState::init(const AggNode& node)
+{
+	fb_assert(!m_node);
+	m_node = node.getIndependentAgg();
+	if (!m_node)
+		return false;
+
+	m_value.vlux_count = 0;
+	m_value.minPrefix = m_value.maxPrefix = 0;
+	m_node->initState(m_value);
+	return true;
+}
+
+void AggregateState::pass(thread_db* tdbb, Request* request)
+{
+	fb_assert(m_node);
+	// FILTER is part of the argument expression, including for COUNT(*).
+	accumulate(tdbb, m_node->arg ? EVL_expr(tdbb, request, m_node->arg) : nullptr);
+}
+
+void AggregateState::accumulate(thread_db* tdbb, const dsc* value)
+{
+	fb_assert(m_node);
+	if (value || !m_node->arg)
+		m_node->addValue(tdbb, m_value, value);
+}
+
+bool AggregateState::merge(thread_db* tdbb, const AggregateState& source)
+{
+	// Node identity covers the argument, FILTER, dialect, type and scale.
+	if (!m_node || m_node != source.m_node || this == &source || !m_node->supportsMerge())
+		return false;
+
+	m_node->mergeStates(tdbb, m_value, source.m_value);
+	return true;
+}
+
+void AggregateState::storePartial(UCHAR* dest) const
+{
+	fb_assert(m_node && m_node->supportsPartial());
+	Partial partial = {};
+	partial.count = m_value.vlux_count;
+	partial.minPrefix = m_value.minPrefix;
+	partial.maxPrefix = m_value.maxPrefix;
+
+	// COUNT stores its counter in the value even when vlux_count is zero.
+	const auto& desc = m_value.vlu_desc;
+	if (desc.dsc_dtype)
+	{
+		if (desc.dsc_length > sizeof(partial.value))
+			fatal_exception::raise("Aggregate value exceeds partial state capacity");
+
+		partial.dtype = desc.dsc_dtype;
+		partial.scale = desc.dsc_scale;
+		partial.length = desc.dsc_length;
+		partial.subType = desc.dsc_sub_type;
+		memcpy(partial.value, desc.dsc_address, partial.length);
+	}
+
+	memcpy(dest, &partial, sizeof(partial));
+}
+
+void AggregateState::mergePartial(thread_db* tdbb, const UCHAR* src)
+{
+	fb_assert(m_node && m_node->supportsPartial());
+	Partial partial;
+	memcpy(&partial, src, sizeof(partial));
+
+	// Restore the descriptor in aligned local storage, never in the record buffer.
+	Value state = {};
+	state.vlux_count = partial.count;
+	state.minPrefix = partial.minPrefix;
+	state.maxPrefix = partial.maxPrefix;
+	if (partial.dtype)
+	{
+		auto& desc = state.vlu_desc;
+		desc.dsc_dtype = partial.dtype;
+		desc.dsc_scale = partial.scale;
+		desc.dsc_length = partial.length;
+		desc.dsc_sub_type = partial.subType;
+		desc.dsc_address = reinterpret_cast<UCHAR*>(&state.vlu_misc);
+		memcpy(desc.dsc_address, partial.value, partial.length);
+	}
+
+	m_node->mergeStates(tdbb, m_value, state);
+}
+
+dsc* AggregateState::result(impure_value& temp)
+{
+	fb_assert(m_node);
+	return m_node->getResult(m_value, temp);
+}
+
+void AggregateState::finish()
+{
+	// Fixed-size states own no external resources, even on an aborted group.
+	m_node = nullptr;
+	m_value.vlu_desc.clear();
+}
+
+
+static SINT64 addCounts(SINT64 left, SINT64 right)
+{
+	fb_assert(left >= 0 && right >= 0);
+	if (left > MAX_SINT64 - right)
+		ERR_post(Arg::Gds(isc_exception_integer_overflow));
+
+	return left + right;
+}
+
+void StatefulAggNode::addToTotal(thread_db* tdbb, impure_value_ex& state, const dsc* value,
+	SINT64 count) const
+{
+	const auto total = addCounts(state.vlux_count, count);
+	ArithmeticNode::add(tdbb, value, &state.vlu_desc, &state, blr_add, dialect1, nodScale, nodFlags);
+	state.vlux_count = total;
+}
+
+dsc* StatefulAggNode::getResult(impure_value_ex& state, impure_value& /*temp*/) const
+{
+	return state.vlux_count ? &state.vlu_desc : nullptr;
+}
+
+
+//--------------------
+
+
 static RegisterNode<CountAggNode> regCountAggNodeLegacy({blr_agg_count});
 
 static AggNode::Register<CountAggNode> countAggInfo("COUNT", blr_agg_count2, blr_agg_count_distinct);
 
 CountAggNode::CountAggNode(MemoryPool& pool, bool aDistinct, bool aDialect1, ValueExprNode* aArg)
-	: AggNode(pool, countAggInfo, aDistinct, aDialect1, aArg)
+	: StatefulAggNode(pool, countAggInfo, aDistinct, aDialect1, aArg)
 {
 }
 
@@ -3017,22 +3207,49 @@ string CountAggNode::internalPrint(NodePrinter& printer) const
 }
 
 //// TODO: Improve count(*) in local tables.
+const StatefulAggNode* CountAggNode::getIndependentAgg() const
+{
+	return !distinct && !sort && !dialect1 ? this : nullptr;
+}
+
+bool CountAggNode::supportsMerge() const
+{
+	return getIndependentAgg() != nullptr;
+}
+
+void CountAggNode::initState(impure_value_ex& state) const
+{
+	state.make_int64(0);
+}
+
+void CountAggNode::addValue(thread_db* /*tdbb*/, State& state, const dsc* /*value*/) const
+{
+	state.vlu_misc.vlu_int64 = addCounts(state.vlu_misc.vlu_int64, 1);
+}
+
+void CountAggNode::mergeStates(thread_db* /*tdbb*/, State& target, const State& source) const
+{
+	target.vlu_misc.vlu_int64 = addCounts(target.vlu_misc.vlu_int64, source.vlu_misc.vlu_int64);
+}
+
+dsc* CountAggNode::getResult(impure_value_ex& state, impure_value& /*temp*/) const
+{
+	return &state.vlu_desc;
+}
+
 void CountAggNode::aggInit(thread_db* tdbb, Request* request) const
 {
 	AggNode::aggInit(tdbb, request);
-
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-	impure->make_int64(0);
+	initState(*request->getImpure<impure_value_ex>(impureOffset));
 }
 
 void CountAggNode::aggPass(thread_db* /*tdbb*/, Request* request, dsc* /*desc*/) const
 {
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
+	auto& value = request->getImpure<impure_value_ex>(impureOffset)->vlu_misc;
 	if (dialect1)
-		++impure->vlu_misc.vlu_long;
+		++value.vlu_long;
 	else
-		++impure->vlu_misc.vlu_int64;
+		value.vlu_int64 = addCounts(value.vlu_int64, 1);
 }
 
 bool CountAggNode::supportsAggRemove(bool /*ignoreOrder*/) const
@@ -3052,12 +3269,8 @@ void CountAggNode::aggRemove(thread_db* /*tdbb*/, Request* request, dsc* /*desc*
 
 dsc* CountAggNode::aggExecute(thread_db* /*tdbb*/, Request* request) const
 {
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
-	if (!impure->vlu_desc.dsc_dtype)
-		return NULL;
-
-	return &impure->vlu_desc;
+	auto& desc = request->getImpure<impure_value_ex>(impureOffset)->vlu_desc;
+	return desc.dsc_dtype ? &desc : nullptr;
 }
 
 AggNode* CountAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
@@ -3073,7 +3286,7 @@ AggNode* CountAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
 static AggNode::Register<SumAggNode> sumAggInfo("SUM", blr_agg_total, blr_agg_total_distinct);
 
 SumAggNode::SumAggNode(MemoryPool& pool, bool aDistinct, bool aDialect1, ValueExprNode* aArg)
-	: AggNode(pool, sumAggInfo, aDistinct, aDialect1, aArg)
+	: StatefulAggNode(pool, sumAggInfo, aDistinct, aDialect1, aArg)
 {
 }
 
@@ -3150,6 +3363,7 @@ void SumAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 void SumAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	arg->getDesc(tdbb, csb, desc);
+	m_inputType = desc->dsc_dtype;
 
 	if (DTYPE_IS_DECFLOAT(desc->dsc_dtype))
 	{
@@ -3285,28 +3499,80 @@ string SumAggNode::internalPrint(NodePrinter& printer) const
 	return "SumAggNode";
 }
 
+const StatefulAggNode* SumAggNode::getIndependentAgg() const
+{
+	const bool supported = DTYPE_IS_EXACT(m_inputType) || DTYPE_IS_APPROX(m_inputType);
+	return supported && !distinct && !sort && !dialect1 ? this : nullptr;
+}
+
+bool SumAggNode::supportsRollup() const
+{
+	// An INT128 input has no wider accumulator. A new subtotal order
+	// can introduce or hide an intermediate overflow.
+	return m_inputType != dtype_int128;
+}
+
+bool SumAggNode::supportsMerge() const
+{
+	return DTYPE_IS_EXACT(m_inputType) && supportsRollup() && getIndependentAgg();
+}
+
+void SumAggNode::initState(impure_value_ex& state) const
+{
+	if (dialect1)
+		state.make_long(0);
+	else
+	{
+		// The first addition promotes the accumulator when required by the argument type.
+		state.make_int64(0, nodScale);
+	}
+}
+
+void SumAggNode::addValue(thread_db* tdbb, State& state, const dsc* value) const
+{
+	addToTotal(tdbb, state, value);
+	if (!(nodFlags & (FLAG_INT128 | FLAG_DOUBLE)))
+	{
+		state.minPrefix = MIN(state.minPrefix, state.vlu_misc.vlu_int64);
+		state.maxPrefix = MAX(state.maxPrefix, state.vlu_misc.vlu_int64);
+	}
+}
+
+void SumAggNode::mergeStates(thread_db* tdbb, State& target, const State& source) const
+{
+	if (!source.vlux_count)
+		return;
+
+	if (nodFlags & FLAG_INT128)
+	{
+		// At most MAX_SINT64 inputs of type BIGINT always fit in INT128.
+		addToTotal(tdbb, target, &source.vlu_desc, source.vlux_count);
+		return;
+	}
+
+	// A partial sum can hide an intermediate overflow, e.g. MAX + (1 - 1).
+	// Translate both extremes of the source's running sum before appending it.
+	const auto base = target.vlu_misc.vlu_int64;
+	if ((base > 0 && source.maxPrefix > MAX_SINT64 - base) ||
+		(base < 0 && source.minPrefix < MIN_SINT64 - base))
+	{
+		ERR_post(Arg::Gds(isc_exception_integer_overflow));
+	}
+
+	addToTotal(tdbb, target, &source.vlu_desc, source.vlux_count);
+	target.minPrefix = MIN(target.minPrefix, base + source.minPrefix);
+	target.maxPrefix = MAX(target.maxPrefix, base + source.maxPrefix);
+}
+
 void SumAggNode::aggInit(thread_db* tdbb, Request* request) const
 {
 	AggNode::aggInit(tdbb, request);
-
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
-	if (dialect1)
-		impure->make_long(0);
-	else
-	{
-		// Initialize the result area as an int64. If the field being aggregated is approximate
-		// numeric, the first call to add will convert the descriptor to double.
-		impure->make_int64(0, nodScale);
-	}
+	initState(*request->getImpure<impure_value_ex>(impureOffset));
 }
 
 void SumAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 {
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-	++impure->vlux_count;
-
-	ArithmeticNode::add(tdbb, desc, &impure->vlu_desc, impure, blr_add, dialect1, nodScale, nodFlags);
+	addToTotal(tdbb, *request->getImpure<impure_value_ex>(impureOffset), desc);
 }
 
 bool SumAggNode::supportsAggRemove(bool /*ignoreOrder*/) const
@@ -3325,12 +3591,8 @@ void SumAggNode::aggRemove(thread_db* tdbb, Request* request, dsc* desc) const
 
 dsc* SumAggNode::aggExecute(thread_db* /*tdbb*/, Request* request) const
 {
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-
-	if (!impure->vlux_count)
-		return NULL;
-
-	return &impure->vlu_desc;
+	auto state = request->getImpure<impure_value_ex>(impureOffset);
+	return state->vlux_count ? &state->vlu_desc : nullptr;
 }
 
 AggNode* SumAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
@@ -3347,7 +3609,7 @@ static AggNode::Register<MaxMinAggNode> maxAggInfo("MAX", blr_agg_max);
 static AggNode::Register<MaxMinAggNode> minAggInfo("MIN", blr_agg_min);
 
 MaxMinAggNode::MaxMinAggNode(MemoryPool& pool, MaxMinType aType, ValueExprNode* aArg)
-	: AggNode(pool, (aType == MaxMinAggNode::TYPE_MAX ? maxAggInfo : minAggInfo), false, false, aArg),
+	: StatefulAggNode(pool, (aType == MaxMinAggNode::TYPE_MAX ? maxAggInfo : minAggInfo), false, false, aArg),
 	  type(aType)
 {
 }
@@ -3368,6 +3630,11 @@ void MaxMinAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 void MaxMinAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	arg->getDesc(tdbb, csb, desc);
+	// Keep values with collations, alternate representations (time zones),
+	// floating-point exceptions or external storage on the ordinary path.
+	m_fixed = desc->isExact() || desc->dsc_dtype == dtype_boolean ||
+		desc->dsc_dtype == dtype_sql_date || desc->dsc_dtype == dtype_sql_time ||
+		desc->dsc_dtype == dtype_timestamp;
 }
 
 ValueExprNode* MaxMinAggNode::copy(thread_db* tdbb, NodeCopier& copier) const
@@ -3522,12 +3789,37 @@ void MaxMinAggNode::prepareAggRemove(CompilerScratch* csb)
 		queueImpure = csb->allocImpure<QueueImpure>();
 }
 
+const StatefulAggNode* MaxMinAggNode::getIndependentAgg() const
+{
+	return m_fixed && !distinct && !sort && !indexed && !queueImpure ? this : nullptr;
+}
+
+bool MaxMinAggNode::supportsMerge() const
+{
+	return getIndependentAgg() != nullptr;
+}
+
+void MaxMinAggNode::initState(impure_value_ex& state) const
+{
+	state.vlu_desc.dsc_dtype = 0;
+}
+
+void MaxMinAggNode::addValue(thread_db* tdbb, State& state, const dsc* value) const
+{
+	consider(tdbb, state, value);
+	state.vlux_count = 1;	// Only presence matters for MIN/MAX.
+}
+
+void MaxMinAggNode::mergeStates(thread_db* tdbb, State& target, const State& source) const
+{
+	if (source.vlux_count)
+		addValue(tdbb, target, &source.vlu_desc);
+}
+
 void MaxMinAggNode::aggInit(thread_db* tdbb, Request* request) const
 {
 	AggNode::aggInit(tdbb, request);
-
-	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
-	impure->vlu_desc.dsc_dtype = 0;
+	initState(*request->getImpure<impure_value_ex>(impureOffset));
 
 	if (queueImpure)
 	{
@@ -3599,16 +3891,20 @@ void MaxMinAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 		}
 	}
 
-	if (!impure->vlu_desc.dsc_dtype)
+	consider(tdbb, *impure, desc);
+}
+
+void MaxMinAggNode::consider(thread_db* tdbb, impure_value_ex& state, const dsc* value) const
+{
+	if (!state.vlu_desc.dsc_dtype)
 	{
-		EVL_make_value(tdbb, desc, impure);
+		EVL_make_value(tdbb, value, &state);
 		return;
 	}
 
-	const int result = MOV_compare(tdbb, desc, &impure->vlu_desc);
-
+	const int result = MOV_compare(tdbb, value, &state.vlu_desc);
 	if ((type == TYPE_MAX && result > 0) || (type == TYPE_MIN && result < 0))
-		EVL_make_value(tdbb, desc, impure);
+		EVL_make_value(tdbb, value, &state);
 }
 
 dsc* MaxMinAggNode::aggExecute(thread_db* /*tdbb*/, Request* request) const

@@ -179,6 +179,11 @@ public:
 	const bool window;
 	WindowClause* windowNode;
 	USHORT currentLevel;
+
+private:
+	ExprNode* remapChildren(ExprNode* node);
+
+	unsigned nullableGroupingKeys = 0;
 };
 
 // Search if a sub select is buried inside a select list from a query expression.

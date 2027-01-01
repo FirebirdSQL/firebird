@@ -204,8 +204,6 @@ Sort* SortedStream::init(thread_db* tdbb) const
 	// each record, map all fields into the sort record. The reverse
 	// mapping is done in get_sort().
 
-	dsc to, temp;
-
 	while (m_next->getRecord(tdbb))
 	{
 		// "Put" a record to sort. Actually, get the address of a place
@@ -214,79 +212,72 @@ Sort* SortedStream::init(thread_db* tdbb) const
 		UCHAR* data = nullptr;
 		scb->put(tdbb, reinterpret_cast<ULONG**>(&data));
 
-		// Zero out the sort key. This solves a multitude of problems.
-
-		memset(data, 0, m_map->length);
-
-		// Loop thru all field (keys and hangers on) involved in the sort.
-		// Be careful to null field all unused bytes in the sort key.
-
-		const SortMap::Item* const end_item = m_map->items.begin() + m_map->items.getCount();
-		for (const SortMap::Item* item = m_map->items.begin(); item < end_item; item++)
-		{
-			to = item->desc;
-			to.dsc_address = data + (IPTR) to.dsc_address;
-			bool flag = false;
-			dsc* from = nullptr;
-
-			if (item->node)
-			{
-				from = EVL_expr(tdbb, request, item->node);
-				if (!from)
-					flag = true;
-			}
-			else
-			{
-				from = &temp;
-
-				record_param* const rpb = &request->req_rpb[item->stream];
-
-				if (item->fieldId < 0)
-				{
-					switch (item->fieldId)
-					{
-					case ID_TRANS:
-						*reinterpret_cast<SINT64*>(to.dsc_address) = rpb->rpb_transaction_nr;
-						break;
-					case ID_DBKEY:
-						*reinterpret_cast<SINT64*>(to.dsc_address) = rpb->rpb_number.getValue();
-						break;
-					case ID_DBKEY_VALID:
-						*to.dsc_address = (UCHAR) rpb->rpb_number.isValid();
-						break;
-					default:
-						fb_assert(false);
-					}
-					continue;
-				}
-
-				if (!EVL_field(rpb->rpb_relation, rpb->rpb_record, item->fieldId, from))
-					flag = true;
-			}
-
-			*(data + item->flagOffset) = flag ? TRUE : FALSE;
-
-			if (!flag)
-			{
-				// If an INTL string is moved into the key portion of the sort record,
-				// then we want to sort by language dependent order
-
-				if (IS_INTL_DATA(&item->desc) && isKey(&item->desc))
-				{
-					INTL_string_to_key(tdbb, INTL_INDEX_TYPE(&item->desc), from, &to,
-						(m_map->flags & FLAG_UNIQUE ? INTL_KEY_UNIQUE : INTL_KEY_SORT));
-				}
-				else
-				{
-					MOV_move(tdbb, from, &to, true);
-				}
-			}
-		}
+		m_map->putRecord(tdbb, request, data);
 	}
 
 	scb->sort(tdbb);
 
 	return scb.release();
+}
+
+void SortedStream::SortMap::putRecord(thread_db* tdbb, Request* request, UCHAR* data) const
+{
+	dsc temp;
+
+	// All unused bytes must be zero for comparisons of the encoded keys.
+	memset(data, 0, length);
+
+	for (const auto& item : items)
+	{
+		dsc* from = nullptr;
+		if (item.node)
+			from = EVL_expr(tdbb, request, item.node);
+		else
+		{
+			const auto rpb = &request->req_rpb[item.stream];
+			if (item.fieldId < 0)
+			{
+				auto address = data + (IPTR) item.desc.dsc_address;
+				switch (item.fieldId)
+				{
+				case ID_TRANS:
+					*reinterpret_cast<SINT64*>(address) = rpb->rpb_transaction_nr;
+					break;
+				case ID_DBKEY:
+					*reinterpret_cast<SINT64*>(address) = rpb->rpb_number.getValue();
+					break;
+				case ID_DBKEY_VALID:
+					*address = (UCHAR) rpb->rpb_number.isValid();
+					break;
+				default:
+					fb_assert(false);
+				}
+				continue;
+			}
+
+			if (EVL_field(rpb->rpb_relation, rpb->rpb_record, item.fieldId, &temp))
+				from = &temp;
+		}
+
+		putValue(tdbb, data, item, from);
+	}
+}
+
+void SortedStream::SortMap::putValue(thread_db* tdbb, UCHAR* data, const Item& item, dsc* from) const
+{
+	data[item.flagOffset] = from ? FALSE : TRUE;
+	if (!from)
+		return;
+
+	auto to = item.desc;
+	to.dsc_address = data + (IPTR) item.desc.dsc_address;
+	if (IS_INTL_DATA(&item.desc) && (IPTR) item.desc.dsc_address < keyLength)
+	{
+		INTL_string_to_key(tdbb, INTL_INDEX_TYPE(&item.desc), from, &to,
+			(flags & FLAG_UNIQUE ? INTL_KEY_UNIQUE : INTL_KEY_SORT));
+	}
+	else
+		MOV_move(tdbb, from, &to, true);
 }
 
 bool SortedStream::compareKeys(const UCHAR* p, const UCHAR* q) const

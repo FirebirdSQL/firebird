@@ -49,6 +49,7 @@ class OptimizerRetrieval;
 class RecordSource;
 class RseNode;
 class SlidingWindow;
+class StatefulAggNode;
 class TypeClause;
 class ValueExprNode;
 class SortNode;
@@ -521,6 +522,8 @@ public:
 		TYPE_EXTRACT,
 		TYPE_FIELD,
 		TYPE_GEN_ID,
+		TYPE_GROUPING,
+		TYPE_GROUPING_CLAUSE,
 		TYPE_INTERNAL_INFO,
 		TYPE_LITERAL,
 		TYPE_LOCAL_TIME,
@@ -688,10 +691,7 @@ public:
 		getChildren(holder, true);
 
 		for (auto i : holder.refs)
-		{
-			if (*i)
-				*i = (*i)->dsqlFieldRemapper(visitor);
-		}
+			*i = visitor.visit(*i);
 
 		return this;
 	}
@@ -1179,6 +1179,11 @@ public:
 
 	virtual void makeSortDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc);
 
+	virtual bool isWindowOnly() const
+	{
+		return false;
+	}
+
 	virtual bool isVariadicArgs() const
 	{
 		return false;
@@ -1187,12 +1192,20 @@ public:
 	virtual void aggInit(thread_db* tdbb, Request* request) const = 0;	// pure, but defined
 	virtual void aggFinish(thread_db* tdbb, Request* request) const;
 	virtual bool aggPass(thread_db* tdbb, Request* request) const;
+	void putDistinct(thread_db* tdbb, Request* request, dsc* value) const;
 	void aggRemove(thread_db* tdbb, Request* request) const;
 	dsc* execute(thread_db* tdbb, Request* request) const override;
 
 	virtual unsigned getCapabilities() const = 0;
 	virtual void aggPass(thread_db* tdbb, Request* request, dsc* desc) const = 0;
 	virtual dsc* aggExecute(thread_db* tdbb, Request* request) const = 0;
+
+	// Available after pass2 when a caller can maintain several live groups
+	// without sharing this node's request slot, sort or other resources.
+	virtual const StatefulAggNode* getIndependentAgg() const
+	{
+		return nullptr;
+	}
 
 	// Inverse of aggPass, removing a value from the aggregation. Used for sliding window frames.
 	// The result must be the same as aggregating again without the removed values, except that
@@ -1253,6 +1266,11 @@ public:
 	explicit WinFuncNode(MemoryPool& pool, const AggInfo& aAggInfo, ValueExprNode* aArg = NULL);
 
 public:
+	bool isWindowOnly() const override
+	{
+		return true;
+	}
+
 	virtual void aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 	{
 	}

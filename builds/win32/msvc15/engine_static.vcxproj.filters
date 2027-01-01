@@ -54,6 +54,18 @@
     <ClCompile Include="..\..\..\src\jrd\recsrc\AggregatedStream.cpp">
       <Filter>JRD files\Data Access</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\jrd\recsrc\GroupingAggregate.cpp">
+      <Filter>JRD files\Data Access</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\jrd\recsrc\GroupingSetsStream.cpp">
+      <Filter>JRD files\Data Access</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\jrd\recsrc\HashAggregateStream.cpp">
+      <Filter>JRD files\Data Access</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\jrd\recsrc\RollupStream.cpp">
+      <Filter>JRD files\Data Access</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\jrd\recsrc\BitmapTableScan.cpp">
       <Filter>JRD files\Data Access</Filter>
     </ClCompile>
@@ -160,6 +172,9 @@
       <Filter>DSQL</Filter>
     </ClCompile>
     <ClCompile Include="..\..\..\src\dsql\gen.cpp">
+      <Filter>DSQL</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\dsql\GroupingSets.cpp">
       <Filter>DSQL</Filter>
     </ClCompile>
     <ClCompile Include="..\..\..\src\dsql\Keywords.cpp">
@@ -637,6 +652,9 @@
       <Filter>Header files</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\dsql\gen_proto.h">
+      <Filter>Header files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\dsql\GroupingSets.h">
       <Filter>Header files</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\dsql\Keywords.h">

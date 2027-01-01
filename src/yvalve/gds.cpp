@@ -333,6 +333,7 @@ constexpr int op_table_value_fun	= 35;
 constexpr int op_for_range		= 36;
 constexpr int op_within_group_order	= 37;
 constexpr int op_custom_agg_function	= 38;
+constexpr int op_grouping_sets		= 39;
 
 static constexpr UCHAR
 	// generic print formats
@@ -447,7 +448,8 @@ static constexpr UCHAR
 				   op_line, op_indent, op_byte, op_literal,
 				   op_line, op_indent, op_byte, op_literal,
 				   op_line, 0 },
-	custom_agg_function[] = { op_custom_agg_function, 0 };
+	custom_agg_function[] = { op_custom_agg_function, 0 },
+	grouping_sets[] = { op_grouping_sets, 0 };
 
 
 #include "../jrd/blp.h"
@@ -3551,7 +3553,7 @@ static void blr_print_verb(gds_ctl* control, SSHORT level)
 	blr_print_blr(control, blr_operator);
 	level++;
 	const UCHAR* ops = blr_print_table[blr_operator].blr_operators;
-	SSHORT n;
+	int n;	// A blr_map count is an unsigned word.
 
 	while (*ops)
 	{
@@ -3921,6 +3923,61 @@ static void blr_print_verb(gds_ctl* control, SSHORT level)
 			blr_format(control, "blr_eoc");
 
 			offset = blr_print_line(control, (SSHORT) offset);
+			break;
+		}
+
+		case op_grouping_sets:
+		{
+			if (blr_print_byte(control) != blr_grouping_sets_version1)
+				blr_error(control, "*** invalid blr_grouping_sets version ***");
+
+			const auto keyCount = static_cast<UCHAR>(blr_print_byte(control));
+			blr_print_line(control, offset);
+			for (unsigned i = 0; i < keyCount; ++i)
+				blr_print_verb(control, level);
+
+			offset = control->ctl_blr_reader.getOffset();
+			blr_indent(control, level);
+			const unsigned setCount = blr_print_word(control);
+			if (!setCount || setCount > MAX_GROUPING_SETS)
+				blr_error(control, "*** invalid grouping set count ***");
+
+			offset = blr_print_line(control, offset);
+			const unsigned width = (keyCount + 7) / 8;
+			for (unsigned i = 0; width && i < setCount; ++i)
+			{
+				blr_indent(control, level + 1);
+				for (unsigned j = 0; j < width; ++j)
+					blr_print_byte(control);
+				offset = blr_print_line(control, offset);
+			}
+
+			blr_indent(control, level);
+			const unsigned outputCount = blr_print_word(control);
+			offset = blr_print_line(control, offset);
+			for (unsigned i = 0; i < outputCount; ++i)
+			{
+				blr_indent(control, level + 1);
+				blr_print_word(control);
+				blr_print_byte(control);
+				offset = blr_print_line(control, offset);
+			}
+
+			blr_indent(control, level);
+			const unsigned indicatorCount = blr_print_word(control);
+			offset = blr_print_line(control, offset);
+			for (unsigned i = 0; i < indicatorCount; ++i)
+			{
+				blr_indent(control, level + 1);
+				blr_print_word(control);
+				const auto count = static_cast<UCHAR>(blr_print_byte(control));
+				if (!count || count > MAX_GROUPING_ARGS)
+					blr_error(control, "*** invalid grouping argument count ***");
+
+				for (unsigned j = 0; j < count; ++j)
+					blr_print_byte(control);
+				offset = blr_print_line(control, offset);
+			}
 			break;
 		}
 

@@ -24,8 +24,10 @@
 #include "../jrd/align.h"
 #include "../jrd/jrd.h"
 #include "../jrd/req.h"
+#include "../dsql/ExprNodes.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/evl_proto.h"
+#include "../jrd/intl_proto.h"
 #include "../jrd/met_proto.h"
 #include "../jrd/mov_proto.h"
 #include "../jrd/vio_proto.h"
@@ -40,15 +42,42 @@ using namespace Jrd;
 // --------------------------
 
 BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next)
+	: BufferedStream(nullptr, csb, next, nullptr)
+{}
+
+BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next, const Format* partialFormat)
 	: BaseBufferedStream(csb),
 	  m_next(next),
-	  m_map(csb->csb_pool)
+	  m_format(partialFormat),
+	  m_map(csb->csb_pool),
+	  m_projection(csb->csb_pool),
+	  m_expressions(csb->csb_pool),
+	  m_partials(partialFormat != nullptr)
 {
 	fb_assert(m_next);
 
 	m_impure = csb->allocImpure<Impure>();
 	m_cardinality = next->getCardinality();
 
+	if (partialFormat)
+	{
+		for (unsigned i = 0; i < partialFormat->fmt_count; ++i)
+			m_projection.add(i);
+	}
+}
+
+const Record* BufferedStream::getPartialRecord(Request* request) const
+{
+	if (!m_partials)
+		return nullptr;
+
+	return request->getImpure<Impure>(m_impure)->irsb_buffer->getTempRecord();
+}
+
+BufferedStream::BufferedStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
+		NestValueArray* projection)
+	: BufferedStream(csb, next, nullptr)
+{
 	StreamList streams;
 	m_next->findUsedStreams(streams);
 
@@ -97,7 +126,42 @@ BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next)
 		fields.add(desc);
 	}
 
+	// Reuse input fields where possible. Compute the remaining expressions
+	// once, while the original streams (including outer joins) are current.
+	if (projection)
+	{
+		for (auto& expression : *projection)
+		{
+			auto id = fields.getCount();
+			if (const auto field = nodeAs<FieldNode>(expression))
+			{
+				for (unsigned i = 0; i < m_map.getCount(); ++i)
+				{
+					const auto& entry = m_map[i];
+					if (entry.map_type == FieldMap::REGULAR_FIELD &&
+						entry.map_stream == field->fieldStream && entry.map_id == field->fieldId)
+					{
+						id = i;
+						break;
+					}
+				}
+			}
+
+			if (id == fields.getCount())
+			{
+				dsc result;
+				expression->getDesc(tdbb, csb, &result);
+				fields.add(result);
+				m_expressions.add(expression);
+			}
+
+			m_projection.add(static_cast<USHORT>(id));
+		}
+	}
+
 	const FB_SIZE_T count = fields.getCount();
+	if (count > MAX_USHORT)
+		ERR_post(Arg::Gds(isc_imp_exc) << Arg::Gds(isc_random) << "Too many buffered fields");
 	Format* const format = Format::newFormat(csb->csb_pool, count);
 	format->fmt_length = FLAG_BYTES(count);
 
@@ -115,6 +179,20 @@ BufferedStream::BufferedStream(CompilerScratch* csb, RecordSource* next)
 	m_format = format;
 }
 
+dsc* BufferedStream::getProjectedValue(thread_db* tdbb, Request* request, unsigned index,
+	dsc& temp) const
+{
+	const auto impure = request->getImpure<Impure>(m_impure);
+	const auto record = impure->irsb_buffer->getTempRecord();
+	if (!EVL_field(nullptr, record, m_projection[index], &temp))
+		return nullptr;
+
+	if (temp.dsc_dtype == dtype_text)
+		INTL_adjust_text_descriptor(tdbb, &temp);
+
+	return &temp;
+}
+
 void BufferedStream::internalOpen(thread_db* tdbb) const
 {
 	Request* const request = tdbb->getRequest();
@@ -125,6 +203,7 @@ void BufferedStream::internalOpen(thread_db* tdbb) const
 	m_next->open(tdbb);
 
 	delete impure->irsb_buffer;
+	impure->irsb_buffer = nullptr;
 	MemoryPool& pool = *tdbb->getDefaultPool();
 	impure->irsb_buffer = FB_NEW_POOL(pool) RecordBuffer(pool, m_format);
 
@@ -219,6 +298,18 @@ bool BufferedStream::internalGetRecord(thread_db* tdbb) const
 			}
 		}
 
+		USHORT fieldId = static_cast<USHORT>(m_map.getCount());
+		for (const auto& expression : m_expressions)
+		{
+			if (const auto value = EVL_expr(tdbb, request, expression))
+			{
+				buffer_record->clearNull(fieldId);
+				EVL_field(nullptr, buffer_record, fieldId, &to);
+				MOV_move(tdbb, value, &to, true);
+			}
+			++fieldId;
+		}
+
 		// Put the record into the buffer
 		impure->irsb_buffer->store(tdbb, buffer_record);
 	}
@@ -228,80 +319,87 @@ bool BufferedStream::internalGetRecord(thread_db* tdbb) const
 		if (!impure->irsb_buffer->fetch(impure->irsb_position, buffer_record))
 			return false;
 
-		StreamType stream = INVALID_STREAM;
-
-		// Assign fields back to their original streams
-		for (FB_SIZE_T i = 0; i < m_map.getCount(); i++)
-		{
-			const FieldMap& map = m_map[i];
-
-			record_param* const rpb = &request->req_rpb[map.map_stream];
-			jrd_rel* const relation = rpb->rpb_relation;
-
-			rpb->rpb_runtime_flags &= ~RPB_CLEAR_FLAGS;
-
-			if (relation &&
-				!relation->getExtFile() &&
-				!relation->isView() &&
-				!relation->isVirtual())
-			{
-				rpb->rpb_runtime_flags |= RPB_refetch;
-			}
-
-			if (map.map_stream != stream)
-			{
-				stream = map.map_stream;
-
-				// See SortedStream::mapData() for explanations why we need
-				// to upgrade the record format
-
-				if (relation && !rpb->rpb_number.isValid())
-					VIO_record(tdbb, rpb, relation->currentFormat(tdbb), tdbb->getDefaultPool());
-			}
-
-			const bool isNull = !EVL_field(relation, buffer_record, (USHORT) i, &from);
-
-			if (map.map_type == FieldMap::REGULAR_FIELD)
-			{
-				Record* const record = rpb->rpb_record;
-				record->reset();
-
-				if (isNull)
-					record->setNull(map.map_id);
-				else
-				{
-					EVL_field(relation, record, map.map_id, &to);
-					MOV_move(tdbb, &from, &to, true);
-					record->clearNull(map.map_id);
-				}
-
-				continue;
-			}
-
-			fb_assert(!isNull);
-
-			switch (map.map_type)
-			{
-			case FieldMap::TRANSACTION_ID:
-				rpb->rpb_transaction_nr = *reinterpret_cast<SINT64*>(from.dsc_address);
-				break;
-
-			case FieldMap::DBKEY_NUMBER:
-				rpb->rpb_number.setValue(*reinterpret_cast<SINT64*>(from.dsc_address));
-				break;
-
-			case FieldMap::DBKEY_VALID:
-				rpb->rpb_number.setValid(*from.dsc_address != 0);
-				break;
-
-			default:
-				fb_assert(false);
-			}
-		}
+		mapRecord(tdbb, request, buffer_record);
 	}
 
 	impure->irsb_position++;
 	return true;
+}
+
+// Restore the original streams from a buffered row, including its record identity.
+void BufferedStream::mapRecord(thread_db* tdbb, Request* request, Record* buffer_record) const
+{
+	dsc from, to;
+	StreamType stream = INVALID_STREAM;
+
+	// Assign fields back to their original streams
+	for (FB_SIZE_T i = 0; i < m_map.getCount(); i++)
+	{
+		const FieldMap& map = m_map[i];
+
+		record_param* const rpb = &request->req_rpb[map.map_stream];
+		jrd_rel* const relation = rpb->rpb_relation;
+
+		rpb->rpb_runtime_flags &= ~RPB_CLEAR_FLAGS;
+
+		if (relation &&
+			!relation->getExtFile() &&
+			!relation->isView() &&
+			!relation->isVirtual())
+		{
+			rpb->rpb_runtime_flags |= RPB_refetch;
+		}
+
+		if (map.map_stream != stream)
+		{
+			stream = map.map_stream;
+
+			// See SortedStream::mapData() for explanations why we need
+			// to upgrade the record format
+
+			if (relation && !rpb->rpb_number.isValid())
+				VIO_record(tdbb, rpb, relation->currentFormat(tdbb), tdbb->getDefaultPool());
+		}
+
+		const bool isNull = !EVL_field(relation, buffer_record, (USHORT) i, &from);
+
+		if (map.map_type == FieldMap::REGULAR_FIELD)
+		{
+			Record* const record = rpb->rpb_record;
+			record->reset();
+
+			if (isNull)
+				record->setNull(map.map_id);
+			else
+			{
+				EVL_field(relation, record, map.map_id, &to);
+				MOV_move(tdbb, &from, &to, true);
+				record->clearNull(map.map_id);
+			}
+
+			continue;
+		}
+
+		fb_assert(!isNull);
+
+		switch (map.map_type)
+		{
+		case FieldMap::TRANSACTION_ID:
+			rpb->rpb_transaction_nr = *reinterpret_cast<SINT64*>(from.dsc_address);
+			break;
+
+		case FieldMap::DBKEY_NUMBER:
+			rpb->rpb_number.setValue(*reinterpret_cast<SINT64*>(from.dsc_address));
+			break;
+
+		case FieldMap::DBKEY_VALID:
+			rpb->rpb_number.setValid(*from.dsc_address != 0);
+			break;
+
+		default:
+			fb_assert(false);
+		}
+	}
 }
 
 bool BufferedStream::refetchRecord(thread_db* tdbb) const
@@ -360,34 +458,26 @@ void BufferedStream::nullRecords(thread_db* tdbb) const
 	m_next->nullRecords(tdbb);
 }
 
+RecordBuffer* BufferedStream::materialize(thread_db* tdbb) const
+{
+	const auto impure = tdbb->getRequest()->getImpure<Impure>(m_impure);
+
+	// A partial aggregate materializes all its rows on the first read.
+	while ((impure->irsb_flags & irsb_mustread) && getRecord(tdbb))
+		; // no-op
+
+	fb_assert(!(impure->irsb_flags & irsb_mustread));
+	return impure->irsb_buffer;
+}
+
 void BufferedStream::locate(thread_db* tdbb, FB_UINT64 position) const
 {
-	Request* const request = tdbb->getRequest();
-	Impure* const impure = request->getImpure<Impure>(m_impure);
-
-	// If we haven't fetched and cached the underlying stream completely, do it now
-	if (impure->irsb_flags & irsb_mustread)
-	{
-		while (this->getRecord(tdbb))
-			; // no-op
-		fb_assert(!(impure->irsb_flags & irsb_mustread));
-	}
-
-	impure->irsb_position = position;
+	materialize(tdbb);
+	tdbb->getRequest()->getImpure<Impure>(m_impure)->irsb_position = position;
 }
 
 FB_UINT64 BufferedStream::getCount(thread_db* tdbb) const
 {
-	Request* const request = tdbb->getRequest();
-	Impure* const impure = request->getImpure<Impure>(m_impure);
-
-	// If we haven't fetched and cached the underlying stream completely, do it now
-	if (impure->irsb_flags & irsb_mustread)
-	{
-		while (this->getRecord(tdbb))
-			; // no-op
-		fb_assert(!(impure->irsb_flags & irsb_mustread));
-	}
-
-	return impure->irsb_buffer ? impure->irsb_buffer->getCount() : 0;
+	const auto buffer = materialize(tdbb);
+	return buffer ? buffer->getCount() : 0;
 }

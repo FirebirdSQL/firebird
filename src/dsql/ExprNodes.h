@@ -1024,6 +1024,57 @@ public:
 };
 
 
+class GroupingNode final : public TypedNode<ValueExprNode, ExprNode::TYPE_GROUPING>
+{
+public:
+	explicit GroupingNode(MemoryPool& pool, ValueListNode* aArgs = nullptr,
+			bool aDsqlGroupingIdFunction = false)
+		: TypedNode<ValueExprNode, ExprNode::TYPE_GROUPING>(pool),
+		  args(aArgs),
+		  dsqlGroupingIdFunction(aDsqlGroupingIdFunction)
+	{
+		makeDesc(&dsqlDesc);
+	}
+
+	void getChildren(NodeRefsHolder& holder, bool dsql) const override
+	{
+		ValueExprNode::getChildren(holder, dsql);
+		holder.add(args);
+	}
+
+	Firebird::string internalPrint(NodePrinter& printer) const override;
+	ValueExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
+	void setParameterName(dsql_par* parameter) const override;
+	void genBlr(DsqlCompilerScratch* dsqlScratch) override;
+	void make(DsqlCompilerScratch* dsqlScratch, dsc* desc) override;
+
+	void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc) override;
+	ValueExprNode* copy(thread_db* tdbb, NodeCopier& copier) const override;
+	bool dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const override;
+	bool sameAs(const ExprNode* other, bool ignoreStreams) const override;
+	dsc* execute(thread_db* tdbb, Request* request) const override;
+
+public:
+	const char* getDsqlFunctionName() const
+	{
+		return dsqlGroupingIdFunction ? "GROUPING_ID" : "GROUPING";
+	}
+
+private:
+	void makeDesc(dsc* desc) const
+	{
+		if (args && args->items.getCount() > 1)
+			desc->makeInt64(0);
+		else
+			desc->makeLong(0);
+	}
+
+public:
+	NestConst<ValueListNode> args;
+	bool dsqlGroupingIdFunction;
+};
+
+
 class LiteralNode final : public TypedNode<ValueExprNode, ExprNode::TYPE_LITERAL>
 {
 public:
@@ -1225,6 +1276,7 @@ public:
 public:
 	dsql_ctx* context;
 	dsql_map* map;
+	const ValueExprNode* nameSource = nullptr;
 	bool setNullable;
 	bool clearNull;
 };

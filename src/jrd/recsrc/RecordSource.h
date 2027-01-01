@@ -23,8 +23,10 @@
 #ifndef JRD_RECORD_SOURCE_H
 #define JRD_RECORD_SOURCE_H
 
+#include <bitset>
 #include <optional>
 #include "../common/classes/array.h"
+#include "../common/classes/auto.h"
 #include "../common/classes/objects_array.h"
 #include "../common/classes/NestConst.h"
 #include "../jrd/RecordSourceNodes.h"
@@ -39,7 +41,9 @@ namespace Jrd
 	class thread_db;
 	class Request;
 	class jrd_prc;
+	class jrd_rel;
 	class AggNode;
+	class AggregateState;
 	class BoolExprNode;
 	class DeclareLocalTableNode;
 	class Sort;
@@ -807,6 +811,13 @@ namespace Jrd
 					flagOffset = _flagOffset;
 				}
 
+				dsc readValue(UCHAR* row) const
+				{
+					auto value = desc;
+					value.dsc_address = row[flagOffset] ? nullptr : row + (IPTR) value.dsc_address;
+					return value;
+				}
+
 				StreamType stream;			// stream for field id
 				dsc desc;					// relative descriptor
 				ULONG flagOffset;			// offset of missing flag
@@ -823,6 +834,12 @@ namespace Jrd
 				  items(p)
 			{
 			}
+
+			void makeKey(thread_db* tdbb, unsigned index, NestConst<ValueExprNode> node,
+				dsc descriptor, SortDirection direction, NullsPlacement nullOrder);
+			void finish(ULONG size);
+			void putRecord(thread_db* tdbb, Request* request, UCHAR* data) const;
+			void putValue(thread_db* tdbb, UCHAR* data, const Item& item, dsc* from) const;
 
 			ULONG length;			// sort record length
 			ULONG keyLength;		// key length
@@ -988,6 +1005,10 @@ namespace Jrd
 		bool moved = false;
 	};
 
+	// Length of the shared prefix, or count if all cached keys match.
+	unsigned firstChangedKey(thread_db* tdbb, unsigned count,
+		const impure_value* previous, const impure_value* current);
+
 	template <typename ThisType, typename NextType>
 	class BaseAggWinStream : public RecordStream
 	{
@@ -1036,7 +1057,24 @@ namespace Jrd
 			return request->getImpure<typename ThisType::Impure>(m_impure);
 		}
 
-		bool evaluateGroup(thread_db* tdbb) const;
+		bool evaluateGroup(thread_db* tdbb) const
+		{
+			return evaluateGroup(tdbb, m_group, m_oneRowWhenEmpty);
+		}
+
+		bool evaluateGroup(thread_db* tdbb, const NestValueArray* group, bool oneRowWhenEmpty,
+			unsigned* commonPrefix = nullptr) const;
+
+		bool fetchRecord(thread_db* tdbb, Request* /*request*/) const
+		{
+			return m_next->getRecord(tdbb);
+		}
+
+		dsc* getGroupValue(thread_db* tdbb, Request* request, const ValueExprNode* node,
+			unsigned /*index*/, dsc& /*temp*/) const
+		{
+			return EVL_expr(tdbb, request, node);
+		}
 
 		void aggInit(thread_db* tdbb, Request* request, const MapNode* map) const;
 		bool aggPass(thread_db* tdbb, Request* request,
@@ -1049,19 +1087,17 @@ namespace Jrd
 		template <typename AdjustFunctor>
 		void cacheValues(thread_db* tdbb, Request* request,
 			const NestValueArray* group, impure_value* values,
-			AdjustFunctor adjustFunctor) const
+			AdjustFunctor adjustFunctor, unsigned start = 0) const
 		{
 			if (!group)
 				return;
 
-			for (const NestConst<ValueExprNode>* ptrValue = group->begin(), *endValue = group->end();
-				 ptrValue != endValue;
-				 ++ptrValue)
+			for (unsigned index = start; index < group->getCount(); ++index)
 			{
-				const ValueExprNode* from = *ptrValue;
-				impure_value* target = &values[ptrValue - group->begin()];
-
-				dsc* desc = EVL_expr(tdbb, request, from);
+				impure_value* target = &values[index];
+				dsc temp;
+				const auto desc = static_cast<const ThisType*>(this)->getGroupValue(
+					tdbb, request, (*group)[index], index, temp);
 
 				if (!desc)
 					target->vlu_desc.dsc_address = nullptr;
@@ -1074,7 +1110,8 @@ namespace Jrd
 		}
 
 		int lookForChange(thread_db* tdbb, Request* request,
-			const NestValueArray* group, const SortNode* sort, impure_value* values) const;
+			const NestValueArray* group, const SortNode* sort, impure_value* values,
+			unsigned* commonPrefix = nullptr) const;
 
 	private:
 		bool getNextRecord(thread_db* tdbb, Request* request) const;
@@ -1104,6 +1141,307 @@ namespace Jrd
 		void groupRecord(thread_db* /*tdbb*/, Request* /*request*/, bool /*first*/) const
 		{
 		}
+	};
+
+	// Key values are cached in physical grouping order. Output bindings and
+	// grouping indicators always refer to logical key IDs.
+	class GroupingOutput
+	{
+	public:
+		static void emit(thread_db* tdbb, Record* record, const GroupingSetsDesc& grouping,
+			unsigned occurrence, const impure_value* values, const UCHAR* positions);
+	};
+
+	// Both a single ROLLUP and a family of sort chains use the same
+	// aggregate strategies and the same layout for DISTINCT arguments.
+	struct GroupingAggregatePlan
+	{
+		enum class Strategy { ACCUMULATE, MERGE, DISTINCT };
+
+		struct Aggregate
+		{
+			Strategy strategy;
+			unsigned slot;	// independent state or buffered DISTINCT field
+		};
+
+		explicit GroupingAggregatePlan(MemoryPool& pool)
+			: aggregates(pool), distinct(pool)
+		{}
+
+		bool build(thread_db* tdbb, CompilerScratch* csb, const GroupingSetsDesc& grouping,
+			MapNode& map, const RseNode* input, bool mergeLevels);
+
+		static void reserveField(dsc& desc, ULONG& length);
+		bool fits(unsigned levels) const;
+
+		unsigned stateCount() const
+		{
+			return aggregates.getCount() - distinct.getCount();
+		}
+
+		Firebird::Array<Aggregate> aggregates;
+		Firebird::Array<unsigned> distinct;	// buffered field -> aggregate index
+		const Format* distinctFormat = nullptr;
+		unsigned mergeCount = 0;
+		bool sharePartials = true;
+		bool subqueryArguments = false;
+	};
+
+	// One execution of a chain. Level zero is the shortest requested
+	// prefix, regardless of the order in which the plan stores the sets.
+	class GroupingLevels
+	{
+		class DistinctBuffer;
+
+	public:
+		GroupingLevels(MemoryPool& pool, const GroupingAggregatePlan& plan, const MapNode& map,
+			unsigned capacity);
+		~GroupingLevels();
+
+		unsigned count() const
+		{
+			return active;
+		}
+
+		bool firstCopy() const
+		{
+			return !emitted;
+		}
+
+		void openLevel();
+		void closeLevel();
+		AggregateState* current();
+		void accumulate(thread_db* tdbb, Request* request,
+			const SortedStream::SortMap::Item* items = nullptr, UCHAR* row = nullptr);
+		void merge(thread_db* tdbb);
+		void evaluateDistinct(thread_db* tdbb);
+		bool emit(thread_db* tdbb, Record* record, unsigned copies);
+
+	private:
+		using Strategy = GroupingAggregatePlan::Strategy;
+
+		const GroupingAggregatePlan& plan;
+		const MapNode& map;
+		const unsigned capacity;
+		Firebird::AutoPtr<AggregateState, Firebird::ArrayDelete> states;
+		Firebird::AutoPtr<DistinctBuffer> distinct;
+		unsigned active = 0;
+		unsigned emitted = 0;
+	};
+
+	// Full-key statistics shared by input costing and output cardinality.
+	struct GroupingStatistics
+	{
+		double estimate(double rows) const;
+
+		double indexedGroups = 0;
+		double combinedBase = 0;		// largest contributor to a multi-index estimate
+		bool unique = false;
+		bool completeStats = false;
+	};
+
+	class GroupingSetsStream final : public BaseAggWinStream<GroupingSetsStream, RecordSource>
+	{
+		struct Partials;
+
+	public:
+		struct Step
+		{
+			USHORT occurrence;
+			USHORT copies;
+			USHORT parent;		// earlier step or MAX_USHORT for the input buffer
+			UCHAR length;		// prefix length in the current chain
+			bool chained : 1;	// share the preceding level's sort
+			bool save : 1;		// a different chain needs this level
+			bool lastChild : 1;
+		};
+
+		// Costs of producing the first, full-key chain. The remaining
+		// chains consume the same partials regardless of this decision.
+		struct Estimate
+		{
+			double rows = 0;
+			double groups = 0;
+			double sortCost = 0;
+			double hashCost = 0;
+
+			bool useHash() const
+			{
+				return hashCost > 0 && hashCost < sortCost;
+			}
+		};
+
+		struct Graph : public GroupingAggregatePlan
+		{
+			Graph(MemoryPool& pool, const GroupingSetsDesc& desc, const MapNode& aMap)
+				: GroupingAggregatePlan(pool), steps(pool), grouping(desc), map(aMap)
+			{}
+
+			unsigned chainEnd(unsigned first) const;
+			void setOrder(SortNode& order, UCHAR* ends, unsigned first) const;
+			void useIndex(const index_desc& index, unsigned first = 0);
+			Estimate estimate(double rows, bool firstRows) const;
+
+			Firebird::Array<Step> steps;
+			const GroupingSetsDesc& grouping;
+			const MapNode& map;
+			const Format* format = nullptr;
+			Estimate costs;
+			GroupingStatistics statistics;
+			unsigned hashCapacity = 0;
+			unsigned hashBudget = 0;
+			bool cube = false;
+			unsigned orderedRoot = MAX_USHORT;	// step whose input is in index order
+			unsigned roots = 0;
+			unsigned chains = 0;
+			unsigned maxLevels = 0;
+			unsigned buffers = 0;
+		};
+
+		static Graph* makeGraph(thread_db* tdbb, CompilerScratch* csb,
+			const GroupingSetsDesc& grouping, MapNode& map, const RseNode* input);
+
+		struct Impure final : public BaseAggWinStream::Impure
+		{
+			NestValueArray* group;
+			Sort* sort;
+			Partials* partials;
+			Record* sortRecord;
+			ULONG payloadOffset;
+			unsigned nextSet;
+			UCHAR positions[MAX_UCHAR];
+			UCHAR keyIds[MAX_UCHAR];
+		};
+
+		static GroupingSetsStream* compile(thread_db* tdbb, Optimizer* opt, StreamType stream,
+			GroupingSetsDesc* grouping, MapNode* map, RseNode* rse);
+
+		void close(thread_db* tdbb) const override;
+		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+		bool fetchRecord(thread_db* tdbb, Request* request) const;
+		dsc* getGroupValue(thread_db* tdbb, Request* request, const ValueExprNode* node,
+			unsigned index, dsc& temp) const;
+
+		void groupRecord(thread_db* tdbb, Request* request, bool first) const;
+
+	protected:
+		void internalOpen(thread_db* tdbb) const override;
+		bool internalGetRecord(thread_db* tdbb) const override;
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+
+	private:
+		GroupingSetsStream(thread_db* tdbb, CompilerScratch* csb, StreamType stream,
+			GroupingSetsDesc* grouping, MapNode* map, RecordSource* next,
+			BufferedStream* buffer, const Graph* graph, double cardinality);
+
+		void startChain(thread_db* tdbb, Request* request, Impure* impure) const;
+		bool readInput(thread_db* tdbb, Impure* impure, FB_UINT64 position) const;
+		void saveGroup(thread_db* tdbb, Impure* impure, RecordBuffer* target) const;
+		void emitGroup(thread_db* tdbb, Impure* impure, Record* record) const;
+
+		const GroupingSetsDesc& m_grouping;
+		const Graph* const m_graph;
+		const BufferedStream* const m_buffer;
+		const Format* m_partialFormat = nullptr;
+	};
+
+	// Compilation only. Retain the matching index prefixes until the input
+	// cardinality is known, independently of navigation and hash eligibility.
+	class GroupingCardinality
+	{
+		using KeyMask = std::bitset<MAX_SORT_ITEMS>;
+
+		struct Prefix
+		{
+			KeyMask keys;
+			double groups;
+			unsigned length;
+			MetaId indexId;
+		};
+
+	public:
+		explicit GroupingCardinality(const GroupingSetsDesc& desc, GroupingSetsStream::Graph* aGraph = nullptr)
+			: graph(aGraph), grouping(desc), prefixes(desc.getPool())
+		{}
+
+		void considerIndexes(const index_desc* indexes, unsigned count, StreamType stream,
+			const jrd_rel* relation, const Format* format);
+		double estimate(double rows) const;
+
+		GroupingSetsStream::Graph* const graph;
+		GroupingStatistics statistics;
+
+	private:
+		const GroupingSetsDesc& grouping;
+		Firebird::Array<Prefix> prefixes;
+	};
+
+	// A chain of nested sets, with one active state per distinct prefix and aggregate.
+	class RollupStream final : public RecordStream
+	{
+		struct Impure : public RecordSource::Impure
+		{
+			Sort* sort;
+			GroupingLevels* levels;
+			impure_value* keys;
+			impure_value* pendingKeys;
+			UCHAR* row;
+			int common;		// number of shared keys, -1 at EOF
+			bool pending;
+			bool eof;
+		};
+
+	public:
+		struct Level
+		{
+			USHORT occurrence;
+			USHORT copies;
+			UCHAR length;
+		};
+
+		struct Plan : public GroupingAggregatePlan
+		{
+			explicit Plan(MemoryPool& pool)
+				: GroupingAggregatePlan(pool), levels(pool), positions(pool), sortMap(pool)
+			{}
+
+			Firebird::Array<Level> levels;		// shortest prefix first
+			Firebird::Array<UCHAR> positions;	// logical key id -> physical position
+			SortedStream::SortMap sortMap;
+		};
+
+		static Plan* makePlan(thread_db* tdbb, CompilerScratch* csb,
+			GroupingSetsDesc* grouping, MapNode* map, const RseNode* input);
+		static RollupStream* tryCompile(thread_db* tdbb, Optimizer* opt, StreamType stream,
+			GroupingSetsDesc* grouping, MapNode* map, RseNode* rse);
+
+		void close(thread_db* tdbb) const override;
+		bool refetchRecord(thread_db* tdbb) const override;
+		WriteLockResult lockRecord(thread_db* tdbb) const override;
+		void markRecursive() override;
+		void invalidateRecords(Request* request) const override;
+		void findUsedStreams(StreamList& streams, bool expandAll = false) const override;
+		bool isDependent(const StreamList& streams) const override;
+		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+
+	protected:
+		void internalOpen(thread_db* tdbb) const override;
+		bool internalGetRecord(thread_db* tdbb) const override;
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+
+	private:
+		RollupStream(CompilerScratch* csb, StreamType stream, const GroupingSetsDesc& grouping,
+			const MapNode& map, RecordSource* next, const Plan& plan, bool ordered, double cardinality);
+		void prepareInput(thread_db* tdbb, Request* request, Impure* impure) const;
+		bool fetch(thread_db* tdbb, Request* request, Impure* impure) const;
+		void consume(thread_db* tdbb, Impure* impure) const;
+		void emit(thread_db* tdbb, Impure* impure, Record* record) const;
+
+		const GroupingSetsDesc& m_grouping;
+		const MapNode& m_map;
+		NestConst<RecordSource> m_next;
+		const Plan& m_plan;
+		const bool m_ordered;
 	};
 
 	class WindowedStream : public RecordSource
@@ -1313,6 +1651,7 @@ namespace Jrd
 			UCHAR map_type;
 		};
 
+	protected:
 		struct Impure : public RecordSource::Impure
 		{
 			RecordBuffer* irsb_buffer;
@@ -1321,6 +1660,24 @@ namespace Jrd
 
 	public:
 		BufferedStream(CompilerScratch* csb, RecordSource* next);
+		BufferedStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
+			NestValueArray* projection);
+
+		const dsc& getProjectedDesc(unsigned index) const
+		{
+			return m_format->fmt_desc[m_projection[index]];
+		}
+
+		dsc* getProjectedValue(thread_db* tdbb, Request* request, unsigned index, dsc& temp) const;
+
+		const Format* getPartialFormat() const
+		{
+			return m_partials ? m_format : nullptr;
+		}
+
+		const Record* getPartialRecord(Request* request) const;
+		RecordBuffer* materialize(thread_db* tdbb) const;
+		void mapRecord(thread_db* tdbb, Request* request, Record* record) const;
 
 		void close(thread_db* tdbb) const override;
 
@@ -1350,10 +1707,45 @@ namespace Jrd
 		void internalOpen(thread_db* tdbb) const override;
 		bool internalGetRecord(thread_db* tdbb) const override;
 
-	private:
+		BufferedStream(CompilerScratch* csb, RecordSource* next, const Format* partialFormat);
+
 		NestConst<RecordSource> m_next;
-		Firebird::HalfStaticArray<FieldMap, OPT_STATIC_ITEMS> m_map;
 		const Format* m_format;
+
+	private:
+		Firebird::HalfStaticArray<FieldMap, OPT_STATIC_ITEMS> m_map;
+		Firebird::Array<USHORT> m_projection;
+		NestValueArray m_expressions;
+		const bool m_partials;
+	};
+
+	// Reduce the full grouping key before sorting a shared-state chain.
+	class HashAggregateStream final : public BufferedStream
+	{
+	public:
+		HashAggregateStream(thread_db* tdbb, CompilerScratch* csb, RecordSource* next,
+			const Format* format, const NestValueArray& keys, const MapNode& map, unsigned budget);
+
+		static unsigned getBudget(FB_UINT64 cache);
+		static unsigned getCapacity(unsigned budget, unsigned keyLength, unsigned aggregates);
+
+		static bool supportsKey(const dsc& desc);
+		static bool equalKeys(thread_db* tdbb, const Record& row, const UCHAR* other);
+
+	protected:
+		bool internalGetRecord(thread_db* tdbb) const override;
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+
+	private:
+		class Table;
+		void build(thread_db* tdbb, Request* request, RecordBuffer* buffer) const;
+		unsigned makeKey(thread_db* tdbb, Request* request, Record& row, UCHAR* scratch) const;
+
+		const NestValueArray& m_keys;
+		const MapNode& m_map;
+		Firebird::Array<USHORT> m_lengths;
+		const unsigned m_budget;
+		USHORT m_scratchLength = 0;
 	};
 
 	// Multiplexing (many -> one) access methods

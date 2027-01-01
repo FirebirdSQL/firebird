@@ -50,6 +50,7 @@
 
 #include "../jrd/optimizer/Optimizer.h"
 
+#include <bitset>
 #include <cmath>
 
 using namespace Firebird;
@@ -424,6 +425,9 @@ IndexTableScan* Retrieval::getNavigation()
 	const auto scratch = navigationCandidate->scratch;
 	scratch->index->idx_runtime_flags |= idx_navigate;
 
+	if (const auto graph = optimizer->getGroupingGraph())
+		graph->useIndex(*scratch->index, navigationRoot);
+
 	const auto indexNode = makeIndexScanNode(scratch);
 
 	const auto relationForKey = localTable ? localTable->getRelation(tdbb, nullptr) : relation(tdbb);
@@ -442,7 +446,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 	HalfStaticArray<InversionCandidate*, OPT_STATIC_ITEMS> tempCandidates;
 	InversionCandidate* bestCandidate = nullptr;
 
-	for (auto& indexScratch : indexScratches)
+	const auto matchesOrder = [&](const IndexScratch& indexScratch, SortNode* order)
 	{
 		auto idx = indexScratch.index;
 
@@ -451,23 +455,15 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 		// sort--note that in the case where the first field is unique, this
 		// could be optimized, since the sort will be performed correctly by
 		// navigating on a unique index on the first field--deej
-		if (sort->expressions.getCount() > idx->idx_count)
-			continue;
-
-		// if the user-specified access plan for this request didn't
-		// mention this index, forget it
-		if ((idx->idx_runtime_flags & idx_plan_dont_use) &&
-			!(idx->idx_runtime_flags & idx_plan_navigate))
-		{
-			continue;
-		}
+		if (order->expressions.getCount() > idx->idx_count)
+			return false;
 
 		// only a single-column ORDER BY clause can be mapped to
 		// an expression index
 		if (idx->idx_flags & idx_expression)
 		{
-			if (sort->expressions.getCount() != 1)
-				continue;
+			if (order->expressions.getCount() != 1)
+				return false;
 		}
 
 		// check to see if the fields in the sort match the fields in the index
@@ -486,18 +482,52 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			}
 		}
 
-		bool usableIndex = true;
 		const index_desc::idx_repeat* idx_tail = idx->idx_rpt;
 		const index_desc::idx_repeat* const idx_end = idx_tail + idx->idx_count;
-		NestConst<ValueExprNode>* ptr = sort->expressions.begin();
-		const SortDirection* direction = sort->direction.begin();
-		const NullsPlacement* nullOrder = sort->nullOrder.begin();
+		NestConst<ValueExprNode>* ptr = order->expressions.begin();
+		const SortDirection* direction = order->direction.begin();
+		const NullsPlacement* nullOrder = order->nullOrder.begin();
 
-		for (const NestConst<ValueExprNode>* const end = sort->expressions.end();
+		unsigned groupStart = 0;
+		std::bitset<MAX_SORT_ITEMS> matchedKeys;
+
+		for (const NestConst<ValueExprNode>* const end = order->expressions.end();
 			 ptr != end;
 			 ++ptr, ++direction, ++nullOrder, ++idx_tail)
 		{
-			ValueExprNode* const orgNode = *ptr;
+			ValueExprNode* orgNode = *ptr;
+			if (order->groupingEnds && !(idx->idx_flags & idx_expression))
+			{
+				// A rollup requires each prefix to stay contiguous. Segments within
+				// a single step can be permuted without changing any boundary.
+				const auto pos = ptr - order->expressions.begin();
+				if (!pos || order->groupingEnds[pos - 1] == pos)
+					groupStart = pos;
+
+				orgNode = nullptr;
+				while (idx_tail < idx_end)
+				{
+					for (unsigned i = groupStart; i < order->groupingEnds[pos]; ++i)
+					{
+						const auto field = nodeAs<FieldNode>(order->expressions[i]);
+						if (!matchedKeys[i] && field && field->fieldStream == stream &&
+							field->fieldId == idx_tail->idx_field)
+						{
+							orgNode = field;
+							matchedKeys.set(i);
+							break;
+						}
+					}
+
+					if (orgNode || unsigned(idx_tail - idx->idx_rpt) >= equalSegments)
+						break;
+					++idx_tail;
+				}
+
+				if (!orgNode)
+					return false;
+			}
+
 			FieldNode* fieldNode;
 			bool nodeMatched = false;
 
@@ -506,7 +536,8 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			HalfStaticArray<ValueExprNode*, OPT_STATIC_ITEMS> nodes;
 			nodes.add(orgNode);
 
-			for (auto iter = optimizer->getConjuncts(outerFlag, innerFlag); iter.hasData(); ++iter)
+			for (auto iter = optimizer->getConjuncts(outerFlag, innerFlag);
+				!order->groupingEnds && iter.hasData(); ++iter)
 			{
 				const auto cmpNode = nodeAs<ComparativeBoolNode>(*iter);
 
@@ -529,7 +560,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			{
 				if (idx->idx_flags & idx_expression)
 				{
-					if (!checkIndexExpression(idx, node))
+					if (!checkIndexExpression(idx, node, stream))
 						continue;
 				}
 				else if (!(fieldNode = nodeAs<FieldNode>(node)) || fieldNode->fieldStream != stream)
@@ -578,7 +609,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 						// ASF: We currently can't use non-unique index for GROUP BY and DISTINCT with
 						// multi-level and insensitive collation. In NAV, keys are verified with memcmp
 						// but there we don't know length of each level.
-						if (sort->unique && (tt->getFlags() & TEXTTYPE_SEPARATE_UNIQUE))
+						if (order->unique && (tt->getFlags() & TEXTTYPE_SEPARATE_UNIQUE))
 							continue;
 					}
 				}
@@ -588,14 +619,50 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			}
 
 			if (!nodeMatched)
-			{
-				usableIndex = false;
-				break;
-			}
+				return false;
 		}
 
-		if (!usableIndex)
+		return true;
+	};
+
+	const auto graph = optimizer->getGroupingGraph();
+	for (auto& indexScratch : indexScratches)
+	{
+		auto idx = indexScratch.index;
+
+		// if the user-specified access plan for this request didn't
+		// mention this index, forget it
+		if ((idx->idx_runtime_flags & idx_plan_dont_use) &&
+			!(idx->idx_runtime_flags & idx_plan_navigate))
+		{
 			continue;
+		}
+
+		unsigned root = 0;
+		if (!matchesOrder(indexScratch, sort))
+		{
+			// A forced index may match a later independent chain. Its input
+			// buffer replays rows in scan order, unlike a partial-state buffer.
+			if (!(idx->idx_runtime_flags & idx_plan_navigate) || !graph || graph->cube || graph->roots < 2)
+				continue;
+
+			SortNode other(getPool());
+			UCHAR ends[MAX_SORT_ITEMS];
+			for (++root; root < graph->steps.getCount(); ++root)
+			{
+				const auto& step = graph->steps[root];
+				if (step.parent != MAX_USHORT || !step.length || step.length > idx->idx_count)
+					continue;
+
+				graph->setOrder(other, ends, root);
+				if (matchesOrder(indexScratch, &other))
+					break;
+			}
+			if (root == graph->steps.getCount())
+				continue;
+		}
+
+		bool usableIndex = true;
 
 		// Lookup the inversion candidate matching our navigational index
 
@@ -661,6 +728,7 @@ void Retrieval::analyzeNavigation(const InversionCandidateList& inversions)
 			betterInversion(candidate, bestCandidate, false))
 		{
 			bestCandidate = candidate;
+			navigationRoot = root;
 		}
 	}
 
@@ -709,11 +777,16 @@ void Retrieval::applyNavigation(InversionCandidate* candidate)
 		const auto matchCardinality = streamCardinality * candidate->matchSelectivity;
 
 		// We optimistically assume that records will be cached during sorting
-		const auto sortCost =
-			// record copying (to the sort buffer and back)
-			cardinality * COST_FACTOR_MEMCOPY * 2 +
-			// quicksort algorithm is O(n*log(n)) in average
-			cardinality * log2(cardinality) * COST_FACTOR_QUICKSORT;
+		auto sortCost = Optimizer::estimateSortCost(cardinality);
+
+		// A full-key chain may reduce the input before sorting. Compare
+		// navigation with the cheaper alternative, including that reduction.
+		if (const auto graph = optimizer->getGroupingGraph())
+		{
+			const auto costs = graph->estimate(cardinality, optimizer->favorFirstRows());
+			if (costs.useHash())
+				sortCost = MIN(sortCost, costs.hashCost);
+		}
 
 		// If we have any matches, the index retrieval cost will be accounted in candidate->cost,
 		// so we ignore it in the calculations below
@@ -942,7 +1015,7 @@ bool Retrieval::checkIndexCondition(index_desc& idx, BooleanList& matches) const
 	return (matches.getCount() >= conjunctCount);
 }
 
-bool Retrieval::checkIndexExpression(const index_desc* idx, ValueExprNode* node) const
+bool Retrieval::checkIndexExpression(const index_desc* idx, const ValueExprNode* node, StreamType stream)
 {
 	fb_assert(idx && idx->idx_expression_node);
 
@@ -1848,11 +1921,11 @@ bool Retrieval::matchBoolean(IndexScratch* indexScratch,
 	{
 		// see if one side or the other is matchable to the index expression
 
-		if (!checkIndexExpression(idx, match) ||
+		if (!checkIndexExpression(idx, match, stream) ||
 			(value && !value->computable(csb, stream, false)))
 		{
 			if ((!cmpNode || cmpNode->blrOp != blr_starting) && value &&
-				checkIndexExpression(idx, value) &&
+				checkIndexExpression(idx, value, stream) &&
 				match->computable(csb, stream, false))
 			{
 				std::swap(match, value);
@@ -2552,13 +2625,13 @@ bool Retrieval::validateStarts(IndexScratch* indexScratch,
 			return false;
 		}
 
-		if (!(checkIndexExpression(idx, field) ||
+		if (!(checkIndexExpression(idx, field, stream) ||
 			(value && !value->computable(csb, stream, false))))
 		{
 			// AB: Can we swap de left and right sides by a starting with?
 			// X STARTING WITH 'a' that is never the same as 'a' STARTING WITH X
 			if (value &&
-				checkIndexExpression(idx, value) &&
+				checkIndexExpression(idx, value, stream) &&
 				field->computable(csb, stream, false))
 			{
 				field = value;

@@ -18,6 +18,7 @@
  */
 
 #include "firebird.h"
+#include <exception>
 #include "../jrd/jrd.h"
 #include "../dsql/Nodes.h"
 #include "../dsql/ExprNodes.h"
@@ -96,10 +97,19 @@ void BaseAggWinStream<ThisType, NextType>::close(thread_db* tdbb) const
 
 	if (impure->irsb_flags & irsb_open)
 	{
-		if (m_groupMap)
-			aggFinish(tdbb, request, m_groupMap);
-
 		impure->irsb_flags &= ~irsb_open;
+
+		try
+		{
+			if (m_groupMap)
+				aggFinish(tdbb, request, m_groupMap);
+		}
+		catch (const Exception&)
+		{
+			// A failing ON FINISH must not keep the input buffer open.
+			m_next->close(tdbb);
+			throw;
+		}
 
 		m_next->close(tdbb);
 	}
@@ -147,7 +157,8 @@ bool BaseAggWinStream<ThisType, NextType>::isDependent(const StreamList& streams
 
 // Compute the next aggregated record of a value group.
 template <typename ThisType, typename NextType>
-bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
+bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb,
+	const NestValueArray* group, bool oneRowWhenEmpty, unsigned* commonPrefix) const
 {
 	Request* const request = tdbb->getRequest();
 
@@ -170,7 +181,7 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
 		{
 			impure->state = STATE_EOF;
 
-			if (!m_oneRowWhenEmpty)
+			if (!oneRowWhenEmpty)
 			{
 				if (m_groupMap)
 					aggFinish(tdbb, request, m_groupMap);
@@ -179,7 +190,9 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
 		}
 		else
 		{
-			cacheValues(tdbb, request, m_group, impure->groupValues, DummyAdjustFunctor());
+			// A chain keeps the representative value of each still-open prefix.
+			cacheValues(tdbb, request, group, impure->groupValues, DummyAdjustFunctor(),
+				commonPrefix ? *commonPrefix : 0);
 			static_cast<const ThisType*>(this)->groupRecord(tdbb, request, true);
 		}
 
@@ -194,7 +207,7 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
 				// In the case of a group by, look for a change in value of any of
 				// the columns; if we find one, stop aggregating and return what we have.
 
-				if (lookForChange(tdbb, request, m_group, NULL, impure->groupValues))
+				if (lookForChange(tdbb, request, group, NULL, impure->groupValues, commonPrefix))
 					impure->state = STATE_FETCHED;
 				else
 					static_cast<const ThisType*>(this)->groupRecord(tdbb, request, false);
@@ -299,65 +312,82 @@ void BaseAggWinStream<ThisType, NextType>::aggExecute(thread_db* tdbb, Request* 
 	}
 }
 
-// Finalize a sort for distinct aggregate
+// Release every aggregate even if a user-defined finalizer fails.
 template <typename ThisType, typename NextType>
 void BaseAggWinStream<ThisType, NextType>::aggFinish(thread_db* tdbb, Request* request,
 	const MapNode* map) const
 {
-	const NestConst<ValueExprNode>* const sourceEnd = map->sourceList.end();
+	std::exception_ptr failure;
 
-	for (const NestConst<ValueExprNode>* source = map->sourceList.begin();
-		 source != sourceEnd;
-		 ++source)
+	for (const auto& source : map->sourceList)
 	{
-		const AggNode* aggNode = nodeAs<AggNode>(*source);
-
-		if (aggNode)
-			aggNode->aggFinish(tdbb, request);
+		if (const auto aggNode = nodeAs<AggNode>(source))
+		{
+			try
+			{
+				aggNode->aggFinish(tdbb, request);
+			}
+			catch (const Exception&)
+			{
+				if (!failure)
+					failure = std::current_exception();
+			}
+		}
 	}
+
+	if (failure)
+		std::rethrow_exception(failure);
 }
 
 // Look for change in the values of a group/order.
+// A cached SQL NULL has no address. A freshly evaluated SQL NULL has no descriptor.
+static int compareKey(thread_db* tdbb, const dsc* value, const dsc& previous,
+	const SortNode* sort, unsigned index)
+{
+	if (!value || !previous.dsc_address)
+	{
+		if (!value && !previous.dsc_address)
+			return 0;
+
+		const int nullOrder = sort && sort->getEffectiveNullOrder(index) == NULLS_LAST ? -1 : 1;
+		return value ? nullOrder : -nullOrder;
+	}
+
+	const int order = MOV_compare(tdbb, value, &previous);
+	return sort && sort->direction[index] == ORDER_DESC ? -order : order;
+}
+
+unsigned Jrd::firstChangedKey(thread_db* tdbb, unsigned count,
+	const impure_value* previous, const impure_value* current)
+{
+	for (unsigned i = 0; i < count; ++i)
+	{
+		const auto& value = current[i].vlu_desc;
+		if (compareKey(tdbb, value.dsc_address ? &value : nullptr, previous[i].vlu_desc, nullptr, i))
+			return i;
+	}
+
+	return count;
+}
+
 template <typename ThisType, typename NextType>
 int BaseAggWinStream<ThisType, NextType>::lookForChange(thread_db* tdbb, Request* request,
-	const NestValueArray* group, const SortNode* sort, impure_value* values) const
+	const NestValueArray* group, const SortNode* sort, impure_value* values, unsigned* commonPrefix) const
 {
 	if (!group)
-		return false;
+		return 0;
 
-	for (const NestConst<ValueExprNode>* ptrValue = group->begin(), *endValue = group->end();
-		 ptrValue != endValue;
-		 ++ptrValue)
+	for (unsigned i = 0; i < group->getCount(); ++i)
 	{
-		int sortDirection = 1;
-		int nullsPlacement = 1;
-
-		if (sort)
+		dsc temp;
+		const auto value = static_cast<const ThisType*>(this)->getGroupValue(
+			tdbb, request, (*group)[i], i, temp);
+		if (const int order = compareKey(tdbb, value, values[i].vlu_desc, sort, i))
 		{
-			unsigned index = ptrValue - group->begin();
-
-			if (sort->direction[index] == ORDER_DESC)
-				sortDirection = -1;
-
-			if (sort->getEffectiveNullOrder(index) == NULLS_LAST)
-				nullsPlacement = -1;
+			if (commonPrefix)
+				*commonPrefix = i;
+			return order;
 		}
-
-		const ValueExprNode* from = *ptrValue;
-		impure_value* vtemp = &values[ptrValue - group->begin()];
-
-		dsc* desc = EVL_expr(tdbb, request, from);
-		int n;
-
-		if (!desc)
-		{
-			if (vtemp->vlu_desc.dsc_address)
-				return -1 * nullsPlacement;
-		}
-		else if (!vtemp->vlu_desc.dsc_address)
-			return 1 * nullsPlacement;
-		else if ((n = MOV_compare(tdbb, desc, &vtemp->vlu_desc)) != 0)
-			return n * sortDirection;
 	}
 
 	return 0;
@@ -374,10 +404,11 @@ bool BaseAggWinStream<ThisType, NextType>::getNextRecord(thread_db* tdbb, Reques
 		return true;
 	}
 	else
-		return m_next->getRecord(tdbb);
+		return static_cast<const ThisType*>(this)->fetchRecord(tdbb, request);
 }
 
-// Export the template for WindowedStream::WindowStream.
+// Export the template for record sources defined in other translation units.
+template class Jrd::BaseAggWinStream<GroupingSetsStream, RecordSource>;
 template class Jrd::BaseAggWinStream<WindowedStream::WindowStream, BaseBufferedStream>;
 
 // ------------------------------

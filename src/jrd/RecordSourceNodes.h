@@ -16,6 +16,7 @@
  * All Rights Reserved.
  * Contributor(s): ______________________________________.
  * Adriano dos Santos Fernandes
+ * Karol Bieniaszewski (grouping sets)
  */
 
 #ifndef JRD_RECORD_SOURCE_NODES_H
@@ -27,6 +28,7 @@
 #include "../common/classes/NestConst.h"
 #include "../jrd/QualifiedName.h"
 #include "../dsql/ExprNodes.h"
+#include "../dsql/GroupingSets.h"
 #include "../jrd/jrd.h"
 #include "../jrd/exe.h"
 #include "../dsql/Visitors.h"
@@ -86,6 +88,8 @@ public:
 
 public:
 	bool unique;						// sort uses unique key - for DISTINCT and GROUP BY
+	// Optional aggregate order. Keys up to the same prefix boundary are interchangeable.
+	const UCHAR* groupingEnds = nullptr;
 	NestValueArray expressions;			// sort expressions
 	Firebird::Array<SortDirection> direction;	// rse_order_*
 	Firebird::Array<NullsPlacement> nullOrder;	// rse_nulls_*
@@ -127,6 +131,7 @@ public:
 	NestValueArray targetList;
 	const StreamType shellStream;	// stream whose fields are used in targetList
 };
+
 
 class PlanNode : public Firebird::PermanentStorage, public Printable
 {
@@ -527,6 +532,53 @@ private:
 	SSHORT context = 0;
 };
 
+// Logical grouping sets. Key indices, output field IDs and set occurrences
+// are separate namespaces. Physical sort order does not affect any of them.
+class GroupingSetsDesc final : public Firebird::PermanentStorage
+{
+public:
+	struct KeyOutput
+	{
+		USHORT fieldId;
+		UCHAR keyId;
+	};
+
+	struct Indicator
+	{
+		explicit Indicator(MemoryPool& pool)
+			: keys(pool)
+		{}
+
+		USHORT fieldId = 0;
+		Firebird::Array<UCHAR> keys;
+	};
+
+	explicit GroupingSetsDesc(MemoryPool& pool)
+		: PermanentStorage(pool),
+		  keys(pool),
+		  masks(pool),
+		  keyOutputs(pool),
+		  indicators(pool)
+	{}
+
+	static GroupingSetsDesc* parse(thread_db* tdbb, CompilerScratch* csb);
+	void validateOutputs(CompilerScratch* csb, const MapNode& map) const;
+	GroupingSetsDesc* copy(thread_db* tdbb, NodeCopier& copier) const;
+	void pass1(thread_db* tdbb, CompilerScratch* csb);
+	void pass2(thread_db* tdbb, CompilerScratch* csb);
+	Format* makeFormat(thread_db* tdbb, CompilerScratch* csb, MapNode& map);
+
+	bool contains(unsigned occurrence, unsigned keyId) const;
+	SINT64 indicator(unsigned occurrence, unsigned indicatorId) const;
+
+	NestValueArray keys;
+	USHORT setCount = 0;
+	Firebird::Array<UCHAR> masks;
+	Firebird::Array<KeyOutput> keyOutputs;
+	Firebird::ObjectsArray<Indicator> indicators;
+};
+
+
 class AggregateSourceNode final : public TypedNode<RecordSourceNode, RecordSourceNode::TYPE_AGGREGATE_SOURCE>
 {
 public:
@@ -542,6 +594,21 @@ public:
 	}
 
 	static AggregateSourceNode* parse(thread_db* tdbb, CompilerScratch* csb);
+
+	bool isGroupingSets() const
+	{
+		return groupingSets != nullptr;
+	}
+
+	bool isScalarAggregate() const
+	{
+		return !group && !isGroupingSets();
+	}
+
+	const RseNode* getInputRse() const
+	{
+		return rse;
+	}
 
 	virtual Firebird::string internalPrint(NodePrinter& printer) const;
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor);
@@ -579,8 +646,10 @@ private:
 
 public:
 	NestConst<ValueListNode> dsqlGroup;
+	NestConst<GroupingSpec> dsqlGroupingSets;
 	NestConst<RseNode> dsqlRse;
 	NestConst<SortNode> group;
+	NestConst<GroupingSetsDesc> groupingSets;
 	NestConst<MapNode> map;
 
 private:
@@ -911,7 +980,7 @@ public:
 	NestConst<RecSourceListNode> dsqlFrom;
 	NestConst<BoolExprNode> dsqlWhere;
 	NestConst<ValueListNode> dsqlJoinUsing;
-	NestConst<ValueListNode> dsqlGroup;
+	NestConst<GroupingClause> dsqlGroup;
 	NestConst<BoolExprNode> dsqlHaving;
 	NestConst<ValueListNode> dsqlOrder;
 	NestConst<RecSourceListNode> dsqlStreams;
@@ -922,7 +991,7 @@ public:
 	NestConst<BoolExprNode> rse_boolean;
 	NestConst<SortNode> rse_sorted;
 	NestConst<SortNode> rse_projection;
-	NestConst<SortNode> rse_aggregate;	// singleton aggregate for optimizing to index
+	NestConst<SortNode> rse_aggregate;	// optional index order for an aggregate
 	NestConst<PlanNode> rse_plan;		// user-specified access plan
 	NestConst<VarInvariantArray> rse_invariants; // Invariant nodes bound to top-level RSE
 	Firebird::Array<NestConst<RecordSourceNode> > rse_relations;

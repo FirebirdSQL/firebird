@@ -612,7 +612,7 @@ Optimizer::Optimizer(thread_db* aTdbb, CompilerScratch* aCsb, RseNode* aRse,
 		{
 			const auto subRse = rse->rse_relations[0];
 			const auto aggregate = nodeAs<AggregateSourceNode>(subRse);
-			if (aggregate && !aggregate->group)
+			if (aggregate && aggregate->isScalarAggregate())
 				firstRows = false;
 		}
 	}
@@ -674,13 +674,21 @@ Optimizer::~Optimizer()
 // Compile and optimize a record selection expression into a set of record source blocks
 //
 
-RecordSource* Optimizer::compile(RseNode* subRse, BoolExprNodeStack* parentStack)
+RecordSource* Optimizer::compile(RseNode* subRse, BoolExprNodeStack* parentStack,
+	GroupingCardinality* grouping)
 {
 	// dimitr:	it makes no sense to optimize sub-RSE for first rows
 	//			if we're going to sort/aggregate the resultset afterwards
 	const bool subFirstRows = firstRows && !rse->rse_sorted && !rse->rse_aggregate;
 
 	Optimizer subOpt(tdbb, csb, subRse, subFirstRows);
+	// Only a single base relation can contribute index statistics directly.
+	// A join may duplicate a unique key or introduce NULLs.
+	if (grouping && subRse->rse_relations.getCount() == 1 &&
+		nodeIs<RelationSourceNode>(subRse->rse_relations[0]))
+	{
+		subOpt.groupingCardinality = grouping;
+	}
 	const auto rsb = subOpt.compile(parentStack);
 
 	if (parentStack && !subRse->isFullJoin())
@@ -1299,7 +1307,7 @@ void Optimizer::compileRelation(StreamType stream)
 	// use an index to optimize them; retrieve the current format of
 	// all indices at this time so we can determine if it's possible
 
-	const bool needIndices = conjuncts.hasData() || (rse->rse_sorted || rse->rse_aggregate);
+	const bool needIndices = conjuncts.hasData() || rse->rse_sorted || rse->rse_aggregate || groupingCardinality;
 
 	const auto tail = &csb->csb_rpt[stream];
 
@@ -1359,6 +1367,14 @@ void Optimizer::compileRelation(StreamType stream)
 
 		if (idxList.hasData())
 			tail->csb_idx = FB_NEW_POOL(getPool()) IndexDescList(getPool(), idxList);
+
+		if (groupingCardinality && idxList.hasData())
+		{
+			groupingCardinality->considerIndexes(idxList.begin(), idxList.getCount(), stream,
+				relation(tdbb), format);
+			if (auto graph = getGroupingGraph())
+				graph->statistics = groupingCardinality->statistics;
+		}
 
 		if (tail->csb_plan)
 			markIndices(tail, relation()->getId());
@@ -1768,6 +1784,97 @@ void Optimizer::generateAggregateSort(AggNode* aggNode)
 }
 
 
+// Each expression has a NULL flag followed by the value in sort order.
+void SortedStream::SortMap::makeKey(thread_db* tdbb, unsigned index,
+	NestConst<ValueExprNode> node, dsc descriptor, SortDirection direction, NullsPlacement nullOrder)
+{
+	auto desc = &descriptor;
+
+	// Allow for "key" forms of International text to grow
+	if (IS_INTL_DATA(desc))
+	{
+		// Turn varying text and cstrings into text.
+
+		if (desc->dsc_dtype == dtype_varying)
+		{
+			desc->dsc_dtype = dtype_text;
+			desc->dsc_length -= sizeof(USHORT);
+		}
+		else if (desc->dsc_dtype == dtype_cstring)
+		{
+			desc->dsc_dtype = dtype_text;
+			desc->dsc_length--;
+		}
+
+		desc->dsc_length = INTL_key_length(tdbb, INTL_INDEX_TYPE(desc), desc->dsc_length);
+	}
+
+	auto nullKey = &keyItems[2 * index];
+	auto key = nullKey + 1;
+	nullKey->setSkdLength(SKD_text, 1);
+	nullKey->setSkdOffset(index ? nullKey - 1 : nullptr);
+	nullKey->skd_flags = SKD_ascending;
+	if ((nullOrder == NULLS_DEFAULT && direction != ORDER_DESC) || nullOrder == NULLS_FIRST)
+		nullKey->skd_flags |= SKD_descending;
+
+	fb_assert(desc->dsc_dtype < FB_NELEM(sort_dtypes));
+	key->setSkdLength(sort_dtypes[desc->dsc_dtype], desc->dsc_length);
+	key->setSkdOffset(nullKey, desc);
+	key->skd_flags = (direction == ORDER_DESC) ? SKD_descending : SKD_ascending;
+
+	if (!key->skd_dtype)
+		ERR_post(Arg::Gds(isc_invalid_sort_datatype) << Arg::Str(DSC_dtype_tostring(desc->dsc_dtype)));
+
+	if ((key->skd_dtype == SKD_varying || key->skd_dtype == SKD_cstring) &&
+		desc->getTextType() == ttype_binary)
+	{
+		key->skd_flags |= SKD_binary;
+	}
+
+	if (SortedStream::hasVolatileKey(desc) && !(flags & FLAG_REFETCH))
+		key->skd_flags |= SKD_separate_data;
+
+	auto& item = items[index];
+	item.reset(node, nullKey->getSkdOffset());
+	item.desc = *desc;
+	item.desc.dsc_address = (UCHAR*)(IPTR) key->getSkdOffset();
+
+	if (const auto fieldNode = nodeAs<FieldNode>(node))
+	{
+		item.stream = fieldNode->fieldStream;
+		item.fieldId = fieldNode->fieldId;
+	}
+
+	keyLength = ROUNDUP(key->getSkdOffset() + key->getSkdLength(), sizeof(SLONG));
+}
+
+void SortedStream::SortMap::finish(ULONG size)
+{
+	size = ROUNDUP(size, sizeof(SLONG));
+
+	// Make fields to store varying and cstring length
+
+	for (auto& sortKey : keyItems)
+	{
+		fb_assert(sortKey.skd_dtype != 0);
+
+		if (sortKey.skd_dtype == SKD_varying || sortKey.skd_dtype == SKD_cstring)
+		{
+			sortKey.skd_vary_offset = size;
+			size += sizeof(USHORT);
+			flags |= FLAG_KEY_VARY;
+		}
+	}
+
+	if (size > MAX_SORT_RECORD)
+	{
+		ERR_post(Arg::Gds(isc_sort_rec_size_err) << Arg::Num(size));
+		// Msg438: sort record size of %ld bytes is too big
+	}
+
+	length = size;
+}
+
 //
 // Generate a record source block to handle either a sort or a project.
 // The two case are virtual identical -- the only difference is that
@@ -1795,7 +1902,6 @@ SortedStream* Optimizer::generateSort(const StreamList& streams,
 
 	ULONG items = sort->expressions.getCount() +
 		3 * streams.getCount() + 2 * (dbkeyStreams ? dbkeyStreams->getCount() : 0);
-	const NestConst<ValueExprNode>* const end_node = sort->expressions.end();
 
 	// Collect all fields involved into the sort
 
@@ -1893,97 +1999,20 @@ SortedStream* Optimizer::generateSort(const StreamList& streams,
 	if (sort->unique)
 		map->flags |= SortedStream::FLAG_UNIQUE;
 
-    sort_key_def* prev_key = nullptr;
+	const auto keyCount = sort->expressions.getCount();
+	map->keyItems.getBuffer(2 * keyCount);
+	auto map_item = map->items.getBuffer(items);
 
-	// Loop thru sort keys building sort keys.  Actually, to handle null values
-	// correctly, two sort keys are made for each field, one for the null flag
-	// and one for field itself.
-
-	dsc descriptor;
-
-	SortedStream::SortMap::Item* map_item = map->items.getBuffer(items);
-	sort_key_def* sort_key = map->keyItems.getBuffer(2 * sort->expressions.getCount());
-	const SortDirection* direction = sort->direction.begin();
-	const NullsPlacement* nullOrder = sort->nullOrder.begin();
-
-	for (NestConst<ValueExprNode>* node_ptr = sort->expressions.begin();
-		 node_ptr != end_node;
-		 ++node_ptr, ++nullOrder, ++direction, ++map_item)
+	for (unsigned i = 0; i < keyCount; ++i)
 	{
-		// Pick up sort key expression.
-
-		NestConst<ValueExprNode> node = *node_ptr;
-		dsc* desc = &descriptor;
-		node->getDesc(tdbb, csb, desc);
-
-		// Allow for "key" forms of International text to grow
-		if (IS_INTL_DATA(desc))
-		{
-			// Turn varying text and cstrings into text.
-
-			if (desc->dsc_dtype == dtype_varying)
-			{
-				desc->dsc_dtype = dtype_text;
-				desc->dsc_length -= sizeof(USHORT);
-			}
-			else if (desc->dsc_dtype == dtype_cstring)
-			{
-				desc->dsc_dtype = dtype_text;
-				desc->dsc_length--;
-			}
-
-			desc->dsc_length = INTL_key_length(tdbb, INTL_INDEX_TYPE(desc), desc->dsc_length);
-		}
-
-		// Make key for null flag
-		sort_key->setSkdLength(SKD_text, 1);
-		sort_key->setSkdOffset(prev_key);
-
-		// Handle nulls placement
-		sort_key->skd_flags = SKD_ascending;
-
-		// Have SQL-compliant nulls ordering for ODS11+
-		if ((*nullOrder == NULLS_DEFAULT && *direction != ORDER_DESC) || *nullOrder == NULLS_FIRST)
-			sort_key->skd_flags |= SKD_descending;
-
-		prev_key = sort_key++;
-
-		// Make key for sort key proper
-		fb_assert(desc->dsc_dtype < FB_NELEM(sort_dtypes));
-		sort_key->setSkdLength(sort_dtypes[desc->dsc_dtype], desc->dsc_length);
-		sort_key->setSkdOffset(&sort_key[-1], desc);
-		sort_key->skd_flags = SKD_ascending;
-		if (*direction == ORDER_DESC)
-			sort_key->skd_flags |= SKD_descending;
-
-		if (!sort_key->skd_dtype)
-			ERR_post(Arg::Gds(isc_invalid_sort_datatype) << Arg::Str(DSC_dtype_tostring(desc->dsc_dtype)));
-
-		if (sort_key->skd_dtype == SKD_varying || sort_key->skd_dtype == SKD_cstring)
-		{
-			if (desc->getTextType() == ttype_binary)
-				sort_key->skd_flags |= SKD_binary;
-		}
-
-		if (SortedStream::hasVolatileKey(desc) && !refetchFlag)
-			sort_key->skd_flags |= SKD_separate_data;
-
-		map_item->reset(node, prev_key->getSkdOffset());
-		map_item->desc = *desc;
-		map_item->desc.dsc_address = (UCHAR*)(IPTR) sort_key->getSkdOffset();
-
-		prev_key = sort_key++;
-
-		if (const auto fieldNode = nodeAs<FieldNode>(node))
-		{
-			map_item->stream = fieldNode->fieldStream;
-			map_item->fieldId = fieldNode->fieldId;
-		}
+		auto node = sort->expressions[i];
+		dsc desc;
+		node->getDesc(tdbb, csb, &desc);
+		map->makeKey(tdbb, i, node, desc, sort->direction[i], sort->nullOrder[i]);
 	}
 
-	fb_assert(prev_key);
-	ULONG map_length = prev_key ? ROUNDUP(prev_key->getSkdOffset() + prev_key->getSkdLength(), sizeof(SLONG)) : 0;
-	map->keyLength = map_length;
+	map_item += keyCount;
+	ULONG map_length = map->keyLength;
 	ULONG flag_offset = map_length;
 	map_length += fieldCount;
 
@@ -2050,34 +2079,8 @@ SortedStream* Optimizer::generateSort(const StreamList& streams,
 	}
 
 	fb_assert(map_item == map->items.end());
-	fb_assert(sort_key == map->keyItems.end());
+	map->finish(map_length);
 
-	map_length = ROUNDUP(map_length, sizeof(SLONG));
-
-	// Make fields to store varying and cstring length
-
-	for (auto& sortKey : map->keyItems)
-	{
-		fb_assert(sortKey.skd_dtype != 0);
-
-		if (sortKey.skd_dtype == SKD_varying || sortKey.skd_dtype == SKD_cstring)
-		{
-			sortKey.skd_vary_offset = map_length;
-			map_length += sizeof(USHORT);
-			map->flags |= SortedStream::FLAG_KEY_VARY;
-		}
-	}
-
-	if (map_length > MAX_SORT_RECORD)
-	{
-		ERR_post(Arg::Gds(isc_sort_rec_size_err) << Arg::Num(map_length));
-		// Msg438: sort record size of %ld bytes is too big
-	}
-
-	map->length = map_length;
-
-	// That was most unpleasant.  Never the less, it's done (except for the debugging).
-	// All that remains is to build the record source block for the sort.
 	return FB_NEW_POOL(getPool()) SortedStream(csb, rsb, map);
 }
 
@@ -2170,6 +2173,7 @@ void Optimizer::checkSorts()
 		rse->rse_relations.getCount() == 1 &&
 		(subRse = rse->rse_relations[0]) &&
 		(aggregate = nodeAs<AggregateSourceNode>(subRse)) &&
+		!aggregate->isGroupingSets() &&
 		(group = aggregate->group))
 	{
 		const auto map = aggregate->map;

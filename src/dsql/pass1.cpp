@@ -134,6 +134,8 @@
  * 2004.01.16 Vlad Horsun: added support for default parameters and
  *   EXECUTE BLOCK statement
  *
+ * 2026.05.17 Karol Bieniaszewski: added grouping sets
+ *
  * Adriano dos Santos Fernandes
  *
  */
@@ -147,6 +149,7 @@
 #include "../dsql/Nodes.h"
 #include "../dsql/BoolNodes.h"
 #include "../dsql/ExprNodes.h"
+#include "../dsql/GroupingSets.h"
 #include "../jrd/intl.h"
 #include "firebird/impl/blr.h"
 #include "../jrd/jrd.h"
@@ -179,7 +182,6 @@ using namespace Jrd;
 using namespace Firebird;
 
 
-static ValueListNode* pass1_group_by_list(DsqlCompilerScratch*, ValueListNode*, ValueListNode*);
 static ValueExprNode* pass1_make_derived_field(thread_db*, DsqlCompilerScratch*, ValueExprNode*);
 static RseNode* pass1_rse(DsqlCompilerScratch*, RecordSourceNode*, ValueListNode*, RowsClause*, bool, bool, USHORT);
 static RseNode* pass1_rse_impl(DsqlCompilerScratch*, RecordSourceNode*, ValueListNode*, RowsClause*, bool, bool, USHORT);
@@ -316,12 +318,6 @@ FieldRemapper::FieldRemapper(MemoryPool& pool, DsqlCompilerScratch* aDsqlScratch
 	DEV_BLKCHK(dsqlScratch, dsql_type_req);
 	DEV_BLKCHK(context, dsql_type_ctx);
 }
-
-ExprNode* FieldRemapper::visit(ExprNode* node)
-{
-	return node ? node->dsqlFieldRemapper(*this) : NULL;
-}
-
 
 bool SubSelectFinder::visit(ExprNode* node)
 {
@@ -1131,7 +1127,7 @@ RseNode* PASS1_derived_table(DsqlCompilerScratch* dsqlScratch, SelectExprNode* i
 		recursive_map_ctx = dsqlScratch->contextNumber++;
 
 		dsqlScratch->recursiveCtxId = dsqlScratch->contextNumber;
-		rse = pass1_union(dsqlScratch, unionQuery, NULL, NULL, false, false, 0);
+		rse = pass1_union(dsqlScratch, unionQuery, nullptr, nullptr, false, false, 0);
 		dsqlScratch->contextNumber = dsqlScratch->recursiveCtxId + 1;
 
 		// recursive union always has exactly 2 members
@@ -1167,7 +1163,7 @@ RseNode* PASS1_derived_table(DsqlCompilerScratch* dsqlScratch, SelectExprNode* i
 			unionExpr->dsqlClauses = FB_NEW_POOL(pool) RecSourceListNode(pool, 1);
 			unionExpr->dsqlClauses->items[0] = input;
 			unionExpr->dsqlAll = true;
-			rse = pass1_union(dsqlScratch, unionExpr, NULL, NULL, false, false, 0);
+			rse = pass1_union(dsqlScratch, unionExpr, nullptr, nullptr, false, false, 0);
 		}
 		else
 			rse = PASS1_rse(dsqlScratch, input, select);
@@ -1570,9 +1566,38 @@ void PASS1_expand_select_node(DsqlCompilerScratch* dsqlScratch, ExprNode* node, 
 }
 
 
+// A select item used as a native grouping key is bound at the first reference
+// by position or alias. Recompiling a scalar subquery here would allocate new
+// contexts and prevent it from matching the key during field remapping.
+static ValueExprNode* pass1_select_item(DsqlCompilerScratch* dsqlScratch, NestConst<ValueExprNode>& item)
+{
+	const auto spec = dsqlScratch->groupingScope.spec;
+	if (spec)
+	{
+		if (const auto bound = spec->boundSelectItems.get(item))
+		{
+			// Remapping changes the alias wrapper in place. Share only its value.
+			if (auto alias = nodeAs<DsqlAliasNode>(*bound))
+			{
+				auto& pool = dsqlScratch->getPool();
+				return FB_NEW_POOL(pool) DsqlAliasNode(pool, alias->name, alias->value);
+			}
+
+			return *bound;
+		}
+	}
+
+	auto value = Node::doDsqlPass(dsqlScratch, item, false);
+	if (spec && dsqlScratch->inGroupByClause > dsqlScratch->groupingScope.groupByDepth)
+		spec->boundSelectItems.put(item, value);
+
+	return value;
+}
+
+
 /**
 
- 	pass1_group_by_list
+	PASS1_group_by_list
 
     @brief	Process GROUP BY list, which may contain
 			an ordinal or alias which references the
@@ -1583,7 +1608,7 @@ void PASS1_expand_select_node(DsqlCompilerScratch* dsqlScratch, ExprNode* node, 
     @param select_list
 
  **/
-static ValueListNode* pass1_group_by_list(DsqlCompilerScratch* dsqlScratch, ValueListNode* input,
+ValueListNode* PASS1_group_by_list(DsqlCompilerScratch* dsqlScratch, ValueListNode* input,
 	ValueListNode* selectList)
 {
 	thread_db* tdbb = JRD_get_thread_data();
@@ -1634,7 +1659,7 @@ static ValueListNode* pass1_group_by_list(DsqlCompilerScratch* dsqlScratch, Valu
 						  Arg::Gds(isc_dsql_column_pos_err) << Arg::Str("GROUP BY"));
 			}
 
-			frnode = Node::doDsqlPass(dsqlScratch, selectList->items[position - 1], false);
+			frnode = pass1_select_item(dsqlScratch, selectList->items[position - 1]);
 		}
 		else
 			frnode = Node::doDsqlPass(dsqlScratch, *ptr, false);
@@ -1662,13 +1687,16 @@ void PASS1_limit(DsqlCompilerScratch* dsqlScratch, NestConst<ValueExprNode> firs
 	else
 		descNode.makeInt64(0);
 
-	rse->dsqlFirst = Node::doDsqlPass(dsqlScratch, firstNode, false);
+	{
+		AutoSetRestore<GroupingSpec*> disableGrouping(&dsqlScratch->groupingScope.spec, nullptr);
+
+		rse->dsqlFirst = Node::doDsqlPass(dsqlScratch, firstNode, false);
+		rse->dsqlSkip = Node::doDsqlPass(dsqlScratch, skipNode, false);
+	}
 
 	PASS1_set_parameter_type(dsqlScratch, rse->dsqlFirst,
 		[&] (dsc* desc) { *desc = descNode; },
 		false);
-
-	rse->dsqlSkip = Node::doDsqlPass(dsqlScratch, skipNode, false);
 
 	PASS1_set_parameter_type(dsqlScratch, rse->dsqlSkip,
 		[&] (dsc* desc) { *desc = descNode; },
@@ -1711,7 +1739,7 @@ ValueExprNode* PASS1_lookup_alias(DsqlCompilerScratch* dsqlScratch, const MetaNa
 		if (matchingNode)
 		{
 			if (process)
-				matchingNode = Node::doDsqlPass(dsqlScratch, matchingNode, false);
+				matchingNode = pass1_select_item(dsqlScratch, matchingNode);
 
 			if (returnNode)
 			{
@@ -1962,6 +1990,10 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	RseNode* inputRse = nodeAs<RseNode>(input);
 	fb_assert(inputRse);
 
+	AutoSetRestore<DsqlCompilerScratch::GroupingScope> autoGroupingScope(&dsqlScratch->groupingScope,
+		{dsqlScratch->scopeLevel, dsqlScratch->inWhereClause, dsqlScratch->inGroupByClause,
+			dsqlScratch->inAggregateFunction});
+
 	// Save the original base of the context stack and process relations
 
 	RseNode* targetRse = FB_NEW_POOL(pool) RseNode(pool);
@@ -1974,6 +2006,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		rse->flags |= RseNode::FLAG_SKIP_LOCKED;
 
 	rse->dsqlStreams = Node::doDsqlPass(dsqlScratch, inputRse->dsqlFrom, false);
+
 	RecSourceListNode* streamList = rse->dsqlStreams;
 
 	{ // scope block
@@ -2030,14 +2063,23 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	}
 #endif
 
-	// Process select list, if any. If not, generate one
-	ValueListNode* selectList = inputRse->dsqlSelectList;
-	// First expand select list, this will expand nodes with asterisk.
+	// Expand the select list before resolving grouping keys and sort expressions.
 	++dsqlScratch->inSelectList;
-	selectList = PASS1_expand_select_list(dsqlScratch, selectList, rse->dsqlStreams);
+	ValueListNode* selectList =
+		PASS1_expand_select_list(dsqlScratch, inputRse->dsqlSelectList, rse->dsqlStreams);
 
-	if ((flags & RecordSourceNode::DFLAG_VALUE) &&
-		(!selectList || selectList->items.getCount() > 1))
+	// Bind extended grouping once, then use the normal aggregate and window passes.
+	ValueListNode* group = inputRse->dsqlGroup ?
+		GroupingSets::getSimpleGroup(pool, inputRse->dsqlGroup) : nullptr;
+	if (inputRse->dsqlGroup && !group)
+	{
+		auto spec = GroupingSets::bind(dsqlScratch, inputRse->dsqlGroup, selectList);
+		dsqlScratch->groupingScope.spec = spec;
+		dsqlScratch->groupingScope.selectList = selectList;
+		group = spec->keys;
+	}
+
+	if ((flags & RecordSourceNode::DFLAG_VALUE) && (!selectList || selectList->items.getCount() > 1))
 	{
 		// More than one column (or asterisk) is specified in column_singleton
 		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
@@ -2103,7 +2145,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	RseNode* parentRse = NULL;
 	AggregateSourceNode* aggregate = NULL;
 
-	if (inputRse->dsqlGroup ||
+	if (group ||
 		inputRse->dsqlHaving ||
 		(rse->dsqlSelectList && AggregateFinder::find(dsqlScratch->getPool(), dsqlScratch, false, rse->dsqlSelectList)) ||
 		(rse->dsqlOrder && AggregateFinder::find(dsqlScratch->getPool(), dsqlScratch, false, rse->dsqlOrder)))
@@ -2148,13 +2190,23 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 	}
 
 	// Process GROUP BY clause, if any
-	if (inputRse->dsqlGroup)
+	if (group)
 	{
-		// if there are positions in the group by clause then replace them
-		// by the (newly pass) items from the select_list
-		++dsqlScratch->inGroupByClause;
-		aggregate->dsqlGroup = pass1_group_by_list(dsqlScratch, inputRse->dsqlGroup, selectList);
-		--dsqlScratch->inGroupByClause;
+		if (const auto spec = dsqlScratch->groupingScope.spec)
+		{
+			aggregate->dsqlGroupingSets = spec;
+			aggregate->dsqlGroup = group;
+		}
+		else
+		{
+			AutoSetRestore<USHORT> inGroupBy(&dsqlScratch->inGroupByClause,
+				dsqlScratch->inGroupByClause + 1);
+			aggregate->dsqlGroup = PASS1_group_by_list(dsqlScratch, group, selectList);
+		}
+
+		// GROUP BY () still forces aggregation, but has no grouping keys.
+		if (!aggregate->dsqlGroup->items.hasData())
+			aggregate->dsqlGroup = nullptr;
 
 		// AB: An field pointing to another parent_context isn't
 		// allowed and GROUP BY items can't contain aggregates
@@ -2209,21 +2261,14 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 		rse->dsqlSelectList = NULL;
 
 		// AB: Check for invalid constructions inside selected-items list
-		ValueListNode* valueList = parentRse->dsqlSelectList;
-
-		{ // scope block
-			NestConst<ValueExprNode>* ptr = valueList->items.begin();
-			for (const NestConst<ValueExprNode>* const end = valueList->items.end(); ptr != end; ++ptr)
+		for (auto& item : parentRse->dsqlSelectList->items)
+		{
+			if (InvalidReferenceFinder::find(dsqlScratch, parent_context, aggregate->dsqlGroup, item))
 			{
-				if (InvalidReferenceFinder::find(dsqlScratch, parent_context, aggregate->dsqlGroup, *ptr))
-				{
-					// Invalid expression in the select list
-					// (not contained in either an aggregate or the GROUP BY clause)
-					ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
-							  Arg::Gds(isc_dsql_agg_column_err) << Arg::Str("select list"));
-				}
+				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+						  Arg::Gds(isc_dsql_agg_column_err) << Arg::Str("select list"));
 			}
-		} // end scope block
+		}
 
 		// Reset context of order items to point to the parent stream
 
@@ -2417,7 +2462,7 @@ static RseNode* pass1_rse_impl(DsqlCompilerScratch* dsqlScratch, RecordSourceNod
 
 /**
 
- 	pass1_sel_list
+	pass1_sel_list
 
     @brief	Compile a select list.
 
@@ -2436,7 +2481,17 @@ static ValueListNode* pass1_sel_list(DsqlCompilerScratch* dsqlScratch, ValueList
 
 	NestConst<ValueExprNode>* ptr = input->items.begin();
 	for (const NestConst<ValueExprNode>* const end = input->items.end(); ptr != end; ++ptr)
-		retList->add(Node::doDsqlPass(dsqlScratch, *ptr, false));
+	{
+		ValueExprNode* value = pass1_select_item(dsqlScratch, *ptr);
+
+		if (auto groupingNode = nodeAs<GroupingNode>(value))
+		{
+			value = FB_NEW_POOL(pool) DsqlAliasNode(pool,
+				MetaName(groupingNode->getDsqlFunctionName()), value);
+		}
+
+		retList->add(value);
+	}
 
 	return retList;
 }
@@ -2527,7 +2582,7 @@ ValueListNode* PASS1_sort(DsqlCompilerScratch* dsqlScratch, ValueListNode* input
 			}
 
 			// substitute ordinal with appropriate field
-			orderValue = Node::doDsqlPass(dsqlScratch, selectList->items[position - 1], false);
+			orderValue = pass1_select_item(dsqlScratch, selectList->items[position - 1]);
 		}
 		else
 			orderValue = Node::doDsqlPass(dsqlScratch, orderValue, false);
