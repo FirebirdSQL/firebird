@@ -102,6 +102,7 @@ TYPE("PACKAGE", obj_package_header, nam_obj_type)
 TYPE("PACKAGE BODY", obj_package_body, nam_obj_type)
 TYPE("INDEX_CONDITION", obj_index_condition, nam_obj_type)
 TYPE("SCHEMA", obj_schema, nam_obj_type)
+TYPE("PACKAGE_CONSTANT", obj_package_constant, nam_obj_type)
 
 TYPE("LIMBO", 1, nam_trans_state)
 TYPE("COMMITTED", 2, nam_trans_state)
