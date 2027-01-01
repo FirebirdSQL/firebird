@@ -1304,10 +1304,12 @@ static void		cancel_operation(rem_port*, USHORT);
 static bool		check_request(Rrq* request, USHORT incarnation, USHORT msg_number, CheckStatusWrapper* status);
 static USHORT	check_statement_type(Rsr*);
 
+static bool		flush_deferred_response(rem_port*, server_req_t*);
 static bool		get_next_msg_no(Rrq* request, USHORT incarnation, USHORT* msg_number, CheckStatusWrapper* status);
 static Rtr*		make_transaction(Rdb*, ITransaction*);
 static void		ping_connection(rem_port*, PACKET*);
 static bool		process_packet(rem_port* port, PACKET* sendL, PACKET* receive, rem_port** result);
+static bool		receive_next_request(rem_port*);
 static void		release_blob(Rbl*);
 static void		release_event(Rvnt*);
 static void		release_request(Rrq*, bool rlsIface = false);
@@ -3954,12 +3956,14 @@ ISC_STATUS rem_port::execute_statement(P_OP op, P_SQLDATA* sqldata, PACKET* send
 	getHandle(statement, sqldata->p_sqldata_statement);
 
 	const USHORT out_msg_type = (op == op_execute2) ? sqldata->p_sqldata_out_message_number : 0;
-	const bool defer = this->haveRecvData();
+	const bool defer = (this->port_flags & PORT_lazy) && this->haveRecvData();
 
 	if ((SSHORT) out_msg_type == -1)
 	{
-		return this->send_response(sendL, (OBJCT) (transaction ? transaction->rtr_id : 0),
+		const ISC_STATUS rc = this->send_response(sendL, (OBJCT) (transaction ? transaction->rtr_id : 0),
 			0, &status_vector, defer);
+		this->port_flush_pending = defer;
+		return rc;
 	}
 
 	statement->checkIface();
@@ -4086,8 +4090,14 @@ ISC_STATUS rem_port::execute_statement(P_OP op, P_SQLDATA* sqldata, PACKET* send
 		statement->rsr_rtr = transaction;
 	}
 
-	return this->send_response(sendL, (OBJCT) (transaction ? transaction->rtr_id : 0),
+	const ISC_STATUS rc = this->send_response(sendL, (OBJCT) (transaction ? transaction->rtr_id : 0),
 		0, &status_vector, defer);
+
+	// Unlike other deferred responses, this one is awaited by the client. It was deferred only because
+	// more data was received. If that data does not cause a full send, the response must be flushed.
+	this->port_flush_pending = defer;
+
+	return rc;
 }
 
 
@@ -7017,6 +7027,84 @@ ISC_STATUS rem_port::start_transaction(P_OP operation, P_STTR * stuff, PACKET* s
 }
 
 
+static bool receive_next_request(rem_port* port)
+{
+/**************************************
+ *
+ *	r e c e i v e _ n e x t _ r e q u e s t
+ *
+ **************************************
+ *
+ * Functional description
+ *	If the receive queue of the port contains a whole
+ *	request packet, link it to the active request of
+ *	the port. If it contains a partial packet, restore
+ *	the receive buffer to its state before reading the
+ *	packet and wait until the rest of data arrives.
+ *	Both port_sync and port_que_sync must be locked.
+ *
+ **************************************/
+	if (!port->haveRecvData())
+		return false;
+
+	server_req_t* new_request = alloc_request();
+
+	const rem_port::RecvQueState recvState = port->getRecvState();
+	port->receive(&new_request->req_receive);
+
+	if (new_request->req_receive.p_operation == op_partial)
+	{
+		REMOTE_free_packet(port, &new_request->req_receive);
+		free_request(new_request);
+		port->setRecvState(recvState);
+		return false;
+	}
+
+	if (!port->haveRecvData())
+		port->clearRecvQue();
+
+	new_request->req_port = port;
+
+	// link_request() would discard op_dummy, but the INET receive() never returns it
+#ifdef DEV_BUILD
+	const bool ok =
+#endif
+		link_request(port, new_request);
+	fb_assert(ok);
+
+	return true;
+}
+
+
+static bool flush_deferred_response(rem_port* port, server_req_t* request)
+{
+/**************************************
+ *
+ *	f l u s h _ d e f e r r e d _ r e s p o n s e
+ *
+ **************************************
+ *
+ * Functional description
+ *	Send the response that was left in the output buffer.
+ *	If it fails, disconnect the port, as process_packet()
+ *	does if the port is broken, and return false.
+ *
+ **************************************/
+	try
+	{
+		if (port->flush())
+			return true;
+	}
+	catch (const Exception& ex)
+	{
+		iscLogException("Error while sending a deferred response", ex);
+	}
+
+	port->disconnect(&request->req_send, &request->req_receive);
+	return false;
+}
+
+
 static THREAD_ENTRY_DECLARE loopThread(THREAD_ENTRY_PARAM)
 {
 /**************************************
@@ -7101,32 +7189,20 @@ static THREAD_ENTRY_DECLARE loopThread(THREAD_ENTRY_PARAM)
 						// releasing locks and will never handle it. Therefore we
 						// can't use MutexLockGuard here
 						portQueGuard.enter();
-						if (port->haveRecvData())
+						if (!receive_next_request(port) && port->port_flush_pending)
 						{
-							server_req_t* new_request = alloc_request();
-
-							const rem_port::RecvQueState recvState = port->getRecvState();
-							port->receive(&new_request->req_receive);
-
-							if (new_request->req_receive.p_operation == op_partial)
+							// There is no whole request to handle next, i.e. nothing is going to
+							// send the deferred response the client waits for. Send it now, but
+							// not under port_que_sync: the receiving thread, common for all ports,
+							// also locks it. Then look again for data arrived in the meantime.
+							portQueGuard.leave();
+							if (flush_deferred_response(port, request))
 							{
-								REMOTE_free_packet(port, &new_request->req_receive);
-								free_request(new_request);
-								port->setRecvState(recvState);
+								portQueGuard.enter();
+								receive_next_request(port);
 							}
 							else
-							{
-								if (!port->haveRecvData())
-									port->clearRecvQue();
-
-								new_request->req_port = port;
-
-#ifdef DEV_BUILD
-								const bool ok =
-#endif
-									link_request(port, new_request);
-								fb_assert(ok);
-							}
+								port = NULL;
 						}
 					}
 				} // port_sync scope

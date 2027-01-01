@@ -680,12 +680,20 @@ void rem_port::abort_aux_connection()
 
 XDR_INT rem_port::send(PACKET* pckt)
 {
+	// Full send also sends everything left in the buffer by send_partial()
+	this->port_flush_pending = false;
 	return (*this->port_send_packet)(this, pckt);
 }
 
 XDR_INT rem_port::send_partial(PACKET* pckt)
 {
 	return (*this->port_send_partial)(this, pckt);
+}
+
+bool rem_port::flush()
+{
+	this->port_flush_pending = false;
+	return (*this->port_flush)(this);
 }
 
 rem_port* rem_port::connect(PACKET* pckt)
