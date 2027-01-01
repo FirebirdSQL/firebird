@@ -153,31 +153,49 @@ static SINT64 ISQL_vax_integer(const UCHAR* bytes, USHORT length)
 
 // Initialize types
 
-// Keep this array in sync with obj.h in jrd.
-static constexpr const SCHAR* Object_types[] =
+// Object types that may be found in RDB$DEPENDENCIES. Keep this array in sync with obj.h in jrd.
+static constexpr struct
 {
-	"Table",
-	"View",
-	"Trigger",
-	"Computed column",
-	"Validation",
-	"Procedure",
-	"Expression index",
-	"Exception",
-	"User",
-	"Domain",
-	"Index",
-	"Count [error if used]",
-	"User group",
-	"SQL role",
-	"Generator",
-	"User defined function",
-	"Blob filter",	// impossible to have explicit dependencies on it, but...
-	"Collation",
-	"Package",
-	"Package body"
+	ObjectType type;
+	const char* name;
+} objectTypes[] =
+{
+	{obj_relation, "Table"},
+	{obj_view, "View"},
+	{obj_trigger, "Trigger"},
+	{obj_computed, "Computed column"},
+	{obj_validation, "Validation"},
+	{obj_procedure, "Procedure"},
+	{obj_index_expression, "Expression index"},
+	{obj_exception, "Exception"},
+	{obj_user, "User"},
+	{obj_field, "Domain"},
+	{obj_index, "Index"},
+	{obj_charset, "Character set"},
+	{obj_user_group, "User group"},
+	{obj_sql_role, "SQL role"},
+	{obj_generator, "Generator"},
+	{obj_udf, "User defined function"},
+	{obj_blob_filter, "Blob filter"},	// impossible to have explicit dependencies on it, but...
+	{obj_collation, "Collation"},
+	{obj_package_header, "Package"},
+	{obj_package_body, "Package body"},
+	{obj_index_condition, "Index condition"},
+	{obj_package_constant, "Package constant"}
 };
 
+
+// The type comes from the database, so it may be one that this version of isql does not know.
+static const char* get_object_type_name(int obj_type) noexcept
+{
+	for (const auto& item : objectTypes)
+	{
+		if (item.type == obj_type)
+			return item.name;
+	}
+
+	return "Unknown object type";
+}
 
 
 constexpr const SCHAR* Trigger_prefix_types[] =
@@ -3603,9 +3621,9 @@ static processing_state show_dependencies(const std::optional<QualifiedMetaStrin
 
 	bool missing = true;
 
-	for (FB_SIZE_T i = 0; i < FB_NELEM(Object_types); ++i)
+	for (const auto& item : objectTypes)
 	{
-		if (show_dependencies(name.value(), i) == SKIP)
+		if (show_dependencies(name.value(), item.type) == SKIP)
 		{
 			missing = false;
 			isqlGlob.printf("+++%s", NEWLINE);
@@ -3646,7 +3664,7 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 		if (FB_SIZE_T pos; !dependsOn.find(dependedOnName, pos))
 				dependsOn.insert(pos, dependedOnName);
 
-		const char* type_name = Object_types[DEP1.RDB$DEPENDENT_TYPE];
+		const char* type_name = get_object_type_name(DEP1.RDB$DEPENDENT_TYPE);
 		if (DEP1.RDB$FIELD_NAME.NULL)
 			isqlGlob.printf("%s:%s", IUTILS_name_to_string(dependentName).c_str(), type_name);
 		else
@@ -3669,7 +3687,7 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 	{
 		for (const auto& dependsOnName : dependsOn)
 		{
-			const char* type_name = Object_types[obj_type];
+			const char* type_name = get_object_type_name(obj_type);
 			isqlGlob.printf("%s%s[%s:%s]", NEWLINE, TAB_AS_SPACES, IUTILS_name_to_string(dependsOnName).c_str(), type_name);
 			target_done = true;
 		}
@@ -3693,7 +3711,7 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 		{
 			if (!target_done)
 			{
-				const char* type_name = Object_types[obj_type];
+				const char* type_name = get_object_type_name(obj_type);
 				isqlGlob.printf("%s[%s:%s]", TAB_AS_SPACES, IUTILS_name_to_string(dependentName).c_str(), type_name);
 				target_done = true;
 			}
@@ -3704,7 +3722,7 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 		else
 			isqlGlob.prints(", ");
 
-		const char* type_name = Object_types[DEP2.RDB$DEPENDED_ON_TYPE];
+		const char* type_name = get_object_type_name(DEP2.RDB$DEPENDED_ON_TYPE);
 		if (DEP2.RDB$FIELD_NAME.NULL)
 			isqlGlob.printf("%s:%s", IUTILS_name_to_string(dependedOnName).c_str(), type_name);
 		else
@@ -3758,7 +3776,7 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 			{
 				if (!target_done)
 				{
-					const char* type_name = Object_types[obj_type];
+					const char* type_name = get_object_type_name(obj_type);
 					isqlGlob.printf("%s[%s:%s]", TAB_AS_SPACES, IUTILS_name_to_string(relationName).c_str(), type_name);
 					target_done = true;
 				}
@@ -3769,13 +3787,13 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 			else
 				isqlGlob.prints(", ");
 
-			const char* type_name = Object_types[DEP3.RDB$DEPENDED_ON_TYPE];
+			const char* type_name = get_object_type_name(DEP3.RDB$DEPENDED_ON_TYPE);
 
 			isqlGlob.printf(
 				"Field-%s(%s):%s->%s:%s",
 				IUTILS_name_to_string(RFR.RDB$FIELD_NAME).c_str(),
 				IUTILS_name_to_string(FLD.RDB$FIELD_NAME).c_str(),
-				Object_types[obj_computed],
+				get_object_type_name(obj_computed),
 				IUTILS_name_to_string(dependedOnName).c_str(),
 				type_name);
 		}
@@ -3813,7 +3831,7 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 			{
 				if (!target_done)
 				{
-					const char* type_name = Object_types[obj_type];
+					const char* type_name = get_object_type_name(obj_type);
 					isqlGlob.printf("%s[%s:%s]", TAB_AS_SPACES, IUTILS_name_to_string(procedureName).c_str(), type_name);
 					target_done = true;
 				}
@@ -3824,14 +3842,14 @@ static processing_state show_dependencies(const QualifiedMetaString& name, int o
 			else
 				isqlGlob.prints(", ");
 
-			const char* type_name = Object_types[DEP3.RDB$DEPENDED_ON_TYPE];
+			const char* type_name = get_object_type_name(DEP3.RDB$DEPENDED_ON_TYPE);
 
 			isqlGlob.printf(
 				"%s-%s(%s):%s->%s:%s",
 				(PAR.RDB$PARAMETER_TYPE ? "Output" : "Input"),
 				IUTILS_name_to_string(PAR.RDB$PARAMETER_NAME).c_str(),
 				IUTILS_name_to_string(FLD.RDB$FIELD_NAME).c_str(),
-				Object_types[obj_computed],
+				get_object_type_name(obj_computed),
 				IUTILS_name_to_string(dependedOnName).c_str(),
 				type_name);
 		}
@@ -4256,7 +4274,7 @@ static processing_state show_functions(const std::optional<QualifiedMetaString>&
 						isqlGlob.printf(", ");
 
 					isqlGlob.printf("%s (%s)", IUTILS_name_to_string(dependendOnName).c_str(),
-						Object_types[DEP.RDB$DEPENDED_ON_TYPE]);
+						get_object_type_name(DEP.RDB$DEPENDED_ON_TYPE));
 				}
 				END_FOR
 				ON_ERROR
@@ -5294,7 +5312,7 @@ static processing_state show_proc(const std::optional<QualifiedMetaString>& name
 						isqlGlob.printf(
 							"%s (%s)",
 							IUTILS_name_to_string(dependendOnName).c_str(),
-							Object_types[DEP.RDB$DEPENDED_ON_TYPE]);
+							get_object_type_name(DEP.RDB$DEPENDED_ON_TYPE));
 					}
 					END_FOR
 					ON_ERROR
