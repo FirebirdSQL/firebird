@@ -2575,8 +2575,6 @@ void DeclareLocalTableNode::createFrameIndex(thread_db* tdbb, FB_SIZE_T indexId,
 	creation.key_desc = keyDesc;
 	creation.key_length = keyLength;
 	creation.nullIndLen = nullIndLen;
-	creation.dup_recno = -1;
-	creation.duplicates.setValue(0);
 
 	BTR_reserve_slot(tdbb, creation);
 

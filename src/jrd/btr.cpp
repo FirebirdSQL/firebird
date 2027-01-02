@@ -5427,7 +5427,7 @@ static ULONG fast_load(thread_db* tdbb,
 			UCHAR* record;
 			scb->get(tdbb, reinterpret_cast<ULONG**>(&record));
 
-			if (!record || creation.duplicates.value())
+			if (!record || creation.hasDuplicate())
 				break;
 
 			index_sort_record* isr = (index_sort_record*) (record + key_length);
@@ -5647,8 +5647,7 @@ static ULONG fast_load(thread_db* tdbb,
 				if (unique && primarySeen && isPrimary && !(isr->isr_flags & ISR_null) &&
 					(creation.checkDuplicates == IdxCheckDups::WhenBuild))
 				{
-					++creation.duplicates;
-					creation.dup_recno = isr->isr_record_number;
+					creation.reportDuplicate(isr->isr_record_number);
 				}
 
 				if (isPrimary)
