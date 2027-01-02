@@ -257,11 +257,10 @@ RecordBitmap** EVL_bitmap(thread_db* tdbb, const InversionNode* node, RecordBitm
 
 				if (length == sizeof(RecordNumber::Packed))
 				{
-					const USHORT id = node->id;
 					Aligner<RecordNumber::Packed> alignedNumbers(ptr, length);
-					const RecordNumber::Packed* numbers = alignedNumbers;
+					const RecordNumber::Packed* number = alignedNumbers;
 					RecordNumber rel_dbkey;
-					rel_dbkey.bid_decode(&numbers[id]);
+					rel_dbkey.bid_decode(number);
 					// Decrement the value in order to switch back to the zero based numbering
 					// (from the user point of view the DB_KEY numbering starts from one)
 					rel_dbkey.decrement();

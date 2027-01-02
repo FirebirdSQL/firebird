@@ -224,7 +224,6 @@ public:
 
 	InversionNode(Type aType, InversionNode* aNode1, InversionNode* aNode2)
 		: impure(0),
-		  id(0),
 		  type(aType),
 		  retrieval(NULL),
 		  node1(aNode1),
@@ -235,7 +234,6 @@ public:
 
 	InversionNode(IndexRetrieval* aRetrieval, ULONG anImpure)
 		: impure(anImpure),
-		  id(0),
 		  type(TYPE_INDEX),
 		  retrieval(aRetrieval),
 		  node1(NULL),
@@ -244,9 +242,8 @@ public:
 	{
 	}
 
-	InversionNode(ValueExprNode* aValue, USHORT aId)
+	explicit InversionNode(ValueExprNode* aValue)
 		: impure(0),
-		  id(aId),
 		  type(TYPE_DBKEY),
 		  retrieval(NULL),
 		  node1(NULL),
@@ -256,7 +253,6 @@ public:
 	}
 
 	ULONG impure;
-	USHORT id;
 	Type type;
 	NestConst<IndexRetrieval> retrieval;
 	NestConst<InversionNode> node1;
