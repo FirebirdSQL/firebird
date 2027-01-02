@@ -679,6 +679,7 @@ struct IndexScratchSegment
 		  excludeUpper(other.excludeUpper),
 		  scope(other.scope),
 		  scanType(other.scanType),
+		  scale(other.scale),
 		  matches(p, other.matches)
 	{}
 
@@ -689,7 +690,7 @@ struct IndexScratchSegment
 	bool excludeUpper = false;					// exclude upper bound value from scan
 	unsigned scope = 0;							// highest scope level
 	segmentScanType scanType = segmentScanNone;	// scan type
-	SSHORT scale = 0;							// scale for SINT64/Int128-based segment of index
+	SSHORT scale = 0;							// scale of a numeric segment's column, see irb_scale
 
 	BooleanList matches;						// matched booleans
 };
