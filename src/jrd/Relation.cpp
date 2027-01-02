@@ -1304,3 +1304,16 @@ ObjectType DbTriggers::objectType() noexcept
 {
 	return obj_trigger;
 }
+
+void DbTriggers::makeRequests(thread_db* tdbb)
+{
+	for (auto* trigger : *this)
+	{
+		if (trigger->statement)
+		{
+			auto* req = trigger->statement->findRequest(tdbb);
+			if (req)
+				req->setUnused();
+		}
+	}
+}

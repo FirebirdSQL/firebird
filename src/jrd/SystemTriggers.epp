@@ -1593,7 +1593,8 @@ void beforeInsertRelation(thread_db* tdbb, Record* record)
 	MOV_move(tdbb, &desc2, &desc);
 	record->clearNull(f_rel_id);
 
-	auto* relation = MetadataCache::newVersion<Cached::Relation>(tdbb, relId);
+	MetadataCache::newVersion<Cached::Relation>(tdbb, relId);
+	auto* relation = MetadataCache::getPerm<Cached::Relation>(tdbb, relId, CacheFlag::NOSCAN);
 	fb_assert(relation);
 	if (relation)
 		relation->rel_flags |= REL_get_dependencies;

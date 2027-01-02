@@ -2073,7 +2073,8 @@ void CreateAlterFunctionNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsql
 		return;
 
 	fb_assert(id);
-	auto* permanent = MetadataCache::newVersion<Cached::Function>(tdbb, id);
+	MetadataCache::newVersion<Cached::Function>(tdbb, id);
+	auto* permanent = MetadataCache::getPerm<Cached::Function>(tdbb, id, CacheFlag::NEW_VERSION);
 
 	try
 	{
@@ -3188,7 +3189,8 @@ void CreateAlterProcedureNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsq
 		return;
 
 	fb_assert(id);
-	auto* permanent = MetadataCache::newVersion<Cached::Procedure>(tdbb, id);
+	MetadataCache::newVersion<Cached::Procedure>(tdbb, id);
+	auto* permanent = MetadataCache::getPerm<Cached::Procedure>(tdbb, id, CacheFlag::NEW_VERSION);
 
 	try
 	{
@@ -10032,6 +10034,7 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 		}
 
 		relation = RelationPermanent::newVersion(tdbb, name);
+		fb_assert(relation);
 		relation->rel_flags |= REL_get_dependencies;
 
 		// Do not access external file info from cache - it may be not usable yet
@@ -10063,17 +10066,17 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 	{
 		if (relation)
 		{
-			const auto newVersion = relation->getVersioned(tdbb, CacheFlag::NOCOMMIT);
-			fb_assert(newVersion);
+			const auto newVers = relation->getVersioned(tdbb, CacheFlag::NOCOMMIT);
+			fb_assert(newVers);
 
 			// We need to cleanup RDB$PAGES and pages if they were added
 
-			const auto relPages = newVersion->getPages(tdbb);
+			const auto relPages = newVers->getPages(tdbb);
 
 			if (const auto rootPage = relPages->getIndexRootPage())
 				IDX_delete_indices(tdbb, rootPage.value(), true);
 
-			DPM_delete_relation(tdbb, newVersion->getPermanent(), relPages);
+			DPM_delete_relation(tdbb, newVers->getPermanent(), relPages);
 
 			relation->rollback(tdbb);
 		}
@@ -11005,7 +11008,9 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 			}
 		}
 
-		const auto newRel = MetadataCache::newVersion<Cached::Relation>(tdbb, rel->getId());
+		MetadataCache::newVersion<Cached::Relation>(tdbb, rel->getId());
+		const auto newRel = MetadataCache::getPerm<Cached::Relation>(tdbb, rel->getId(), CacheFlag::NEW_VERSION);
+		fb_assert(newRel);
 		DFW_post_work(transaction, dfw_commit_relation, nullptr, nullptr, rel->getId());
 		indexList.exec(tdbb, transaction);
 		newRel->rel_flags |= REL_get_dependencies;
@@ -11014,10 +11019,10 @@ void AlterRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScratc
 		{
 			const auto orgPages = rel->getBasePages(tdbb);
 
-			const auto newVersion = newRel->getVersioned(tdbb, CacheFlag::NOCOMMIT);
-			fb_assert(newVersion);
+			const auto newVers = newRel->getVersioned(tdbb, CacheFlag::NOCOMMIT);
+			fb_assert(newVers);
 
-			const auto newPages = newVersion->getBasePages(tdbb);
+			const auto newPages = newVers->getBasePages(tdbb);
 
 			fb_assert(newPages->getPageSpaceId() == pageSpaceId.value());
 			fb_assert(newPages->getPageSpaceId() != orgPages->getPageSpaceId());
@@ -12988,7 +12993,8 @@ void CreateAlterViewNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 
 	if (modifyingView)
 	{
-		auto* view = MetadataCache::newVersion<Cached::Relation>(tdbb, modifyingView->rel_id);
+		MetadataCache::newVersion<Cached::Relation>(tdbb, modifyingView->rel_id);
+		auto* view = MetadataCache::getPerm<Cached::Relation>(tdbb, modifyingView->rel_id, CacheFlag::NEW_VERSION);
 		fb_assert(view);
 		if (view)
 			view->rel_flags |= REL_get_dependencies;
@@ -13427,6 +13433,9 @@ void StoreIndexNode::step2(thread_db* tdbb, jrd_tra* transaction)
 	auto id = expressionIndex ? createExpression(tdbb, transaction) : create(tdbb, transaction);
 	if (id < tdbb->getDatabase()->dbb_max_idx)
 		indexRelation->newIndexVersion(tdbb, id);
+
+	if (expressionIndex)	// force index code to get loaded
+		indexRelation->lookup_index(tdbb, id, 0);
 }
 
 

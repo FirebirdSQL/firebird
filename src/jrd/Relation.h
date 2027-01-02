@@ -258,7 +258,7 @@ public:
 
 	static ObjectType objectType() noexcept;
 
-	void makeRequests(thread_db* tdbb) {/*!!!!!!!!!!!!!!!*/}
+	void makeRequests(thread_db* tdbb);
 
 private:
 	DbTriggersHeader* perm;
@@ -1153,11 +1153,9 @@ public:
 	Cached::Index* lookupIndex(thread_db* tdbb, const QualifiedName& name, ObjectBase::Flag flags);
 	Cached::Index* ensureIndex(thread_db* tdbb, MetaId id);
 
-	Cached::Index* newIndexVersion(thread_db* tdbb, MetaId id)
+	NewVersion newIndexVersion(thread_db* tdbb, MetaId id)
 	{
-		auto index = rel_indices.newVersion(tdbb, id);
-		fb_assert(index);
-		return index;
+		return rel_indices.newVersion(tdbb, id);
 	}
 
 	IndexVersion* oldIndexVersion(thread_db* tdbb, MetaId id, ObjectBase::Flag scanType)
@@ -1497,7 +1495,7 @@ public:
 		return isView() ? obj_view : obj_relation;
 	}
 
-	void makeRequests(thread_db* tdbb) {/*!!!!!!!!!!!!!!!*/}
+	void makeRequests(thread_db* tdbb) { }
 
 	static void destroy(thread_db* tdbb, jrd_rel *rel);
 	static jrd_rel* create(thread_db* tdbb, MemoryPool& p, Cached::Relation* perm);

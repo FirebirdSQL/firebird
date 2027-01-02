@@ -382,7 +382,7 @@ public:
 	// Create new version of object in cache (if not exists)
 
 	template <typename C>
-	static C* newVersion(thread_db* tdbb, MetaId id)
+	static NewVersion newVersion(thread_db* tdbb, MetaId id)
 	{
 		auto& vector = Vector<C>::get(getCache(tdbb));
 		return vector.newVersion(tdbb, id);
@@ -669,7 +669,7 @@ inline Cached::Relation* MetadataCache::getPerm<Cached::Relation>(thread_db* tdb
 		return getPermanent(getLtt(tdbb, id));
 
 	auto& vector = getCache(tdbb)->mdc_relations;
-	return vector.getData(tdbb, id, flags);;
+	return vector.getData(tdbb, id, flags);
 }
 
 template <>

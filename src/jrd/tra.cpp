@@ -4619,7 +4619,7 @@ bool jrd_tra::processUpdates(thread_db* tdbb)
 			if (use)
 			{
 				// get all existing currently dependencies
-				elem->fillDeps(tdbb, false);
+				elem->scanDeps(tdbb, false);
 
 				// make new version and compile it
 				elem->makeVersion(tdbb);

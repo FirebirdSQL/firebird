@@ -613,7 +613,8 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 				&thread_db::setTransaction,
 				transaction);
 
-			calcFieldRelation = MetadataCache::newVersion<Cached::Relation>(tdbb, R.RDB$RELATION_ID);
+			MetadataCache::newVersion<Cached::Relation>(tdbb, R.RDB$RELATION_ID);
+			calcFieldRelation = MetadataCache::getPerm<Cached::Relation>(tdbb, R.RDB$RELATION_ID, CacheFlag::NEW_VERSION);
 		}
 
 		DFW_post_work(transaction, dfw_commit_relation, nullptr, nullptr, R.RDB$RELATION_ID);
@@ -856,7 +857,8 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 		{
 			const auto id = PKG.RDB$PACKAGE_ID;
 
-			package = MetadataCache::newVersion<Cached::Package>(tdbb, id)->getVersioned(tdbb, 0);
+			MetadataCache::newVersion<Cached::Package>(tdbb, id);
+			package = MetadataCache::getVersioned<Cached::Package>(tdbb, id, CacheFlag::NEW_VERSION);
 			fb_assert(package);
 		}
 
@@ -2267,16 +2269,25 @@ IndexCode* IndexPermanent::refreshIndexCode(thread_db* tdbb, RelationPermanent* 
 
 	if ((irt_desc->getState() != idp_state) || (irt_desc->getTransaction() != idp_tranum))
 	{
-		if (idp_latest_code && irt_desc->getState() != Ods::irt_drop /* ???????????????? */)
+		if (idp_latest_code)
 		{
-			auto* index = relation->newIndexVersion(tdbb, getId());
-			if (index)
+			try
 			{
-				index->commit(tdbb);
-				index->getVersioned(tdbb, getId(), 0);
+				auto versStatus = relation->newIndexVersion(tdbb, getId());
+				if (versStatus == NewVersion::Created)
+				{
+					auto* index = relation->lookupIndex(tdbb, getId(), 0);
+					index->commit(tdbb);
+					index->getVersioned(tdbb, getId(), 0);		// force cache fill
+				}
+			}
+			catch(const Exception&)
+			{
+				// Ignore busy version: idp_latest_code, loaded by another transaction, is OK for us
+				// TODO: Add check for appropriate error code & pass other exceptions !!!!!!!!!!!!
 			}
 		}
-		else
+		else	// idp_latest_code should be set, may be problems loading index to cache?
 		{
 			bid expression, condition;
 			expression.clear();
@@ -5979,7 +5990,7 @@ jrd_rel* MetadataCache::getLtt(thread_db* tdbb, const QualifiedName& name)
 }
 
 
-void ElementBase::fillDeps(thread_db* tdbb, bool forceRecompile)
+void ElementBase::scanDeps(thread_db* tdbb, bool forceRecompile)
 {
 	auto* attachment = tdbb->getAttachment();
 	auto* metaTransaction = attachment->getMetaTransaction(tdbb);
@@ -6077,7 +6088,7 @@ void ElementBase::fillDeps(thread_db* tdbb, bool forceRecompile)
 			{
 				// should reload that index
 
-				// skip dependencies from relation - expect to be processed in DDL node
+				// skip dependencies from relation - they are expected to be processed during DdlNode stage
 				if (D.RDB$DEPENDED_ON_TYPE == obj_relation)
 					break;
 
@@ -6095,7 +6106,6 @@ void ElementBase::fillDeps(thread_db* tdbb, bool forceRecompile)
 					{
 						fb_assert(IND.RDB$INDEX_ID > 0);
 						auto index = rel->lookupIndex(tdbb, IND.RDB$INDEX_ID - 1, CacheFlag::AUTOCREATE);
-						printf("Process index\n");
 						transaction->storeUpdate(index, forceRecompile);
 					}
 				}
