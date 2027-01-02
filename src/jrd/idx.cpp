@@ -691,17 +691,23 @@ private:
 };
 
 
-// Scan one pointer page, visiting qualifying versions of each record oldest first.
-// The sink may filter versions before key composition. The record and key passed
-// to handleKey are borrowed until it returns. finishRecord returns false to stop.
-struct IndexKeyScanner
+struct IndexKeyScanContext
 {
 	thread_db* const tdbb;
 	jrd_rel* const relation;
 	index_desc* const idx;
 	jrd_tra* const transaction;
-	IndexErrorContext& context;
 	const volatile bool& stop;
+};
+
+
+// Scan one pointer page, visiting qualifying versions of each record oldest first.
+// The sink may filter versions before key composition. The record and key passed
+// to handleKey are borrowed until it returns. finishRecord returns false to stop.
+struct IndexKeyScanner
+{
+	const IndexKeyScanContext& context;
+	IndexErrorContext& errorContext;
 
 	template <typename Sink>
 	void scan(ULONG ppSequence, bool largeScan, Sink& sink) const;
@@ -711,17 +717,17 @@ struct IndexKeyScanner
 class IndexBuildSink
 {
 public:
-	IndexBuildSink(const IndexKeyScanner& scan, IndexCreation* creation, Sort* sort)
-		: m_scan(scan),
+	IndexBuildSink(const IndexKeyScanContext& context, IndexCreation* creation, Sort* sort)
+		: m_context(context),
 		  m_creation(creation),
 		  m_sort(sort),
-		  m_keys(*scan.transaction->tra_pool),
-		  m_pad((scan.idx->idx_flags & idx_descending) ? -1 : 0)
+		  m_keys(*context.transaction->tra_pool),
+		  m_pad((context.idx->idx_flags & idx_descending) ? -1 : 0)
 	{
-		if (scan.idx->idx_flags & idx_foreign)
+		if (context.idx->idx_flags & idx_foreign)
 		{
-			m_partnerRelation = MetadataCache::getVersioned<Cached::Relation>(scan.tdbb,
-				scan.idx->idx_primary_relation, CacheFlag::AUTOCREATE);
+			m_partnerRelation = MetadataCache::getVersioned<Cached::Relation>(context.tdbb,
+				context.idx->idx_primary_relation, CacheFlag::AUTOCREATE);
 		}
 	}
 
@@ -730,7 +736,7 @@ public:
 	bool finishRecord(const RecordNumber& recordNumber);
 
 private:
-	const IndexKeyScanner& m_scan;
+	const IndexKeyScanContext& m_context;
 	IndexCreation* const m_creation;
 	Sort* const m_sort;
 	IndexKeySet m_keys;
@@ -770,7 +776,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 	jrd_tra* transaction = item->m_tra ? item->m_tra : m_creation->transaction;
 	Sort* scb = item->m_sort;
 
-	IndexErrorContext context(relation, idx, m_creation->index_name);
+	IndexErrorContext errorContext(relation, idx, m_creation->index_name);
 
 	// If scan is finished, do final sort pass over own sort
 	if (item->m_ppSequence == m_countPP)
@@ -800,14 +806,14 @@ bool IndexCreateTask::handler(WorkItem& _item)
 				}
 			}
 
-			context.raise(tdbb, idx_e_duplicate, error_record);
+			errorContext.raise(tdbb, idx_e_duplicate, error_record);
 		}
 
 		return true;
 	}
 
-	const IndexKeyScanner scanner{tdbb, relation, idx, transaction, context, m_stop};
-	IndexBuildSink sink(scanner, m_creation, scb);
+	const IndexKeyScanContext scanContext{tdbb, relation, idx, transaction, m_stop};
+	IndexBuildSink sink(scanContext, m_creation, scb);
 
 	if ((idx->idx_flags & idx_expression) && (idx->idx_expression_node == NULL))
 	{
@@ -837,6 +843,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 
 	// Let GC identify the complementary index during a concurrent build.
 	AutoSetRestore tdbbCreation(&tdbb->tdbb_indexCreation, m_creation->isConcurrently() ? m_creation : nullptr);
+	const IndexKeyScanner scanner{scanContext, errorContext};
 	scanner.scan(item->m_ppSequence, (m_flags & IS_LARGE_SCAN) != 0, sink);
 	}
 	catch (const Exception& ex)
@@ -853,6 +860,9 @@ bool IndexCreateTask::handler(WorkItem& _item)
 template <typename Sink>
 void IndexKeyScanner::scan(ULONG ppSequence, bool largeScan, Sink& sink) const
 {
+	const auto tdbb = context.tdbb;
+	const auto relation = context.relation;
+	const auto transaction = context.transaction;
 	const auto dbb = tdbb->getDatabase();
 	const auto attachment = tdbb->getAttachment();
 
@@ -886,8 +896,20 @@ void IndexKeyScanner::scan(ULONG ppSequence, bool largeScan, Sink& sink) const
 	lastRecNo.compose(dbb->dbb_max_records, dbb->dbb_dp_per_pp, 0, 0, ppSequence + 1);
 	lastRecNo.decrement();
 
-	IndexKey key(tdbb, relation, idx);
-	IndexCondition condition(tdbb, idx);
+	IndexKey key(tdbb, relation, context.idx);
+	IndexCondition condition(tdbb, context.idx);
+
+	const auto readVersion = [&](record_param& rpb)
+	{
+		// Even a skipped version may be needed to reconstruct a back version from a delta.
+		rpb.rpb_record = free.hasData() ? free.pop() : nullptr;
+		VIO_data(tdbb, &rpb, relation->rel_pool);
+
+		if (sink.skipVersion(rpb.rpb_transaction_nr))
+			free.push(rpb.rpb_record);
+		else
+			stack.push(rpb.rpb_record);
+	};
 
 	while (DPM_next(tdbb, &primary, LCK_read, DPM_next_pointer_page))
 	{
@@ -917,35 +939,23 @@ void IndexKeyScanner::scan(ULONG ppSequence, bool largeScan, Sink& sink) const
 		if (deleted)
 			CCH_RELEASE(tdbb, &primary.getWindow(tdbb));
 		else
-		{
-			primary.rpb_record = free.hasData() ? free.pop() : nullptr;
-			VIO_data(tdbb, &primary, relation->rel_pool);
-			if (sink.skipVersion(primary.rpb_transaction_nr))
-				free.push(primary.rpb_record);
-			else
-				stack.push(primary.rpb_record);
-		}
+			readVersion(primary);
 
 		secondary.rpb_page = primary.rpb_b_page;
 		secondary.rpb_line = primary.rpb_b_line;
 		secondary.rpb_prior = primary.rpb_prior;
 
-		while (!stop && secondary.rpb_page)
+		while (!context.stop && secondary.rpb_page)
 		{
 			if (!DPM_fetch(tdbb, &secondary, LCK_read))
 				break;			// must be garbage collected
 
-			secondary.rpb_record = free.hasData() ? free.pop() : nullptr;
-			VIO_data(tdbb, &secondary, relation->rel_pool);
-			if (sink.skipVersion(secondary.rpb_transaction_nr))
-				free.push(secondary.rpb_record);
-			else
-				stack.push(secondary.rpb_record);
+			readVersion(secondary);
 			secondary.rpb_page = secondary.rpb_b_page;
 			secondary.rpb_line = secondary.rpb_b_line;
 		}
 
-		while (!stop && stack.hasData())
+		while (!context.stop && stack.hasData())
 		{
 			Record* record = stack.pop();
 			free.push(record);
@@ -967,10 +977,10 @@ void IndexKeyScanner::scan(ULONG ppSequence, bool largeScan, Sink& sink) const
 			}
 
 			if (result != idx_e_ok)
-				context.raise(tdbb, result, record);
+				errorContext.raise(tdbb, result, record);
 		}
 
-		if (stop || !sink.finishRecord(primary.rpb_number))
+		if (context.stop || !sink.finishRecord(primary.rpb_number))
 			break;
 
 		JRD_reschedule(tdbb);
@@ -981,23 +991,23 @@ void IndexKeyScanner::scan(ULONG ppSequence, bool largeScan, Sink& sink) const
 bool IndexBuildSink::skipVersion(TraNumber recTran) const
 {
 	// Concurrent index creation ignores versions inserted after the prepare phase.
-	if (!m_creation->isConcurrently() || recTran == m_scan.transaction->tra_number)
+	if (!m_creation->isConcurrently() || recTran == m_context.transaction->tra_number)
 		return false;
 
-	const auto cnRec = m_scan.tdbb->getDatabase()->dbb_tip_cache->cacheState(recTran);
+	const auto cnRec = m_context.tdbb->getDatabase()->dbb_tip_cache->cacheState(recTran);
 	return !(cnRec > 0 && cnRec <= m_creation->helper->getSnapNumber());
 }
 
 
 idx_e IndexBuildSink::handleKey(Record* record, IndexKey& key, bool secondary)
 {
-	const auto idx = m_scan.idx;
+	const auto idx = m_context.idx;
 	if ((idx->idx_flags & idx_primary) && key->key_nulls != 0)
 	{
 		const auto key_null_segment = key.getNullSegment();
 		fb_assert(key_null_segment < idx->idx_count);
 		const auto bad_id = idx->idx_rpt[key_null_segment].idx_field;
-		const jrd_fld* bad_fld = MET_get_field(m_scan.relation, bad_id);
+		const jrd_fld* bad_fld = MET_get_field(m_context.relation, bad_id);
 
 		ERR_post(Arg::Gds(isc_not_valid) << Arg::Str(bad_fld->fld_name) <<
 			Arg::Str(NULL_STRING_MARK));
@@ -1005,8 +1015,8 @@ idx_e IndexBuildSink::handleKey(Record* record, IndexKey& key, bool secondary)
 
 	if ((idx->idx_flags & idx_foreign) && key->key_nulls == 0)
 	{
-		const auto result = check_partner_index(m_scan.tdbb, m_scan.relation, record,
-			m_scan.transaction, idx, m_partnerRelation, idx->idx_primary_index);
+		const auto result = check_partner_index(m_context.tdbb, m_context.relation, record,
+			m_context.transaction, idx, m_partnerRelation, idx->idx_primary_index);
 
 		if (result != idx_e_ok)
 			return result;
@@ -1030,11 +1040,11 @@ bool IndexBuildSink::finishRecord(const RecordNumber& recordNumber)
 {
 	for (const auto& k : m_keys)
 	{
-		if (m_scan.stop)
+		if (m_context.stop)
 			return false;
 
 		UCHAR* p;
-		m_sort->put(m_scan.tdbb, reinterpret_cast<ULONG**>(&p));
+		m_sort->put(m_context.tdbb, reinterpret_cast<ULONG**>(&p));
 
 		// The sort callback may have found a duplicate.
 		if (m_creation->duplicates.value() > 0)
@@ -1062,12 +1072,12 @@ bool IndexBuildSink::finishRecord(const RecordNumber& recordNumber)
 		isr->isr_key_length = k.m_length;
 		isr->isr_flags = (k.m_flags & key_secondary) ? ISR_secondary : 0;
 
-		if (k.m_nulls == (1 << m_scan.idx->idx_count) - 1)
+		if (k.m_nulls == (1 << m_context.idx->idx_count) - 1)
 			isr->isr_flags |= ISR_null;
 	}
 
 	m_keys.clear();
-	return !m_scan.stop && m_creation->duplicates.value() == 0;
+	return !m_context.stop && m_creation->duplicates.value() == 0;
 }
 
 
