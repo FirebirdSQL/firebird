@@ -165,11 +165,8 @@ void PIO_close(jrd_file* file)
  *
  **************************************/
 
-	if (file->fil_desc && file->fil_desc != -1)
-	{
-		close(file->fil_desc);
-		file->fil_desc = -1;
-	}
+	if (file->fil_desc)
+		maybeCloseFile(file->fil_desc);
 }
 
 
@@ -233,7 +230,7 @@ jrd_file* PIO_create(thread_db* tdbb, const PathName& file_name,
 		int chmodError = errno;
 		// ignore possible errors in these calls - even if they have failed
 		// we cannot help much with former recovery
-		close(desc);
+		maybeCloseFile(desc);
 		unlink(file_name.c_str());
 		ERR_post(Arg::Gds(isc_io_error) << Arg::Str("chmod") << Arg::Str(file_name) <<
 				 Arg::Gds(isc_io_create_err) << Arg::Unix(chmodError));
@@ -924,12 +921,20 @@ static void maybeCloseFile(int& desc)
  **************************************
  *
  * Functional description
- *	If the file is open, close it.
+ *	If the file is open, unlock and close it.
  *
  **************************************/
 
 	if (desc >= 0)
 	{
+#ifdef HAVE_FLOCK
+		// The lock belongs to the open file description. If another thread is starting a child process,
+		// the child has a copy of the descriptor until it calls exec, so close() alone may not release the lock.
+		const int savedErrno = errno;
+		flock(desc, LOCK_UN);
+		errno = savedErrno;
+#endif
+
 		close(desc);
 		desc = -1;
 	}
@@ -959,7 +964,7 @@ static jrd_file* setup_file(Database* dbb, const PathName& file_name, int desc, 
 	}
 	catch (const Exception&)
 	{
-		close(desc);
+		maybeCloseFile(desc);
 		delete file;
 		throw;
 	}
