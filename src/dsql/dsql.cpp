@@ -144,10 +144,10 @@ void dsql_dbb::deletePool(MemoryPool* pool)
 }
 
 
-void dsql_fld::resolve(DsqlCompilerScratch* dsqlScratch, bool modifying)
+void dsql_fld::resolve(DsqlCompilerScratch* dsqlScratch, const dsql_fld* storedField)
 {
 	dsqlScratch->qualifyExistingName(collate, obj_collation);
-	DDL_resolve_intl_type(dsqlScratch, this, collate, modifying);
+	DDL_resolve_intl_type(dsqlScratch, this, collate, storedField);
 }
 
 

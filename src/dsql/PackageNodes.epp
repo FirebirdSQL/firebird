@@ -789,7 +789,7 @@ bool CreatePackageConstantNode::executeAlter(thread_db* tdbb, DsqlCompilerScratc
 			// Case b2: Domain -> internal domain.
 
 			newDomainName.schema = name.schema;
-			m_type->resolve(dsqlScratch, true);
+			m_type->resolve(dsqlScratch);
 
 			if (wasInternalDomain)	// Case b1: Internal domain -> internal domain.
 			{
