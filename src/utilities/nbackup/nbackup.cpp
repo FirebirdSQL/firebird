@@ -1586,22 +1586,13 @@ void NBackup::backup_database(int level, const string& guidStr, const PathName& 
 		in_sqlda->sqlvar[2].sqldata = (char*) &backup_scn;
 		in_sqlda->sqlvar[2].sqlind = &null_flag;
 
-		constexpr FB_SIZE_T MAX_HISTORY_NAME = 255; // length of RDB$FILE_NAME
-		char buff[sizeof(USHORT) + MAX_HISTORY_NAME];
-		FB_SIZE_T len = bakname.length();
-		if (len > MAX_HISTORY_NAME)
-		{
-			len = MAX_HISTORY_NAME;
+		constexpr FB_SIZE_T MAX_HISTORY_NAME = 255; // length of RDB$FILE_NAME, in bytes
+		PathName historyName(bakname);
+		ISC_truncateSystemStrBytes(historyName, MAX_HISTORY_NAME);
 
-			// Do not store an incomplete UTF-8 character at the end: go back to its first byte
-			FB_SIZE_T pos = len;
-			while (len - pos < 3 && (bakname[pos] & 0xC0) == 0x80)
-				--pos;
-			if ((bakname[pos] & 0xC0) == 0xC0)
-				len = pos;
-		}
-		*(USHORT*) buff = len;
-		memcpy(buff + sizeof(USHORT), bakname.c_str(), len);
+		char buff[sizeof(USHORT) + MAX_HISTORY_NAME];
+		*(USHORT*) buff = historyName.length();
+		memcpy(buff + sizeof(USHORT), historyName.c_str(), historyName.length());
 		in_sqlda->sqlvar[3].sqldata = buff;
 		in_sqlda->sqlvar[3].sqlind = &null_flag;
 		if (isc_dsql_execute(status, &trans, &stmt, 1, in_sqlda))

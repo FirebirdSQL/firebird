@@ -45,6 +45,7 @@ iscProtocol	ISC_extract_host(Firebird::PathName&, Firebird::PathName&, bool);
 bool		ISC_expand_filename(Firebird::PathName&, bool);
 void		ISC_systemToUtf8(Firebird::AbstractString& str);
 void		ISC_utf8ToSystem(Firebird::AbstractString& str);
+void		ISC_truncateSystemStrBytes(Firebird::AbstractString& str, FB_SIZE_T maxLength);
 void		ISC_escape(Firebird::AbstractString& str);
 void		ISC_unescape(Firebird::AbstractString& str);
 

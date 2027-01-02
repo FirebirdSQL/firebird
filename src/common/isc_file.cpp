@@ -1610,6 +1610,31 @@ public:
 		memcpy(str.getBuffer(outsize), toBuf.begin(), outsize);
 	}
 
+	// Returns the length of the longest prefix of str, up to maxLength bytes,
+	// that does not end with an incomplete character.
+	FB_SIZE_T getTruncatedLength(const AbstractString& str, FB_SIZE_T maxLength)
+	{
+		if (str.length() <= maxLength)
+			return str.length();
+
+		MutexLockGuard g(mtx, FB_FUNCTION);
+
+		size_t outsize = size_t(maxLength) * 4;
+		char* outbuf = toBuf.getBuffer(outsize);
+		size_t insize = maxLength;
+		char* inbuf = const_cast<char*>(str.c_str());
+
+		// EINVAL means incomplete character at the end of the input, with inbuf left at its start.
+		// With any other error the string is not valid in the source charset, so just cut the bytes.
+		const bool incomplete =
+			iconv(ic, &inbuf, &insize, &outbuf, &outsize) == (size_t) -1 && errno == EINVAL;
+
+		// Reset the conversion state
+		iconv(ic, nullptr, nullptr, nullptr, nullptr);
+
+		return incomplete ? maxLength - insize : maxLength;
+	}
+
 private:
 	string charmapName(const char* name)
 	{
@@ -1816,6 +1841,34 @@ void ISC_utf8ToSystem(Firebird::AbstractString& str)
 #elif defined(HAVE_ICONV_H)
 	iConv().utf8ToSystem.convert(str);
 #endif
+}
+
+
+// Truncates a string in the system charset to at most maxLength bytes, without leaving an
+// incomplete character at the end. Strings not valid in the system charset are cut by bytes.
+void ISC_truncateSystemStrBytes(Firebird::AbstractString& str, FB_SIZE_T maxLength)
+{
+	if (str.length() <= maxLength)
+		return;
+
+	FB_SIZE_T length = maxLength;
+
+#if defined(WIN_NT)
+	constexpr FB_SIZE_T MAX_CHAR_BYTES = 4;
+
+	for (FB_SIZE_T i = 0; i < MAX_CHAR_BYTES && i < maxLength; ++i)
+	{
+		if (MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, str.c_str(), maxLength - i, nullptr, 0))
+		{
+			length = maxLength - i;
+			break;
+		}
+	}
+#elif defined(HAVE_ICONV_H)
+	length = iConv().systemToUtf8.getTruncatedLength(str, maxLength);
+#endif
+
+	str.resize(length);
 }
 
 
