@@ -752,6 +752,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 
 	case op_fetch:
 	case op_fetch_scroll:
+		// Keep xdr_can_bypass_queue and xdr_protocol_overhead in sync with this layout.
 		sqldata = &p->p_sqldata;
 		MAP(xdr_short, reinterpret_cast<SSHORT&>(sqldata->p_sqldata_statement));
 		if (!xdr_sql_blr(xdrs, (SLONG) sqldata->p_sqldata_statement,
@@ -1246,6 +1247,77 @@ static bool_t xdr_bytes(RemoteXdr* xdrs, void* bytes, ULONG size)
 }
 
 
+// The caller holds port_que_sync. Inspect the unread data without moving the
+// receive cursor or calling xdr_sql_blr, which would change the statement.
+bool xdr_can_bypass_queue(const RemoteXdr* xdrs) noexcept
+{
+	const auto port = xdrs->x_public;
+	auto next = port->port_qoffset;
+	const char* data = reinterpret_cast<const char*>(xdrs->x_private);
+	size_t available = xdrs->x_handy;
+
+	// A single XDR field can span several receive buffers.
+	const auto readBytes = [&](void* dest, FB_UINT64 count)
+	{
+		auto out = static_cast<UCHAR*>(dest);
+		while (count)
+		{
+			if (!available)
+			{
+				if (next == port->port_queue.getCount())
+					return false;
+
+				const auto& buffer = port->port_queue[next++];
+				data = buffer.begin();
+				available = buffer.getCount();
+			}
+
+			const size_t n = count < available ? static_cast<size_t>(count) : available;
+			if (out)
+			{
+				memcpy(out, data, n);
+				out += n;
+			}
+			data += n;
+			available -= n;
+			count -= n;
+		}
+		return true;
+	};
+
+	// Keepalives have no payload. Allow at most one deferred fetch among them.
+	bool haveFetch = false;
+	while (available || next < port->port_queue.getCount())
+	{
+		SLONG header[3];
+		if (!readBytes(header, sizeof(SLONG)))
+			return false;
+
+		const auto op = xdr_peek_long(xdrs, header, sizeof(SLONG));
+		if (op == op_dummy)
+			continue;
+
+		if (haveFetch || (op != op_fetch && op != op_fetch_scroll))
+			return false;
+		haveFetch = true;
+
+		// Read the statement and BLR length, then skip the padded BLR and trailing fields.
+		if (!readBytes(&header[1], sizeof(header) - sizeof(SLONG)))
+			return false;
+
+		ULONG length = xdr_peek_long(xdrs, &header[2], sizeof(SLONG));
+		fixupLength(xdrs, length);
+
+		const auto overhead = xdr_protocol_overhead(static_cast<P_OP>(op));
+		const FB_UINT64 paddedLength = length + FB_UINT64((4 - length) & 3);
+		if (!readBytes(nullptr, paddedLength + overhead - sizeof(header)))
+			return false;
+	}
+
+	return true;
+}
+
+
 ULONG xdr_protocol_overhead(P_OP op) noexcept
 {
 /**************************************
@@ -1270,6 +1342,16 @@ ULONG xdr_protocol_overhead(P_OP op) noexcept
 
 	switch (op)
 	{
+	case op_fetch:
+	case op_fetch_scroll:
+		size += 4				// statement
+			+ 4					// BLR length
+			+ 4					// message number
+			+ 4;				// message count
+		if (op == op_fetch_scroll)
+			size += 4 + 4;		// direction and position
+		break;
+
 	case op_fetch_response:
 		size += 4				// xdr_sizeof (xdr_long, sqldata->p_sqldata_status)
 			+ 4;				// xdr_sizeof (xdr_short, sqldata->p_sqldata_messages)

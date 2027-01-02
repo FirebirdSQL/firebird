@@ -7242,18 +7242,8 @@ SSHORT rem_port::asyncReceive(PACKET* asyncPacket, const UCHAR* buffer, SSHORT d
 	{
 		return 0;
 	}
-	if (haveRecvData())
-	{
-		// We have no reliable way to distinguish network packet that start
-		// from the beginning of XDR packet or in the middle of it.
-		// Therefore try to process asynchronously only if there is no data
-		// waiting in port queue. This can lead to fallback to synchronous
-		// processing of async command (i.e. with some delay), but reliably
-		// protects from spurious protocol breakage.
-		return 0;
-	}
 
-	SLONG original_op = xdr_peek_long(port_async_receive->port_receive, buffer, dataSize);
+	const SLONG original_op = xdr_peek_long(port_async_receive->port_receive, buffer, dataSize);
 
 	switch (original_op)
 	{
@@ -7263,6 +7253,23 @@ SSHORT rem_port::asyncReceive(PACKET* asyncPacket, const UCHAR* buffer, SSHORT d
 		break;
 	default:
 		return 0;
+	}
+
+	{
+		RefMutexGuard queGuard(*port_que_sync, FB_FUNCTION);
+
+		// While the worker is busy, the client can send keepalives and the
+		// first fetch of a deferred execute. Only bypass complete packets.
+		// Otherwise the new data may be part of the previous packet.
+		if (haveRecvData())
+		{
+			if (original_op != op_cancel)
+				return 0;
+
+			const auto kind = xdr_peek_long(port_receive, buffer + sizeof(SLONG), dataSize - sizeof(SLONG));
+			if (kind != fb_cancel_raise || !xdr_can_bypass_queue(port_receive))
+				return 0;
+		}
 	}
 
 	{ // scope for guard
