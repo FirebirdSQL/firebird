@@ -131,7 +131,11 @@
 #include "../jrd/CryptoManager.h"
 #include "../jrd/Mapping.h"
 #include "../jrd/shut_proto.h"
+#include "../jrd/Tablespace.h"
+#include "../jrd/vio_proto.h"
 #include "../jrd/ProtectRelations.h"
+
+#include "../jrd/Package.h"
 
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
@@ -382,6 +386,7 @@ static bool modify_ltt_index(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_index(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool create_ltt_index(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_ltt_index(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
+static void erase_ltt_index(thread_db*, DeferredWork*);
 static bool commit_relation(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool create_relation(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_relation(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
@@ -390,6 +395,7 @@ static bool delete_trigger(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool modify_trigger(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool create_collation(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_collation(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
+static bool commit_charset(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_exception(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool set_generator(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool delete_generator(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
@@ -407,6 +413,7 @@ static bool end_backup(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool check_not_null(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool store_view_context_type(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool user_management(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
+static bool createPackage(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction);
 static bool drop_package_header(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool modify_package_header(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool drop_package_body(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
@@ -415,13 +422,13 @@ static bool db_crypt(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool set_linger(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool clear_cache(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool change_repl_state(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
+static bool change_tablespace(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool set_statistics(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 static bool deps_to_disk(thread_db*, SSHORT, DeferredWork*, jrd_tra*);
 
 // ----------------------------------------------------------------
 
-static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction,
-	const QualifiedName& fieldName);
+static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction, const QualifiedName& fieldName);
 static void check_filename(thread_db*, const Firebird::string&, bool);
 static bool	find_depend_in_dfw(thread_db*, const QualifiedName&, USHORT, USHORT, jrd_tra*);
 static void get_trigger_dependencies(DeferredWork*, bool, jrd_tra*);
@@ -466,24 +473,8 @@ static ISC_STATUS getErrorCodeByObjectType(int obj_type)
 	case obj_package_body:
 		err_code = isc_package_name;
 		break;
-	default:
-		fb_assert(false);
-	}
-
-	return err_code;
-}
-
-static ISC_STATUS getErrorNotFound(int obj_type)
-{
-	ISC_STATUS err_code = 0;
-
-	switch (obj_type)
-	{
-	case obj_procedure:
-		err_code = isc_dyn_proc_not_found;
-		break;
-	case obj_udf:
-		err_code = isc_dyn_func_not_found;
+	case obj_package_constant:
+		err_code = isc_const_name;
 		break;
 	default:
 		fb_assert(false);
@@ -514,70 +505,52 @@ static void raiseObjectInUseError(const string& obj_type, const QualifiedName& o
 			 Arg::Gds(isc_obj_in_use) << name);
 }
 
-void DFW_raiseRelationInUseError(const Cached::Relation* relation)
+void DFW_raiseRelationInUseError(const RelationPermanent* relation)
 {
-	const string obj_type =
-		relation->isView() ? "VIEW" : "TABLE";
+	const string obj_type = relation->isView() ? "VIEW" : "TABLE";
 
 	raiseObjectInUseError(obj_type, relation->getName());
 }
 
-void Jrd::ProtectRelations::relLock::takeLock(thread_db* tdbb, jrd_tra* transaction)
+void ProtectRelations::RelationLock::takeLock(thread_db* tdbb, jrd_tra* transaction, SSHORT wait)
 {
 	m_lock = RLCK_transaction_relation_lock(tdbb, transaction, m_relation);
+	m_level = m_lock->lck_logical;
+	const auto physical = m_lock->lck_physical;		// lck_physical could be greater than lck_logical
 
-	m_release = (m_lock->lck_logical == LCK_none);
+	bool locked = false;
 
-	bool inUse = false;
+	// Internal "compatible" locks requires special handling, details in lck.cpp
 
-	if (!m_release)
-	{
-		if ((m_lock->lck_logical < LCK_PR) &&
-			!LCK_convert(tdbb, m_lock, LCK_PR, transaction->getLockWait()))
-		{
-			inUse = true;
-		}
-	}
+	if (physical == LCK_none)
+		locked = LCK_lock(tdbb, m_lock, LCK_PR, wait);
+	else if (physical < LCK_PR)
+		locked = LCK_convert(tdbb, m_lock, LCK_PR, wait);
+	else if (physical == LCK_SW)
+		locked = LCK_convert(tdbb, m_lock, LCK_PW, wait);
 	else
 	{
-		if (!LCK_lock(tdbb, m_lock, LCK_PR, transaction->getLockWait()))
-			inUse = true;
+		fb_assert(physical == LCK_PR || physical >= LCK_PW);
+		locked = true;
 	}
 
-	if (inUse)
+	if (!locked)
 		DFW_raiseRelationInUseError(m_relation);
 }
 
 
-void Jrd::ProtectRelations::relLock::releaseLock(thread_db* tdbb, jrd_tra* transaction)
+void ProtectRelations::RelationLock::releaseLock(thread_db* tdbb, jrd_tra* transaction)
 {
-	if (!m_release)
-		return;
+	// Internal "compatible" locks requires special handling, details in lck.cpp
 
-	vec<Lock*>* vector = transaction->tra_relation_locks;
-	if (vector)
+	if (m_level)
 	{
-		vec<Lock*>::iterator lock = vector->begin();
-		for (ULONG i = 0; i < vector->count(); ++i, ++lock)
-		{
-			if (*lock == m_lock)
-			{
-				LCK_release(tdbb, m_lock);
-				*lock = NULL;
-				break;
-			}
-		}
+		m_lock->lck_logical = m_level;
+		LCK_downgrade(tdbb, m_lock);
 	}
+	else if (m_lock)
+		LCK_release(tdbb, m_lock);
 }
-
-static inline constexpr UCHAR nonnull_validation_blr[] =
-{
-	blr_version5,
-	blr_not,
-	blr_missing,
-	blr_fid, 0, 0, 0,
-	blr_eoc
-};
 
 static void check_dependencies(thread_db* tdbb,
 							   const QualifiedName& dpdo_name,
@@ -640,10 +613,7 @@ namespace
 				{
 					T* routine = lookupById(tdbb, work->dfw_id, flag);
 					if (!routine)
-					{
-						ERR_post(Arg::Gds(isc_no_meta_update) <<
-							Arg::Gds(getErrorNotFound(T::Versioned::objectType())) << Arg::Num(work->dfw_id));
-					}
+						return false;		// Happens when DROP after CREATE in same transaction
 
 					return true;
 				}
@@ -655,7 +625,6 @@ namespace
 				case 7:
 				{
 					T* routine = lookupById(tdbb, work->dfw_id, flag);
-					fb_assert(routine);
 					if (routine)
 						routine->commit(tdbb);
 
@@ -745,7 +714,6 @@ namespace
 				case 7:
 				{
 					T* routine = lookupById(tdbb, work->dfw_id, CacheFlag::NOSCAN);
-					fb_assert(routine);
 					if (routine)
 						routine->commit(tdbb);
 
@@ -1116,6 +1084,85 @@ namespace
 			ERR_post(status);
 		}
 	}
+
+	static bool createOrAlterConstant(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
+	{
+		fb_assert(!work->dfw_package.isEmpty());
+
+		SET_TDBB(tdbb);
+
+		switch (phase)
+		{
+			case 0:
+				return false;
+
+			case 1:
+			case 2:
+			case 3:
+				return true;
+
+			case 4:
+			{
+				const QualifiedName constantName = work->getQualifiedName();
+				const QualifiedName packageName = constantName.getSchemaAndPackage();
+
+				auto* package = MetadataCache::getVersioned<Cached::Package>(tdbb, packageName,
+					CacheFlag::AUTOCREATE);
+
+				fb_assert(package);
+				if (package == nullptr)
+					return false;
+
+				auto constant = package->findConstant(constantName);
+				fb_assert(constant);
+				if (constant == nullptr)
+					return false;
+
+				bid blobId = constant->getBlobId(tdbb);
+
+				Jrd::Database* dbb = tdbb->getDatabase();
+				MemoryPool* new_pool = dbb->createPool();
+				// block is used to ensure verify_cache()
+				// works in not deleted context
+				{
+					Jrd::ContextPoolHolder context(tdbb, new_pool);
+					// Store constant dependencies as a package dependencies
+					MET_get_dependencies(tdbb, nullptr, nullptr, 0, nullptr, &blobId,
+						nullptr,
+						nullptr,
+						packageName, obj_package_header,
+						0, transaction);
+
+					dbb->deletePool(new_pool);
+				}
+
+				return false;
+			} // case
+		} // switch
+
+		return false;
+	}
+
+	static bool deleteConstant(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
+	{
+		fb_assert(!work->dfw_package.isEmpty());
+
+		SET_TDBB(tdbb);
+		//! Put Package as a dependency because RDB$DEPENDENCIES only tracks object and schema
+		const QualifiedName packageDependency(work->dfw_package, work->dfw_schema);
+		switch (phase)
+		{
+		case 0:
+			return false;
+
+		case 1:
+			check_dependencies(tdbb, work->getQualifiedName(), nullptr, obj_package_constant, transaction);
+			return false;
+		}
+
+		return false;
+	}
+
 } // namespace
 
 static inline constexpr deferred_task task_table[] =
@@ -1155,6 +1202,7 @@ static inline constexpr deferred_task task_table[] =
 	{ dfw_delete_prm, delete_parameter },
 	{ dfw_create_collation, create_collation },
 	{ dfw_delete_collation, delete_collation },
+	{ dfw_commit_charset, commit_charset },
 	{ dfw_delete_exception, delete_exception },
 	{ dfw_set_generator, set_generator },
 	{ dfw_delete_generator, delete_generator },
@@ -1169,7 +1217,15 @@ static inline constexpr deferred_task task_table[] =
 	{ dfw_set_linger, set_linger },
 	{ dfw_clear_cache, clear_cache },
 	{ dfw_change_repl_state, change_repl_state },
+	{ dfw_create_tablespace, change_tablespace },
+	{ dfw_delete_tablespace, change_tablespace },
+	{ dfw_modify_tablespace, change_tablespace },
 	{ dfw_set_statistics, set_statistics },
+	{ dfw_create_package_constant, createOrAlterConstant },
+	{ dfw_modify_package_constant, createOrAlterConstant },
+	{ dfw_delete_package_constant, deleteConstant },
+	{ dfw_create_package, createPackage },
+
 	{ dfw_null, NULL }
 };
 
@@ -1478,6 +1534,8 @@ void DFW_perform_work(thread_db* tdbb, jrd_tra* transaction)
 		{
 		case dfw_post_event:
 		case dfw_delete_shadow:
+		case dfw_delete_tablespace:
+		case dfw_delete_ltt_index:
 			break;
 
 		default:
@@ -1493,8 +1551,7 @@ void DFW_perform_work(thread_db* tdbb, jrd_tra* transaction)
 	}
 }
 
-
-void DFW_perform_post_commit_work(jrd_tra* transaction)
+void DFW_perform_post_commit_work(thread_db* tdbb, jrd_tra* transaction)
 {
 /**************************************
  *
@@ -1506,6 +1563,7 @@ void DFW_perform_post_commit_work(jrd_tra* transaction)
  *	Perform any post commit work
  *	1. Post any pending events.
  *	2. Unlink shadow files for dropped shadows
+ *	3. Erase dropped/deactivated LTT indexes from the metadata cache
  *
  *	Then, delete it from chain of pending work.
  *
@@ -1516,38 +1574,58 @@ void DFW_perform_post_commit_work(jrd_tra* transaction)
 
 	bool pending_events = false;
 
-	Database* dbb = GET_DBB();
+	const auto dbb = tdbb->getDatabase();
+	const auto attachment = tdbb->getAttachment();
 
 	for (DeferredWork* itr = transaction->tra_deferred_job->work; itr;)
 	{
-		DeferredWork* work = itr;
+		AutoPtr<DeferredWork> work(itr);
 		itr = itr->getNext();
 
-		switch (work->dfw_type)
+		try
 		{
-		case dfw_post_event:
-			EventManager::init(transaction->tra_attachment);
+			switch (work->dfw_type)
+			{
+			case dfw_post_event:
+				EventManager::init(transaction->tra_attachment);
 
-			dbb->eventManager()->postEvent(work->dfw_name.length(),
-										   work->dfw_name.c_str(),
-										   work->dfw_count);
+				dbb->eventManager()->postEvent(work->dfw_name.length(),
+												work->dfw_name.c_str(),
+												work->dfw_count);
 
-			delete work;
-			pending_events = true;
-			break;
-		case dfw_delete_shadow:
-			if (work->dfw_name.hasData())
-				unlink(work->dfw_name.c_str());
-			delete work;
-			break;
-		default:
-			break;
+				pending_events = true;
+				break;
+
+			case dfw_delete_tablespace:
+			case dfw_delete_shadow:
+				if (work->dfw_name.hasData())
+					unlink(work->dfw_name.c_str());
+				break;
+
+			case dfw_delete_ltt_index:
+				erase_ltt_index(tdbb, work);
+				break;
+
+			default:
+				break;
+			}
+		}
+		catch (const Exception& ex)
+		{
+			iscLogException("Post-commit error", ex);
 		}
 	}
 
 	if (pending_events)
 	{
-		dbb->eventManager()->deliverEvents();
+		try
+		{
+			dbb->eventManager()->deliverEvents();
+		}
+		catch (const Exception& ex)
+		{
+			iscLogException("Event delivery error", ex);
+		}
 	}
 }
 
@@ -1626,6 +1704,9 @@ DeferredWork* DFW_post_work(jrd_tra* transaction, enum dfw_t type, const string&
 	{
 	case dfw_user_management:
 	case dfw_set_generator:
+	case dfw_create_ltt_index:		// LTT DDL does not store records, so the savepoint may be empty
+	case dfw_modify_ltt_index:
+	case dfw_delete_ltt_index:
 		transaction->tra_flags |= TRA_deferred_meta;
 		// fall down ...
 	case dfw_post_event:
@@ -1687,7 +1768,7 @@ DeferredWork* DFW_post_work_arg( jrd_tra* transaction, DeferredWork* work, const
 
 
 void DFW_update_index(const QualifiedName& name, USHORT id, const SelectivityList& selectivity,
-	jrd_tra* transaction, jrd_rel* relation)
+	jrd_tra* transaction)
 {
 /**************************************
  *
@@ -1707,6 +1788,7 @@ void DFW_update_index(const QualifiedName& name, USHORT id, const SelectivityLis
 	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		SEG IN RDB$INDEX_SEGMENTS
 		WITH SEG.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
+			 SEG.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
 			 SEG.RDB$INDEX_NAME EQ name.object.c_str()
 		SORTED BY SEG.RDB$FIELD_POSITION
 	{
@@ -1721,17 +1803,13 @@ void DFW_update_index(const QualifiedName& name, USHORT id, const SelectivityLis
 	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		IDX IN RDB$INDICES
 		WITH IDX.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
+			 IDX.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
 			 IDX.RDB$INDEX_NAME EQ name.object.c_str()
 	{
 		MODIFY IDX USING
 			IDX.RDB$INDEX_ID = id + 1;
 			IDX.RDB$INDEX_ID.NULL = FALSE;
 			IDX.RDB$STATISTICS = selectivity.back();
-			if (relation)
-			{
-				IDX.RDB$FORMAT = relation->rel_current_fmt;
-				IDX.RDB$FORMAT.NULL = FALSE;
-			}
 		END_MODIFY
 	}
 	END_FOR
@@ -2145,8 +2223,7 @@ static bool store_view_context_type(thread_db* tdbb, SSHORT phase, DeferredWork*
 	{
 	case 1:
 		{
-			// If RDB$PACKAGE_NAME IS NOT NULL or no record is found in RDB$RELATIONS,
-			// the context is a procedure;
+			// If no record is found in RDB$RELATIONS, the context is a procedure;
 			ViewContextType vct = VCT_PROCEDURE;
 
 			AutoRequest handle1;
@@ -2156,9 +2233,9 @@ static bool store_view_context_type(thread_db* tdbb, SSHORT phase, DeferredWork*
 				WITH VRL.RDB$SCHEMA_NAME = work->dfw_schema.c_str() AND
 					 VRL.RDB$VIEW_NAME = work->dfw_name.c_str() AND
 					 VRL.RDB$VIEW_CONTEXT = work->dfw_id AND
-					 VRL.RDB$PACKAGE_NAME MISSING AND
-			 		 REL.RDB$SCHEMA_NAME EQ VRL.RDB$RELATION_SCHEMA_NAME AND
-			 		 REL.RDB$RELATION_NAME EQ VRL.RDB$RELATION_NAME
+					 REL.RDB$SCHEMA_NAME EQ VRL.RDB$RELATION_SCHEMA_NAME AND
+					 REL.RDB$PACKAGE_NAME EQUIV VRL.RDB$PACKAGE_NAME AND
+					 REL.RDB$RELATION_NAME EQ VRL.RDB$RELATION_NAME
 			{
 				vct = (REL.RDB$VIEW_BLR.NULL ? VCT_TABLE : VCT_VIEW);
 			}
@@ -2184,7 +2261,7 @@ static bool store_view_context_type(thread_db* tdbb, SSHORT phase, DeferredWork*
 	return false;
 }
 
-static bool user_management(thread_db* /*tdbb*/, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
+static bool user_management(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
 {
 /**************************************
  *
@@ -2203,16 +2280,56 @@ static bool user_management(thread_db* /*tdbb*/, SSHORT phase, DeferredWork* wor
 		return true;
 
 	case 3:
-		transaction->getUserManagement()->execute(work->dfw_id);
-		return true;
+		{
+			EngineCheckout cout(tdbb, FB_FUNCTION);
+			transaction->getUserManagement()->execute(work->dfw_id);
+			return true;
+		}
 
 	case 4:
 	case 5:
 		return true;
 
 	case 6:
-		transaction->getUserManagement()->commit();	// safe to be called multiple times
-		break;
+		{
+			EngineCheckout cout(tdbb, FB_FUNCTION);
+			transaction->getUserManagement()->commit();	// safe to be called multiple times
+			break;
+		}
+	}
+
+	return false;
+}
+
+static bool createPackage(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
+{
+	fb_assert(work->dfw_id != 0);
+
+	SET_TDBB(tdbb);
+
+	Cached::Package* routine = nullptr;
+	switch (phase)
+	{
+	case 0:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::NOSCAN);
+		if (routine)
+			routine->rollback(tdbb);
+
+		return false;
+	case 1:
+	case 2:
+	case 3:
+	case 4:
+	case 5:
+	case 6:
+		return true;
+	case 7:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::NOSCAN);
+		fb_assert(routine);
+		if (routine)
+			routine->commit(tdbb);
+
+		return false;
 	}
 
 	return false;
@@ -2221,14 +2338,38 @@ static bool user_management(thread_db* /*tdbb*/, SSHORT phase, DeferredWork* wor
 // Drop dependencies of a package header.
 static bool drop_package_header(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
 {
+	fb_assert(work->dfw_id != 0);
+
 	SET_TDBB(tdbb);
 
+	Cached::Package* routine = nullptr;
 	switch (phase)
 	{
+	case 0:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::NOSCAN);
+		if (routine)
+			routine->rollback(tdbb);
+
+		return false;
+
 	case 1:
 		MET_delete_dependencies(tdbb, work->getQualifiedName(), obj_package_body);
 		MET_delete_dependencies(tdbb, work->getQualifiedName(), obj_package_header);
-		break;
+		return true;
+
+	case 2:
+	case 3:
+	case 4:
+	case 5:
+	case 6:
+		return true;
+	case 7:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::ERASED | CacheFlag::NOSCAN);
+		fb_assert(routine);
+		if (routine)
+			routine->commit(tdbb);
+
+		return false;
 	}
 
 	return false;
@@ -2239,11 +2380,36 @@ static bool modify_package_header(thread_db* tdbb, SSHORT phase, DeferredWork* w
 {
 	SET_TDBB(tdbb);
 
+	Cached::Package* routine = nullptr;
 	switch (phase)
 	{
+	case 0:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::NOSCAN);
+		if (routine)
+			routine->rollback(tdbb);
+
+		return false;
 	case 1:
 		MET_delete_dependencies(tdbb, work->getQualifiedName(), obj_package_header);
-		break;
+		return true;
+	case 2:
+	case 3:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::MINISCAN);
+		if (!routine)
+			return false;
+
+		return true;
+	case 4:
+	case 5:
+	case 6:
+		return true;
+	case 7:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::NOSCAN);
+		fb_assert(routine);
+		if (routine)
+			routine->commit(tdbb);
+
+		return false;
 	}
 
 	return false;
@@ -2252,13 +2418,33 @@ static bool modify_package_header(thread_db* tdbb, SSHORT phase, DeferredWork* w
 // Drop dependencies of a package body.
 static bool drop_package_body(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
 {
+	fb_assert(work->dfw_id != 0);
+
 	SET_TDBB(tdbb);
 
+	Cached::Package* routine;
 	switch (phase)
 	{
+	case 0:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::NOSCAN);
+		if (routine)
+			routine->rollback(tdbb);
+
+		return false;
 	case 1:
 		MET_delete_dependencies(tdbb, work->getQualifiedName(), obj_package_body);
-		break;
+		return true;
+
+	case 2:
+	case 3:
+	case 4:
+	case 5:
+	case 6:
+		return true;
+	case 7:
+		routine = MetadataCache::getPerm<Cached::Package>(tdbb, work->dfw_id, CacheFlag::NOSCAN);
+		if (routine)
+			routine->commit(tdbb);
 	}
 
 	return false;
@@ -2278,7 +2464,6 @@ static bool change_repl_state(thread_db* tdbb, SSHORT phase, DeferredWork* work,
  **************************************/
 	SET_TDBB(tdbb);
 	Database* const dbb = tdbb->getDatabase();
-	Attachment* const attachment = tdbb->getAttachment();
 
 	switch (phase)
 	{
@@ -2296,7 +2481,7 @@ static bool change_repl_state(thread_db* tdbb, SSHORT phase, DeferredWork* work,
 		else
 		{
 			// replication set is changed
-			attachment->invalidateReplSet(tdbb, true);
+			dbb->invalidateReplSet(tdbb, true);
 		}
 		break;
 	}
@@ -2545,7 +2730,11 @@ void DFW_reset_icu(thread_db* tdbb)
 			           coalesce(rfl.RDB$COLLATION_ID, fld.RDB$COLLATION_ID) = coll.RDB$COLLATION_ID
 			    join SYSTEM.RDB$CHARACTER_SETS cs
 			        on coll.RDB$CHARACTER_SET_ID = cs.RDB$CHARACTER_SET_ID
-			    where coll.RDB$SPECIFIC_ATTRIBUTES like '%COLL-VERSION=%' and
+			    where ind.RDB$PACKAGE_NAME is null and
+					  rel.RDB$PACKAGE_NAME is null and
+					  seg.RDB$PACKAGE_NAME is null and
+					  rfl.RDB$PACKAGE_NAME is null and
+					  coll.RDB$SPECIFIC_ATTRIBUTES like '%COLL-VERSION=%' and
 			          coalesce(ind.RDB$INDEX_INACTIVE, 0) = 0 and
 			          coalesce(rel.RDB$RELATION_TYPE, 0) = 0  -- rel_persistent
 			    group by ind.RDB$SCHEMA_NAME,
@@ -2593,7 +2782,7 @@ void DFW_reset_icu(thread_db* tdbb)
 
 				if (!tables.exists(rel_id))
 				{
-					if (auto* relation = MetadataCache::getPerm<Cached::Relation>(tdbb, rel_id, CacheFlag::AUTOCREATE))
+					if (const auto relation = MetadataCache::getPerm<Cached::Relation>(tdbb, rel_id, CacheFlag::AUTOCREATE))
 						tables.addRelation(relation);
 				}
 			}
@@ -2629,6 +2818,7 @@ void DFW_reset_icu(thread_db* tdbb)
 				FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 					IDX IN RDB$INDICES
 					WITH IDX.RDB$SCHEMA_NAME EQ idx.schema.c_str() AND
+						 IDX.RDB$PACKAGE_NAME MISSING AND
 						 IDX.RDB$INDEX_NAME EQ idx.object.c_str()
 				{
 					MODIFY IDX
@@ -2700,8 +2890,7 @@ static string get_string(const dsc* desc)
 }
 
 
-static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction,
-	const QualifiedName& fieldName)
+static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction, const QualifiedName& fieldName)
 {
 /**************************************
  *
@@ -2724,6 +2913,43 @@ static void check_computed_dependencies(thread_db* tdbb, jrd_tra* transaction,
 
 	for (FB_SIZE_T pos = 0; !err && pos < names.getCount(); ++pos)
 	{
+		for (auto& dep : transaction->tra_dependencies)
+		{
+			if (dep.dependency_type == obj_computed &&
+				dep.dependency.objType == obj_relation &&
+				dep.object_name == names[pos])
+			{
+				AUTO_HANDLE(request);
+				auto& dpdo_name = dep.dependency.relation->getName();
+				MetaName field_name = MET_dep_field_name(tdbb, dep.dependency, dep.dependency.relation, nullptr);
+
+				FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
+					RFL IN RDB$RELATION_FIELDS
+					WITH RFL.RDB$SCHEMA_NAME = dpdo_name.schema.c_str() AND
+						 RFL.RDB$RELATION_NAME = dpdo_name.object.c_str() AND
+						 RFL.RDB$FIELD_NAME = field_name.c_str()
+				{
+					const QualifiedName fieldSource(RFL.RDB$FIELD_SOURCE, RFL.RDB$FIELD_SOURCE_SCHEMA_NAME);
+
+					if (fieldName == fieldSource)
+					{
+						err = true;
+						break;
+					}
+
+					if (!sortedNames.exist(fieldSource))
+					{
+						sortedNames.add(fieldSource);
+						names.add(fieldSource);
+					}
+				}
+				END_FOR
+			}
+		}
+
+		if (err)
+			break;
+
 		AutoCacheRequest request(tdbb, irq_comp_circ_dpd, IRQ_REQUESTS);
 
 		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
@@ -2815,6 +3041,9 @@ static bool find_depend_in_dfw(thread_db*	tdbb,
 	case obj_udf:
 		dfw_type = dfw_delete_function;
 		break;
+	case obj_package_constant:
+		dfw_type = dfw_delete_package_constant;
+		break;
 	default:
 		fb_assert(false);
 		break;
@@ -2825,12 +3054,15 @@ static bool find_depend_in_dfw(thread_db*	tdbb,
 	for (const DeferredWork* work = transaction->tra_deferred_job->work; work; work = work->getNext())
 	{
 		if ((work->dfw_type == dfw_type ||
+			(work->dfw_type == dfw_drop_package_header && dfw_type == dfw_drop_package_body) ||
 			(work->dfw_type == dfw_modify_procedure && dfw_type == dfw_delete_procedure) ||
 			(work->dfw_type == dfw_modify_field && dfw_type == dfw_delete_global) ||
 			(work->dfw_type == dfw_modify_trigger && dfw_type == dfw_delete_trigger) ||
+			(work->dfw_type == dfw_modify_package_constant && dfw_type == dfw_delete_package_constant) ||
 			(work->dfw_type == dfw_modify_function && dfw_type == dfw_delete_function)) &&
 			work->dfw_schema == object_name.schema &&
-			work->dfw_name == object_name.object.c_str() && work->dfw_package.isEmpty() &&
+			work->dfw_name == object_name.object.c_str() &&
+			work->dfw_package == object_name.package &&
 			(!rel_id || rel_id == work->dfw_id))
 		{
 			if (work->dfw_type == dfw_modify_procedure || work->dfw_type == dfw_modify_function)
@@ -2846,7 +3078,7 @@ static bool find_depend_in_dfw(thread_db*	tdbb,
 		}
 
 		if (work->dfw_type == dfw_type && dfw_type == dfw_delete_index &&
-			QualifiedName(work->dfw_name, work->dfw_schema) == object_name)
+			QualifiedName(work->dfw_name, work->dfw_schema, work->dfw_package) == object_name)
 		{
 			return true;
 		}
@@ -2870,6 +3102,7 @@ static bool find_depend_in_dfw(thread_db*	tdbb,
 					 RFR.RDB$FIELD_SOURCE_SCHEMA_NAME EQ FLD.RDB$SCHEMA_NAME AND
 					 RFR.RDB$FIELD_SOURCE EQ FLD.RDB$FIELD_NAME AND
 					 REL.RDB$SCHEMA_NAME EQ RFR.RDB$SCHEMA_NAME AND
+					 REL.RDB$PACKAGE_NAME EQUIV RFR.RDB$PACKAGE_NAME AND
 					 REL.RDB$RELATION_NAME EQ RFR.RDB$RELATION_NAME
 			{
 				if (!find_depend_in_dfw(tdbb, QualifiedName(RFR.RDB$FIELD_NAME), obj_computed,
@@ -3006,9 +3239,12 @@ static bool delete_field(thread_db*	tdbb, SSHORT phase, DeferredWork* work, jrd_
 
 		FOR(REQUEST_HANDLE handle)
 			RFR IN RDB$RELATION_FIELDS
-			CROSS REL IN RDB$RELATIONS OVER RDB$SCHEMA_NAME, RDB$RELATION_NAME
+			CROSS REL IN RDB$RELATIONS
 			WITH RFR.RDB$FIELD_SOURCE_SCHEMA_NAME EQ work->dfw_schema.c_str() AND
-				 RFR.RDB$FIELD_SOURCE EQ work->dfw_name.c_str()
+				 RFR.RDB$FIELD_SOURCE EQ work->dfw_name.c_str() AND
+				 REL.RDB$SCHEMA_NAME EQ RFR.RDB$SCHEMA_NAME AND
+				 REL.RDB$RELATION_NAME EQ RFR.RDB$RELATION_NAME AND
+				 REL.RDB$PACKAGE_NAME EQUIV RFR.RDB$PACKAGE_NAME
 		{
 			// If the rfr field is also being deleted, there's no dependency
 			if (!find_depend_in_dfw(tdbb, QualifiedName(RFR.RDB$FIELD_NAME), obj_computed, REL.RDB$RELATION_ID,
@@ -3076,7 +3312,10 @@ static bool modify_field(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 						 RFL.RDB$FIELD_SOURCE_SCHEMA_NAME EQ depName.schema.c_str() AND
 						 RFL.RDB$FIELD_SOURCE EQ depName.object.c_str() AND
 						 (RFL.RDB$NULL_FLAG MISSING OR RFL.RDB$NULL_FLAG = FALSE) AND
-						 REL.RDB$VIEW_BLR MISSING
+						 REL.RDB$VIEW_BLR MISSING AND
+						 // Packaged tables are temporary and dfw_check_not_null do not work for them
+						 REL.RDB$PACKAGE_NAME MISSING AND
+						 RFL.RDB$PACKAGE_NAME MISSING
 					REDUCED TO RFL.RDB$SCHEMA_NAME, RFL.RDB$RELATION_NAME, RFL.RDB$FIELD_ID
 				{
 					dsc schemaDesc;
@@ -3136,9 +3375,10 @@ static bool modify_field(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 
 	case 2:
 	case 3:
+	case 4:
 		return true;
 
-	case 4:	// after scan_relation (phase 3)
+	case 5:	// after store dependencies (phase 3 & 4)
 		check_computed_dependencies(tdbb, transaction, work->getQualifiedName());
 		break;
 	}
@@ -3200,6 +3440,37 @@ static bool create_collation(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 		return true;
 
 	case 2:
+		return true;
+
+	case 3:
+		DFW_post_work(transaction, dfw_commit_charset, nullptr, nullptr, CSetId(id));
+		return true;
+	}
+
+	return false;
+}
+
+
+static bool commit_charset(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
+{
+/**************************************
+ *
+ *	c o m m i t _ c h a r s e t
+ *
+ **************************************
+ *
+ * Functional description
+ *	Execute commit on charset id.
+ *
+ **************************************/
+
+	SET_TDBB(tdbb);
+	CSetId id(work->dfw_id);
+
+	switch (phase)
+	{
+	case 1:
+	case 2:
 	case 3:
 	case 4:
 	case 5:
@@ -3208,8 +3479,13 @@ static bool create_collation(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 
 	case 7:
 		{
-			auto* cs = MetadataCache::getPerm<Cached::CharSet>(tdbb, id, 0);
-			// fb_assert(cs);	--------------	breaks INI_ini()
+			// ASF: During database creation there is no need to force loading of
+			// all system collations - they are not used yet and will be loaded on
+			// demand later.
+			const bool creating = tdbb->getDatabase()->dbb_flags & DBB_creating;
+			auto* cs = MetadataCache::getPerm<Cached::CharSet>(tdbb, id,
+				(creating ? CacheFlag::NOSCAN : 0));
+			fb_assert(cs);
 			if (cs)
 				cs->commit(tdbb);
 		}
@@ -3394,25 +3670,26 @@ static bool set_statistics(thread_db* tdbb, SSHORT phase, DeferredWork* work, jr
 		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 			IDX IN RDB$INDICES
 			WITH IDX.RDB$SCHEMA_NAME EQ work->dfw_schema.c_str() AND
+				 IDX.RDB$PACKAGE_NAME EQUIV NULLIF(work->dfw_package.c_str(), '') AND
 				 IDX.RDB$INDEX_NAME EQ work->dfw_name.c_str()
 		{
 			// Request to recalculate statistics?
 			if (IDX.RDB$INDEX_ID && IDX.RDB$STATISTICS < 0.0)
 			{
 				// we need to know if this relation is temporary or not
-				Cached::Relation* relation =
-					MetadataCache::getPerm<Cached::Relation>(tdbb, work->dfw_id, CacheFlag::AUTOCREATE);
+				const auto relation =
+					MetadataCache::getVersioned<Cached::Relation>(tdbb, work->dfw_id, CacheFlag::AUTOCREATE);
 
 				// no need to recalculate statistics for base instance of GTT
-				RelationPages* relPages = relation->getPages(tdbb, MAX_TRA_NUMBER, false);
+				const auto relPages = relation->getPages(tdbb, MAX_TRA_NUMBER, false);
 				const bool isTempInstance = relation->isTemporary() &&
-					relPages && (relPages->rel_instance_id != 0);
+					relPages && (relPages->getInstanceId() != 0);
 
 				if (isTempInstance || !relation->isTemporary())
 				{
 					SelectivityList selectivity(*tdbb->getDefaultPool());
 					const USHORT id = IDX.RDB$INDEX_ID - 1;
-					IDX_statistics(tdbb, relation, id, selectivity);
+					BTR_selectivity(tdbb, relation, id, selectivity);
 					DFW_update_index(work->getQualifiedName(), id, selectivity, transaction);
 				}
 			}
@@ -3453,7 +3730,7 @@ static bool delete_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 
 	case 3:
 		{
-			auto* relation = MetadataCache::getPerm<Cached::Relation>(tdbb, work->dfw_id, CacheFlag::ERASED);
+			const auto relation = MetadataCache::getPerm<Cached::Relation>(tdbb, work->dfw_id, CacheFlag::ERASED);
 			if (!relation)
 				break;
 
@@ -3464,7 +3741,7 @@ static bool delete_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 
 	case 4:
 		{
-			auto* relation = MetadataCache::getPerm<Cached::Relation>(tdbb, work->dfw_id, CacheFlag::ERASED);
+			const auto relation = MetadataCache::getPerm<Cached::Relation>(tdbb, work->dfw_id, CacheFlag::ERASED);
 			if (!relation)
 				break;
 
@@ -3508,8 +3785,6 @@ static bool delete_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 				}
 			}
 		}
-		MET_delete_dependencies(tdbb, work->getQualifiedName(), obj_index_expression);
-		MET_delete_dependencies(tdbb, work->getQualifiedName(), obj_index_condition);
 		return true;
 
 	case 5:
@@ -3614,7 +3889,8 @@ static bool delete_relation(thread_db* tdbb, SSHORT phase, DeferredWork* work, j
 		FOR(REQUEST_HANDLE request)
 			X IN RDB$VIEW_RELATIONS
 			WITH X.RDB$RELATION_SCHEMA_NAME EQ work->dfw_schema.c_str() AND
-				 X.RDB$RELATION_NAME EQ work->dfw_name.c_str()
+				 X.RDB$RELATION_NAME EQ work->dfw_name.c_str() AND
+				 X.RDB$PACKAGE_NAME EQUIV NULLIF(work->dfw_package.c_str(), '')
 		{
 			// If the view is also being deleted, there's no dependency
 			if (!find_depend_in_dfw(tdbb, QualifiedName(X.RDB$VIEW_NAME, X.RDB$SCHEMA_NAME), obj_view, 0, transaction))
@@ -3654,6 +3930,16 @@ static bool delete_relation(thread_db* tdbb, SSHORT phase, DeferredWork* work, j
 				return false;
 
 			relation->dropTempPages(tdbb);
+
+			// Erase formats associated with relation
+			request.reset();
+
+			FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction) X IN RDB$FORMATS WITH
+				X.RDB$RELATION_ID EQ work->dfw_id
+			{
+				ERASE X;
+			}
+			END_FOR
 		}
 		return true;
 
@@ -3778,9 +4064,11 @@ static bool delete_rfr(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tr
 			CROSS VFLD IN RDB$RELATION_FIELDS
 			WITH REL.RDB$RELATION_ID EQ work->dfw_id AND
 				 VR.RDB$RELATION_SCHEMA_NAME EQ REL.RDB$SCHEMA_NAME AND
+				 VR.RDB$PACKAGE_NAME EQUIV REL.RDB$PACKAGE_NAME AND
 				 VR.RDB$RELATION_NAME EQ REL.RDB$RELATION_NAME AND
 				 VFLD.RDB$VIEW_CONTEXT EQ VR.RDB$VIEW_CONTEXT AND
 				 VFLD.RDB$SCHEMA_NAME EQ VR.RDB$SCHEMA_NAME AND
+				 VFLD.RDB$PACKAGE_NAME MISSING AND
 				 VFLD.RDB$RELATION_NAME EQ VR.RDB$VIEW_NAME AND
 				 VFLD.RDB$BASE_FIELD EQ work->dfw_name.c_str()
 		{
@@ -3838,10 +4126,15 @@ static bool delete_rfr(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tr
 			handle.reset();
 
 			FOR(REQUEST_HANDLE handle TRANSACTION_HANDLE transaction)
-				REL IN RDB$RELATIONS CROSS
-					RFLD IN RDB$RELATION_FIELDS OVER RDB$RELATION_NAME
-					WITH REL.RDB$RELATION_ID EQ work->dfw_id
+				REL IN RDB$RELATIONS
+				CROSS RFLD IN RDB$RELATION_FIELDS
+				WITH RFLD.RDB$SCHEMA_NAME EQ REL.RDB$SCHEMA_NAME AND
+					 RFLD.RDB$PACKAGE_NAME EQUIV REL.RDB$PACKAGE_NAME AND
+					 RFLD.RDB$RELATION_NAME EQ REL.RDB$RELATION_NAME AND
+					 REL.RDB$RELATION_ID EQ work->dfw_id
+			{
 				field_count++;
+			}
 			END_FOR
 
 			if (!field_count)
@@ -4377,7 +4670,7 @@ static bool check_not_null(thread_db* tdbb, SSHORT phase, DeferredWork* work, jr
 				break;
 
 			// Protect relation from modification
-			ProtectRelations protectRelation(tdbb, transaction, relation->getPermanent());
+			ProtectRelations protectRelation(tdbb, transaction, relation);
 
 			SortedArray<int> fields;
 			AutoRequest handle;
@@ -4411,6 +4704,7 @@ static bool check_not_null(thread_db* tdbb, SSHORT phase, DeferredWork* work, jr
 						FLD IN RDB$FIELDS
 						WITH RFL.RDB$SCHEMA_NAME EQ work->dfw_schema.c_str() AND
 							 RFL.RDB$RELATION_NAME EQ work->dfw_name.c_str() AND
+							 RFL.RDB$PACKAGE_NAME EQUIV NULLIF(work->dfw_package.c_str(), '') AND
 							 FLD.RDB$SCHEMA_NAME EQ RFL.RDB$FIELD_SOURCE_SCHEMA_NAME AND
 							 FLD.RDB$FIELD_NAME EQ RFL.RDB$FIELD_SOURCE AND
 							 RFL.RDB$FIELD_ID EQ *itr AND
@@ -4655,17 +4949,61 @@ static void check_dependencies(thread_db* tdbb,
 }
 
 
+// Check if a Local Temporary Table has an active index with the given ID.
+static bool isLttIndexActive(thread_db* tdbb, USHORT relationId, USHORT indexId)
+{
+	for (const auto& lttEntry : tdbb->getAttachment()->att_local_temporary_tables)
+	{
+		const auto ltt = lttEntry.second;
+
+		if (ltt->relationId != relationId)
+			continue;
+
+		for (const auto& index : ltt->indexes)
+		{
+			if (index.id == indexId)
+				return !index.inactive;
+		}
+	}
+
+	return false;
+}
+
+
+// Call the function with the index root page of the current instance (if it exists) and of the base one
+// of a Local Temporary Table.
+template <typename F>
+static void forEachLttIndexRoot(thread_db* tdbb, jrd_rel* relation, F function)
+{
+	for (const bool baseInstance : {false, true})
+	{
+		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, baseInstance);
+
+		const auto relPages = relation->getPages(tdbb, MAX_TRA_NUMBER, false);
+		const auto rootPage = relPages ? relPages->getIndexRootPage() : std::nullopt;
+
+		if (rootPage)
+		{
+			WIN window(rootPage.value());
+			const auto root = BTR_fetch_root_for_update(FB_FUNCTION, tdbb, &window);
+			function(&window, root);
+		}
+	}
+}
+
+
 // Create an index for a Local Temporary Table.
 static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
 {
 	switch (phase)
 	{
+		case 0:
+		case 3:
+			break;
+
 		case 1:
 		case 2:
 			return true;
-
-		case 3:
-			break;
 
 		default:
 			return false;
@@ -4688,12 +5026,24 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	if (lttIndex->inactive)
 		return false;
 
+	if (phase == 0)
+	{
+		// The commit failed, so remove the index if it was already created.
+		// Its ID was not in use before, so there is no risk of removing something else.
+		forEachLttIndexRoot(tdbb, relation, [&](WIN* window, Ods::index_root_page*)
+		{
+			BTR_delete_index(tdbb, window, lttIndex->id, false);
+		});
+
+		return false;
+	}
+
 	// Build the index descriptor
 	index_desc idx;
 	memset(&idx, 0, sizeof(idx));
 
 	idx.idx_id = lttIndex->id;
-	idx.idx_count = lttIndex->columns.getCount();
+	idx.idx_count = lttIndex->segments.getCount();
 	idx.idx_flags = 0;
 
 	if (lttIndex->unique)
@@ -4704,14 +5054,14 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	// Build the index key descriptors from LTT field info
 	int keyPos = 0;
 
-	for (const auto& colName : lttIndex->columns)
+	for (const auto& segment : lttIndex->segments)
 	{
 		// Find the field in the LTT
 		bool found = false;
 
 		for (const auto& field : ltt->fields)
 		{
-			if (field.name == colName)
+			if (field.name == segment.name)
 			{
 				idx.idx_rpt[keyPos].idx_field = field.id;
 
@@ -4721,7 +5071,9 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 					DTYPE_IS_TEXT(field.desc.dsc_dtype) ?
 						TTypeId(field.charSetId.value_or(CS_NONE), field.collationId.value_or(COLLATE_NONE)) :
 						ttype_none);
+
 				idx.idx_rpt[keyPos].idx_itype = idxType;
+				idx.idx_rpt[keyPos].idx_length = segment.length;
 
 				found = true;
 				break;
@@ -4737,25 +5089,18 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 		++keyPos;
 	}
 
-	{	// scope
-		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, true);
-
-		SelectivityList selectivity(*tdbb->getDefaultPool());
-		IDX_create_index(tdbb, IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(),
-			&lttIndex->id, transaction, selectivity);
-	}
-
-	// Update index on the current instance if it exists
-	if (relation->getPermanent()->rel_flags & REL_temp_conn)
+	// Create index on the current instance (if it exists) and on the base one
+	for (const bool baseInstance : {false, true})
 	{
-		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, false);
+		AutoSetRestoreFlag<ULONG> dbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, baseInstance);
 
-		if (relation->getPages(tdbb, 0, false))
+		if (relation->getPages(tdbb, MAX_TRA_NUMBER, false))
 		{
+			IndexCreation creation(IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(), transaction);
 			SelectivityList selectivity(*tdbb->getDefaultPool());
+
 			idx.idx_root = 0;
-			IDX_create_index(tdbb, IdxCreate::AtOnce, relation, &idx, work->getQualifiedName(),
-				&lttIndex->id, transaction, selectivity);
+			IDX_create_index(tdbb, creation, &lttIndex->id, selectivity);
 		}
 	}
 
@@ -4765,7 +5110,8 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	// create versioned part
 	auto& attPool = *attachment->att_pool;
 	AutoPtr<IndexVersion> idv = FB_NEW_POOL(attPool) IndexVersion(attPool, idp);
-	idv->setLtt(tdbb, lttIndex);
+	idv->setLtt(tdbb, lttIndex->name, lttIndex->unique, lttIndex->descending,
+		lttIndex->segments.getCount(), lttIndex->inactive);
 
 	idp->storeObject(tdbb, idv, 0);
 	idv.release();
@@ -4774,7 +5120,9 @@ static bool create_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 }
 
 
-// Delete an index for a Local Temporary Table.
+// Delete an index (being dropped or deactivated) for a Local Temporary Table.
+// The index is only marked here, as the commit may still fail and there may be open cursors using it.
+// It's physically removed later, in the same way as indexes of other tables.
 static bool delete_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
 {
 	switch (phase)
@@ -4803,25 +5151,41 @@ static bool delete_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	if (!relation)
 		return false;
 
-	{	// scope
-		AutoSetRestoreFlag<ULONG> noDbPageSpace(&tdbb->tdbb_flags, TDBB_use_db_page_space, true);
+	// The ID may be in use again, if the index was reactivated in the same transaction
+	if (isLttIndexActive(tdbb, relationId, indexId))
+		return false;
 
-		// Get the relation pages
-		const auto relPages = relation->getPages(tdbb, MAX_TRA_NUMBER, false);
-		if (!relPages || !relPages->rel_index_root)
-			return false;
-
-		// Delete the index by its ID
-		WIN window(relPages->rel_pg_space_id, relPages->rel_index_root);
-		CCH_FETCH(tdbb, &window, LCK_write, pag_root);
-
-		BTR_delete_index(tdbb, &window, indexId, false);
-	}
-
-	auto* idp = relation->getPermanent()->eraseIndex(tdbb, indexId);
-	idp->commit(tdbb);
+	forEachLttIndexRoot(tdbb, relation, [&](WIN* window, Ods::index_root_page* root)
+	{
+		BTR_mark_index_for_delete(tdbb, relation->getPermanent(), indexId, window, root, transaction->tra_number);
+	});
 
 	return false;
+}
+
+
+// Erase from the metadata cache an index deleted by delete_ltt_index, after the commit is done.
+static void erase_ltt_index(thread_db* tdbb, DeferredWork* work)
+{
+	const USHORT indexId = work->dfw_id;
+	const auto& ids = work->dfw_ids;
+
+	if (ids.isEmpty())
+		return;
+
+	const USHORT relationId = ids.front();
+
+	const auto relation = MetadataCache::getVersioned<Cached::Relation>(tdbb, relationId, 0);
+	if (!relation || isLttIndexActive(tdbb, relationId, indexId))
+		return;
+
+	auto* idp = relation->getPermanent()->rel_indices.getDataNoChecks(indexId);
+
+	if (idp && !idp->isDropped())
+	{
+		idp->erase(tdbb);
+		idp->commit(tdbb);
+	}
 }
 
 
@@ -4878,9 +5242,9 @@ static bool modify_ltt_index(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 
 		// Recalculate index statistics
 		SelectivityList selectivity(*tdbb->getDefaultPool());
-		IDX_statistics(tdbb, relation->getPermanent(), lttIndex->id, selectivity);
+		BTR_selectivity(tdbb, relation, lttIndex->id, selectivity);
 
-		// The selectivity is stored directly in the index root page by IDX_statistics,
+		// The selectivity is stored directly in the index root page by BTR_selectivity,
 		// so we don't need to update any system tables (LTT indexes don't have entries in RDB$INDICES)
 	}
 
@@ -4905,112 +5269,13 @@ static bool make_ltt_version(thread_db* tdbb, SSHORT phase, DeferredWork* work, 
 	}
 
 	const auto attachment = tdbb->getAttachment();
-	const auto dbb = tdbb->getDatabase();
-	auto& attPool = *attachment->att_pool;
 
 	const auto lttPtr = attachment->att_local_temporary_tables.get(work->getQualifiedName());
 	if (!lttPtr)
 		return false;
 
 	const auto ltt = *lttPtr;
-
-	if (!ltt->hasPendingChanges)
-		return false;
-
-	fb_assert(ltt->pendingFields.hasData());
-
-	jrd_rel* relation = ltt->relation;
-	const bool isAlter = (relation != nullptr);
-
-	if (!isAlter)
-	{
-		fb_assert(ltt->relationId != 0);
-
-		// CREATE: Create a new relation
-		AutoPtr<Cached::Relation> permRel = FB_NEW_POOL(attPool) Cached::Relation(tdbb, attPool, ltt->relationId);
-		permRel->rel_name = ltt->name;
-		permRel->rel_flags = REL_sql_relation | REL_temp_ltt |
-			(ltt->relationType == rel_temp_preserve ? REL_temp_conn : REL_temp_tran);
-
-		// Initialize base pages for LTT to act as a connection-wide blueprint for indexes.
-		permRel->getBasePages()->rel_pg_space_id = dbb->dbb_page_manager.getTempPageSpaceID(tdbb);
-		DPM_create_relation_pages(tdbb, permRel, permRel->getBasePages());
-
-		// create versioned part
-		AutoPtr<jrd_rel> versRel = FB_NEW_POOL(attPool) jrd_rel(attPool, permRel);
-		permRel->storeObject(tdbb, versRel, 0);
-		permRel.release();
-		relation = versRel.release();
-
-		relation->rel_current_fmt = 1;
-
-		// Note: LTTs should NOT be registered in mdc_relations.
-		// They are stored only in att_local_temporary_tables and accessed via getXxx<Cached::Relation>.
-	}
-	else
-	{
-		// ALTER: Bump the format version
-		if (relation->rel_current_fmt == MAX_TABLE_VERSIONS)
-			RelationNode::raiseTooManyVersionsError(obj_relation, work->getQualifiedName());
-
-		relation->rel_current_fmt++;
-	}
-
-	// Update the fields vector - extend if needed for new fields
-	relation->rel_fields = vec<jrd_fld*>::newVector(attPool, relation->rel_fields, ltt->pendingFields.getCount());
-
-	TemporaryField* tempFields = nullptr;
-
-	for (FB_SIZE_T i = 0; i < ltt->pendingFields.getCount(); ++i)
-	{
-		const auto& lttField = ltt->pendingFields[i];
-		auto& relField = (*relation->rel_fields)[i];
-
-		if (!relField)
-			relField = FB_NEW_POOL(attPool) jrd_fld(attPool);
-
-		relField->fld_name = lttField.name;
-		relField->fld_not_null = nullptr;
-		relField->fld_validation = nullptr;
-
-		if (lttField.notNullFlag)
-		{
-			Jrd::ContextPoolHolder context(tdbb, &attPool);
-			relField->fld_not_null = PAR_validation_blr(tdbb, &relation->getName().schema, relation->getPermanent(),
-				nonnull_validation_blr, sizeof(nonnull_validation_blr), NULL, NULL, 0);
-		}
-
-		const auto tempField = FB_NEW_POOL(attPool) TemporaryField();
-		tempField->tfb_next = tempFields;
-		tempFields = tempField;
-
-		tempField->tfb_desc = lttField.desc;
-
-		// For text types, set the text type from charset/collation
-		if (DTYPE_IS_TEXT(lttField.desc.dsc_dtype))
-		{
-			const auto charSetId = lttField.charSetId.value_or(CS_NONE);
-			const auto collationId = lttField.collationId.value_or(COLLATE_NONE);
-			tempField->tfb_desc.setTextType(TTypeId(charSetId, collationId));
-		}
-
-		memset(&tempField->tfb_default, 0, sizeof(tempField->tfb_default));
-		tempField->tfb_id = lttField.id;
-	}
-
-	relation->rel_current_format = RelationNode::makeFormat(tdbb, transaction,
-		relation->getPermanent(), &relation->rel_current_fmt, tempFields);
-
-	// Store the runtime relation in the LTT (for CREATE case)
-	ltt->relation = relation;
-
-	// Commit the changes: copy pendingFields to fields
-	ltt->fields = ltt->pendingFields;
-	ltt->pendingFields.clear();
-	ltt->hasPendingChanges = false;
-
-	// Now invalidate DSQL cache at commit time
-	// METD_drop_relation(transaction, work->getQualifiedName());
+	RelationNode::makeLttVersion(tdbb, transaction, ltt, true);
 
 	return false;
 }
@@ -5042,6 +5307,39 @@ static bool deps_to_disk(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_
 		MET_store_dependency(tdbb, dep.dependency, dep.dep_rel, dep.object_name, dep.dependency_type);
 
 	transaction->tra_dependencies.clear();
+
+	return false;
+}
+
+static bool change_tablespace(thread_db* tdbb, SSHORT phase, DeferredWork* work, jrd_tra* transaction)
+{
+/**************************************
+ *
+ *	c h a n g e _ t a b l e s p a c e
+ *
+ **************************************
+ *
+ * Functional description
+ *	Make the tablespace modifications permanent.
+ *
+ **************************************/
+	const auto dbb = tdbb->getDatabase();
+
+	switch (phase)
+	{
+	case 1:
+	case 2:
+	case 3:
+	case 4:
+	case 5:
+	case 6:
+		return true;
+
+	case 7:
+		if (const auto tableSpace = dbb->dbb_tablespaces.get(work->dfw_id))
+			tableSpace->commit(tdbb, transaction);
+		break;
+	}
 
 	return false;
 }

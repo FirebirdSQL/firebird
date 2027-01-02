@@ -23,6 +23,9 @@
 #include "firebird.h"
 #include "firebird/Message.h"
 #include <optional>
+#include <unordered_map>
+#include <vector>
+#include "../common/DeindentedStr.h"
 #include "../common/Int128.h"
 #include "../common/classes/ImplementHelper.h"
 #include "../common/classes/auto.h"
@@ -49,6 +52,9 @@ static constexpr UCHAR STREAM_BLOB_BPB[] = {
 	isc_bpb_version1,
 	isc_bpb_type, 1, isc_bpb_type_stream,
 };
+
+static constexpr auto SESSIONS_VIEW_COLUMNS =
+	"profile_id, attachment_id, user_name, description, start_timestamp, finish_timestamp, sampling_interval";
 
 static const CInt128 ONE_SECOND_IN_NS{1'000'000'000};
 static CInt128 ticksFrequency{0};
@@ -94,10 +100,24 @@ struct Stats
 		++counter;
 	}
 
+	// Aggregated hits with sampled time, so min and max are unknown.
+	void add(FB_UINT64 hits, FB_UINT64 elapsedTicks) noexcept
+	{
+		totalElapsedTicks += elapsedTicks;
+		counter += hits;
+		sampled = true;
+	}
+
+	bool isEmpty() const noexcept
+	{
+		return counter == 0 && totalElapsedTicks == 0;
+	}
+
 	FB_UINT64 counter = 0;
 	FB_UINT64 minElapsedTicks = 0;
 	FB_UINT64 maxElapsedTicks = 0;
 	FB_UINT64 totalElapsedTicks = 0;
+	bool sampled = false;
 };
 
 struct Cursor
@@ -120,6 +140,17 @@ struct RecordSourceStats
 	Stats fetchStats;
 };
 
+// Record source stats of a cursor, indexed by record source id (dense, starts at 1).
+struct CursorStats
+{
+	explicit CursorStats(MemoryPool& pool)
+		: bySequence(PoolAllocator<RecordSourceStats>(pool))
+	{
+	}
+
+	std::vector<RecordSourceStats, PoolAllocator<RecordSourceStats>> bySequence;
+};
+
 struct Statement
 {
 	unsigned level = 0;
@@ -131,8 +162,32 @@ struct Statement
 	string sqlText{defaultPool()};
 };
 
-using LineColumnKey = NonPooledPair<unsigned, unsigned>;
-using CursorRecSourceKey = NonPooledPair<unsigned, unsigned>;
+struct UIntPairKey
+{
+	unsigned first;
+	unsigned second;
+
+	bool operator==(const UIntPairKey& o) const noexcept
+	{
+		return first == o.first && second == o.second;
+	}
+};
+
+struct UIntPairKeyHash
+{
+	size_t operator()(const UIntPairKey& k) const noexcept
+	{
+		const uint64_t h = (uint64_t(k.first) << 32 | k.second) * 0x9E3779B97F4A7C15ull;
+		return size_t(h ^ (h >> 32));	// fold high bits into the low ones, used by power of two bucket counts
+	}
+};
+
+template <typename T>
+using UIntPairMap = std::unordered_map<UIntPairKey, T, UIntPairKeyHash, std::equal_to<UIntPairKey>,
+	PoolAllocator<std::pair<const UIntPairKey, T>>>;
+
+using LineColumnKey = UIntPairKey;
+using CursorRecSourceKey = UIntPairKey;
 
 struct Request
 {
@@ -144,8 +199,22 @@ struct Request
 	ISC_TIMESTAMP_TZ startTimestamp{};
 	std::optional<ISC_TIMESTAMP_TZ> finishTimestamp;
 	std::optional<FB_UINT64> totalElapsedTicks;
-	NonPooledMap<CursorRecSourceKey, RecordSourceStats> recordSourcesStats{defaultPool()};
-	NonPooledMap<LineColumnKey, Stats> psqlStats{defaultPool()};
+	// Indexed by cursor id (dense, starts at 1).
+	std::vector<CursorStats, PoolAllocator<CursorStats>> recordSourcesStats{PoolAllocator<CursorStats>(defaultPool())};
+	UIntPairMap<Stats> psqlStats{defaultPool()};
+
+	RecordSourceStats& getRecordSourceStats(unsigned cursorId, unsigned recSourceId)
+	{
+		if (cursorId >= recordSourcesStats.size())
+			recordSourcesStats.resize(cursorId + 1);
+
+		auto& bySequence = recordSourcesStats[cursorId].bySequence;
+
+		if (recSourceId >= bySequence.size())
+			bySequence.resize(recSourceId + 1);
+
+		return bySequence[recSourceId];
+	}
 };
 
 using StatementCursorKey = NonPooledPair<SINT64, unsigned>;
@@ -224,10 +293,33 @@ public:
 		const char* type, const char* schemaName, const char* packageName, const char* routineName,
 		const char* sqlText) override;
 
+	void addPsqlLineColumnStats(SINT64 statementId, SINT64 requestId, unsigned line, unsigned column,
+		FB_UINT64 counter, FB_UINT64 elapsedTicks) override;
+
+	void addRecordSourceOpenStats(SINT64 statementId, SINT64 requestId, unsigned cursorId, unsigned recSourceId,
+		FB_UINT64 counter, FB_UINT64 elapsedTicks) override;
+
+	void addRecordSourceGetRecordStats(SINT64 statementId, SINT64 requestId, unsigned cursorId, unsigned recSourceId,
+		FB_UINT64 counter, FB_UINT64 elapsedTicks) override;
+
+	void setSamplingInterval(unsigned microseconds) override
+	{
+		samplingInterval = microseconds;
+		dirty = true;
+	}
+
 private:
 	Request* getRequest(SINT64 statementId, SINT64 requestId)
 	{
-		return requests.get(detailedRequests ? requestId : -statementId);
+		const SINT64 key = detailedRequests ? requestId : -statementId;
+
+		if (lastRequest && lastRequestKey == key)
+			return lastRequest;
+
+		lastRequest = requests.get(key);
+		lastRequestKey = key;
+
+		return lastRequest;
 	}
 
 public:
@@ -240,8 +332,18 @@ public:
 	ISC_TIMESTAMP_TZ startTimestamp;
 	std::optional<ISC_TIMESTAMP_TZ> finishTimestamp;
 	string description{defaultPool()};
+	std::optional<unsigned> samplingInterval;	// microseconds, 0 = measured timings
 	bool detailedRequests = false;
 	bool dirty = true;
+
+	void resetRequestCache() noexcept
+	{
+		lastRequest = nullptr;
+	}
+
+private:
+	Request* lastRequest = nullptr;
+	SINT64 lastRequestKey = 0;
 };
 
 class ProfilerPlugin final : public StdPlugin<IProfilerPluginImpl<ProfilerPlugin, ThrowStatusExceptionWrapper>>
@@ -261,7 +363,17 @@ public:
 private:
 	void createInitialMetadata(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
 		RefPtr<ITransaction> transaction);
-	void recreateViews(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+	void upgradeMetadata(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+		RefPtr<ITransaction> transaction);
+	void migrateMetadata(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+		RefPtr<ITransaction> transaction, bool minMaxNotNull, bool samplingIntervalMissing);
+	void createMetadataTables(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+		RefPtr<ITransaction> transaction);
+	void recreateSnapshotViews(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+		RefPtr<ITransaction> transaction);
+	void recreateSnapshotView(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+		RefPtr<ITransaction> transaction, const char* viewName, const char* selectList, const char* tableName);
+	void recreateAggregateViews(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
 		RefPtr<ITransaction> transaction);
 
 	void loadMetadata(ThrowStatusExceptionWrapper* status);
@@ -278,7 +390,7 @@ void ProfilerPlugin::init(ThrowStatusExceptionWrapper* status, IAttachment* atta
 	userAttachment = attachment;
 	ticksFrequency = (SINT64) aTicksFrequency;
 
-	constexpr auto sql = R"""(
+	static constexpr auto sql = deindentStr(R"""(
 		select exists(
 		           select true
 		               from system.rdb$relation_fields
@@ -286,6 +398,28 @@ void ProfilerPlugin::init(ThrowStatusExceptionWrapper* status, IAttachment* atta
 		                     rdb$relation_name = 'PLG$PROF_STATEMENTS' and
 		                     rdb$field_name = 'SCHEMA_NAME'
 		       ) metadata_created,
+		       exists(
+		           select true
+		               from system.rdb$relation_fields
+		               where rdb$schema_name = 'PLG$PROFILER' and
+		                     rdb$relation_name = 'PLG$PROF_STATEMENTS_DATA' and
+		                     rdb$field_name = 'USER_NAME'
+		       ) secure_metadata_created,
+		       exists(
+		           select true
+		               from system.rdb$relation_fields
+		               where rdb$schema_name = 'PLG$PROFILER' and
+		                     rdb$relation_name = 'PLG$PROF_PSQL_STATS_DATA' and
+		                     rdb$field_name = 'MIN_ELAPSED_TIME' and
+		                     rdb$null_flag = 1
+		       ) min_max_not_null,
+		       not exists(
+		           select true
+		               from system.rdb$relation_fields
+		               where rdb$schema_name = 'PLG$PROFILER' and
+		                     rdb$relation_name = 'PLG$PROF_SESSIONS_DATA' and
+		                     rdb$field_name = 'SAMPLING_INTERVAL'
+		       ) sampling_interval_missing,
 		       rdb$get_context('SYSTEM', 'DB_NAME') db_name,
 		       (select rdb$owner_name
 		            from system.rdb$relations
@@ -295,10 +429,13 @@ void ProfilerPlugin::init(ThrowStatusExceptionWrapper* status, IAttachment* atta
 		       current_role,
 		       rdb$role_in_use('PLG$PROFILER') role_in_use
 		    from system.rdb$database
-	)""";
+	)""");
 
 	FB_MESSAGE(message, ThrowStatusExceptionWrapper,
 		(FB_BOOLEAN, metadataCreated)
+		(FB_BOOLEAN, secureMetadataCreated)
+		(FB_BOOLEAN, minMaxNotNull)
+		(FB_BOOLEAN, samplingIntervalMissing)
 		(FB_INTL_VARCHAR(MAXPATHLEN * 4, CS_METADATA), dbName)
 		(FB_INTL_VARCHAR(MAX_SQL_IDENTIFIER_LEN, CS_METADATA), ownerName)
 		(FB_INTL_VARCHAR(MAX_SQL_IDENTIFIER_LEN, CS_METADATA), currentRole)
@@ -315,7 +452,7 @@ void ProfilerPlugin::init(ThrowStatusExceptionWrapper* status, IAttachment* atta
 	{
 		refTransaction = makeNoIncRef(refAttachment->startTransaction(status, 0, nullptr));
 
-		auto resultSet = makeNoIncRef(refAttachment->openCursor(status, refTransaction, 0, sql, SQL_DIALECT_CURRENT,
+		auto resultSet = makeNoIncRef(refAttachment->openCursor(status, refTransaction, 0, sql.c_str(), SQL_DIALECT_CURRENT,
 			nullptr, nullptr, message.getMetadata(), nullptr, 0));
 
 		if (resultSet->fetchNext(status, message.getData()) == IStatus::RESULT_NO_DATA)
@@ -331,8 +468,11 @@ void ProfilerPlugin::init(ThrowStatusExceptionWrapper* status, IAttachment* atta
 
 			roleInUse = message->roleInUse;
 
-			if (message->metadataCreated)
+			if (message->metadataCreated && message->secureMetadataCreated &&
+				!message->minMaxNotNull && !message->samplingIntervalMissing)
+			{
 				break;
+			}
 
 			auto dispatcher = makeNoIncRef(MasterInterfacePtr()->getDispatcher());
 			const auto util = MasterInterfacePtr()->getUtilInterface();
@@ -354,6 +494,13 @@ void ProfilerPlugin::init(ThrowStatusExceptionWrapper* status, IAttachment* atta
 
 	if (!message->metadataCreated)
 		createInitialMetadata(status, refAttachment, refTransaction);
+	else if (!message->secureMetadataCreated)
+		upgradeMetadata(status, refAttachment, refTransaction);
+	else if (message->minMaxNotNull || message->samplingIntervalMissing)
+	{
+		migrateMetadata(status, refAttachment, refTransaction,
+			message->minMaxNotNull, message->samplingIntervalMissing);
+	}
 
 	if (!roleInUse)
 	{
@@ -406,28 +553,29 @@ IProfilerSession* ProfilerPlugin::startSession(ThrowStatusExceptionWrapper* stat
 
 void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 {
-	constexpr auto sessionSql = R"""(
+	static constexpr auto sessionSql = deindentStr(R"""(
 		update or insert into plg$profiler.plg$prof_sessions
-		    (profile_id, attachment_id, user_name, description, start_timestamp, finish_timestamp)
-		    values (?, current_connection, current_user, ?, ?, ?)
+		    (profile_id, attachment_id, user_name, description, start_timestamp, finish_timestamp, sampling_interval)
+		    values (?, current_connection, default, ?, ?, ?, ?)
 		    matching (profile_id)
-	)""";
+	)""");
 
 	FB_MESSAGE(SessionMessage, ThrowStatusExceptionWrapper,
 		(FB_BIGINT, profileId)
 		(FB_INTL_VARCHAR(255 * 4, CS_UTF8), description)
 		(FB_TIMESTAMP_TZ, startTimestamp)
 		(FB_TIMESTAMP_TZ, finishTimestamp)
+		(FB_INTEGER, samplingInterval)
 	) sessionMessage(status, MasterInterfacePtr());
 	sessionMessage.clear();
 
-	constexpr auto statementSql = R"""(
+	static constexpr auto statementSql = deindentStr(R"""(
 		update or insert into plg$profiler.plg$prof_statements
-		    (profile_id, statement_id, parent_statement_id, statement_type, schema_name, package_name, routine_name,
-		     sql_text)
-		    values (?, ?, ?, ?, ?, ?, ?, ?)
+		    (user_name, profile_id, statement_id, parent_statement_id, statement_type, schema_name, package_name,
+		     routine_name, sql_text)
+		    values (default, ?, ?, ?, ?, ?, ?, ?, ?)
 		    matching (profile_id, statement_id)
-	)""";
+	)""");
 
 	FB_MESSAGE(StatementMessage, ThrowStatusExceptionWrapper,
 		(FB_BIGINT, profileId)
@@ -441,12 +589,12 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 	) statementMessage(status, MasterInterfacePtr());
 	statementMessage.clear();
 
-	constexpr auto cursorSql = R"""(
+	static constexpr auto cursorSql = deindentStr(R"""(
 		update or insert into plg$profiler.plg$prof_cursors
-		    (profile_id, statement_id, cursor_id, name, line_num, column_num)
-		    values (?, ?, ?, ?, ?, ?)
+		    (user_name, profile_id, statement_id, cursor_id, name, line_num, column_num)
+		    values (default, ?, ?, ?, ?, ?, ?)
 		    matching (profile_id, statement_id, cursor_id)
-	)""";
+	)""");
 
 	FB_MESSAGE(CursorMessage, ThrowStatusExceptionWrapper,
 		(FB_BIGINT, profileId)
@@ -458,13 +606,13 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 	) cursorMessage(status, MasterInterfacePtr());
 	cursorMessage.clear();
 
-	constexpr auto recSrcSql = R"""(
+	static constexpr auto recSrcSql = deindentStr(R"""(
 		update or insert into plg$profiler.plg$prof_record_sources
-		    (profile_id, statement_id, cursor_id, record_source_id,
+		    (user_name, profile_id, statement_id, cursor_id, record_source_id,
 		     parent_record_source_id, level, access_path)
-		    values (?, ?, ?, ?, ?, ?, ?)
+		    values (default, ?, ?, ?, ?, ?, ?, ?)
 		    matching (profile_id, statement_id, cursor_id, record_source_id)
-	)""";
+	)""");
 
 	FB_MESSAGE(RecSrcMessage, ThrowStatusExceptionWrapper,
 		(FB_BIGINT, profileId)
@@ -477,13 +625,13 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 	) recSrcMessage(status, MasterInterfacePtr());
 	recSrcMessage.clear();
 
-	constexpr auto requestSql = R"""(
+	static constexpr auto requestSql = deindentStr(R"""(
 		update or insert into plg$profiler.plg$prof_requests
-		    (profile_id, statement_id, request_id, caller_statement_id, caller_request_id, start_timestamp,
+		    (user_name, profile_id, statement_id, request_id, caller_statement_id, caller_request_id, start_timestamp,
 		     finish_timestamp, total_elapsed_time)
-		    values (?, ?, ?, ?, ?, ?, ?, ?)
+		    values (default, ?, ?, ?, ?, ?, ?, ?, ?)
 		    matching (profile_id, statement_id, request_id)
-	)""";
+	)""");
 
 	FB_MESSAGE(RequestMessage, ThrowStatusExceptionWrapper,
 		(FB_BIGINT, profileId)
@@ -497,7 +645,7 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 	) requestMessage(status, MasterInterfacePtr());
 	requestMessage.clear();
 
-	constexpr auto recSrcStatSql = R"""(
+	static constexpr auto recSrcStatSql = deindentStr(R"""(
 		execute block (
 		    profile_id type of column plg$profiler.plg$prof_record_source_stats.profile_id = ?,
 		    statement_id type of column plg$profiler.plg$prof_record_source_stats.statement_id = ?,
@@ -523,10 +671,10 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 		            cursor_id = :cursor_id and
 		            record_source_id = :record_source_id
 		        when not matched then
-		            insert (profile_id, statement_id, request_id, cursor_id, record_source_id,
+		            insert (user_name, profile_id, statement_id, request_id, cursor_id, record_source_id,
 		                    open_counter, open_min_elapsed_time, open_max_elapsed_time, open_total_elapsed_time,
 		                    fetch_counter, fetch_min_elapsed_time, fetch_max_elapsed_time, fetch_total_elapsed_time)
-		                values (:profile_id, :statement_id, :request_id, :cursor_id, :record_source_id,
+		                values (default, :profile_id, :statement_id, :request_id, :cursor_id, :record_source_id,
 		                        :open_counter, :open_min_elapsed_time, :open_max_elapsed_time, :open_total_elapsed_time,
 		                        :fetch_counter, :fetch_min_elapsed_time, :fetch_max_elapsed_time, :fetch_total_elapsed_time)
 		        when matched then
@@ -540,7 +688,7 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 		                fetch_max_elapsed_time = maxvalue(fetch_max_elapsed_time, :fetch_max_elapsed_time),
 		                fetch_total_elapsed_time = fetch_total_elapsed_time + :fetch_total_elapsed_time;
 		end
-	)""";
+	)""");
 
 	FB_MESSAGE(RecSrcStatMessage, ThrowStatusExceptionWrapper,
 		(FB_BIGINT, profileId)
@@ -559,7 +707,7 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 	) recSrcStatMessage(status, MasterInterfacePtr());
 	recSrcStatMessage.clear();
 
-	constexpr auto psqlStatSql = R"""(
+	static constexpr auto psqlStatSql = deindentStr(R"""(
 		execute block (
 		    profile_id type of column plg$profiler.plg$prof_psql_stats.profile_id = ?,
 		    statement_id type of column plg$profiler.plg$prof_psql_stats.statement_id = ?,
@@ -581,9 +729,9 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 		            line_num = :line_num and
 		            column_num = :column_num
 		        when not matched then
-		            insert (profile_id, statement_id, request_id, line_num, column_num,
+		            insert (user_name, profile_id, statement_id, request_id, line_num, column_num,
 		                    counter, min_elapsed_time, max_elapsed_time, total_elapsed_time)
-		                values (:profile_id, :statement_id, :request_id, :line_num, :column_num,
+		                values (default, :profile_id, :statement_id, :request_id, :line_num, :column_num,
 		                        :counter, :min_elapsed_time, :max_elapsed_time, :total_elapsed_time)
 		        when matched then
 		            update set
@@ -592,7 +740,7 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 		                max_elapsed_time = maxvalue(max_elapsed_time, :max_elapsed_time),
 		                total_elapsed_time = total_elapsed_time + :total_elapsed_time;
 		end
-	)""";
+	)""");
 
 	FB_MESSAGE(PsqlStatMessage, ThrowStatusExceptionWrapper,
 		(FB_BIGINT, profileId)
@@ -609,19 +757,21 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 
 	auto transaction = makeNoIncRef(userAttachment->startTransaction(status, 0, nullptr));
 
-	auto sessionStmt = makeNoIncRef(userAttachment->prepare(status, transaction, 0, sessionSql, SQL_DIALECT_CURRENT, 0));
+	auto sessionStmt = makeNoIncRef(userAttachment->prepare(status, transaction, 0, sessionSql.c_str(),
+		SQL_DIALECT_CURRENT, 0));
 	auto statementStmt = makeNoIncRef(userAttachment->prepare(
-		status, transaction, 0, statementSql, SQL_DIALECT_CURRENT, 0));
+		status, transaction, 0, statementSql.c_str(), SQL_DIALECT_CURRENT, 0));
 	auto cursorStmt = makeNoIncRef(userAttachment->prepare(
-		status, transaction, 0, cursorSql, SQL_DIALECT_CURRENT, 0));
+		status, transaction, 0, cursorSql.c_str(), SQL_DIALECT_CURRENT, 0));
 	auto recSrcStmt = makeNoIncRef(userAttachment->prepare(
-		status, transaction, 0, recSrcSql, SQL_DIALECT_CURRENT, 0));
-	auto requestBatch = makeNoIncRef(userAttachment->createBatch(status, transaction, 0, requestSql, SQL_DIALECT_CURRENT,
-		requestMessage.getMetadata(), 0, nullptr));
+		status, transaction, 0, recSrcSql.c_str(), SQL_DIALECT_CURRENT, 0));
+	auto requestBatch = makeNoIncRef(userAttachment->createBatch(status, transaction, 0, requestSql.c_str(),
+		SQL_DIALECT_CURRENT, requestMessage.getMetadata(), 0, nullptr));
 	auto recSrcStatBatch = makeNoIncRef(userAttachment->createBatch(
-		status, transaction, 0, recSrcStatSql, SQL_DIALECT_CURRENT, recSrcStatMessage.getMetadata(), 0, nullptr));
+		status, transaction, 0, recSrcStatSql.c_str(), SQL_DIALECT_CURRENT, recSrcStatMessage.getMetadata(), 0,
+		nullptr));
 	auto psqlStatBatch = makeNoIncRef(userAttachment->createBatch(
-		status, transaction, 0, psqlStatSql, SQL_DIALECT_CURRENT, psqlStatMessage.getMetadata(), 0, nullptr));
+		status, transaction, 0, psqlStatSql.c_str(), SQL_DIALECT_CURRENT, psqlStatMessage.getMetadata(), 0, nullptr));
 
 	unsigned requestBatchSize = 0;
 	unsigned recSrcStatBatchSize = 0;
@@ -671,6 +821,9 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 			sessionMessage->finishTimestampNull = !session->finishTimestamp.has_value();
 			if (session->finishTimestamp.has_value())
 				sessionMessage->finishTimestamp = session->finishTimestamp.value();
+
+			sessionMessage->samplingIntervalNull = !session->samplingInterval.has_value();
+			sessionMessage->samplingInterval = (ISC_LONG) session->samplingInterval.value_or(0);
 
 			sessionStmt->execute(status, transaction, sessionMessage.getMetadata(),
 				sessionMessage.getData(), nullptr, nullptr);
@@ -877,54 +1030,66 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 
 					addBatch(requestBatch, requestBatchSize, requestMessage);
 
-					if (profileRequest.finishTimestamp.has_value())
+					// Aggregated requests are kept, as their row is rewritten with the accumulated time
+					// and the start timestamp of the first execution.
+					if (session->detailedRequests && profileRequest.finishTimestamp.has_value())
 						finishedRequests.add(requestIt->first);
 
 					profileRequest.dirty = false;
 				}
 
-				for (const auto& [cursorRecSource, stats] : profileRequest.recordSourcesStats)
+				for (unsigned cursorId = 0; cursorId < profileRequest.recordSourcesStats.size(); ++cursorId)
 				{
-					recSrcStatMessage->profileIdNull = FB_FALSE;
-					recSrcStatMessage->profileId = session->getId();
+					const auto& cursorStats = profileRequest.recordSourcesStats[cursorId].bySequence;
 
-					recSrcStatMessage->statementIdNull = FB_FALSE;
-					recSrcStatMessage->statementId = profileRequest.statementId;
+					for (unsigned recSourceId = 0; recSourceId < cursorStats.size(); ++recSourceId)
+					{
+						const auto& stats = cursorStats[recSourceId];
 
-					recSrcStatMessage->requestIdNull = FB_FALSE;
-					recSrcStatMessage->requestId = profileRequestId;
+						if (stats.openStats.isEmpty() && stats.fetchStats.isEmpty())
+							continue;
 
-					recSrcStatMessage->cursorIdNull = FB_FALSE;
-					recSrcStatMessage->cursorId = cursorRecSource.first;
+						recSrcStatMessage->profileIdNull = FB_FALSE;
+						recSrcStatMessage->profileId = session->getId();
 
-					recSrcStatMessage->recordSourceIdNull = FB_FALSE;
-					recSrcStatMessage->recordSourceId = cursorRecSource.second;
+						recSrcStatMessage->statementIdNull = FB_FALSE;
+						recSrcStatMessage->statementId = profileRequest.statementId;
 
-					recSrcStatMessage->openCounterNull = FB_FALSE;
-					recSrcStatMessage->openCounter = stats.openStats.counter;
+						recSrcStatMessage->requestIdNull = FB_FALSE;
+						recSrcStatMessage->requestId = profileRequestId;
 
-					recSrcStatMessage->openMinElapsedTimeNull = FB_FALSE;
-					recSrcStatMessage->openMinElapsedTime = ticksToNanoseconds(stats.openStats.minElapsedTicks);
+						recSrcStatMessage->cursorIdNull = FB_FALSE;
+						recSrcStatMessage->cursorId = cursorId;
 
-					recSrcStatMessage->openMaxElapsedTimeNull = FB_FALSE;
-					recSrcStatMessage->openMaxElapsedTime = ticksToNanoseconds(stats.openStats.maxElapsedTicks);
+						recSrcStatMessage->recordSourceIdNull = FB_FALSE;
+						recSrcStatMessage->recordSourceId = recSourceId;
 
-					recSrcStatMessage->openTotalElapsedTimeNull = FB_FALSE;
-					recSrcStatMessage->openTotalElapsedTime = ticksToNanoseconds(stats.openStats.totalElapsedTicks);
+						recSrcStatMessage->openCounterNull = FB_FALSE;
+						recSrcStatMessage->openCounter = stats.openStats.counter;
 
-					recSrcStatMessage->fetchCounterNull = FB_FALSE;
-					recSrcStatMessage->fetchCounter = stats.fetchStats.counter;
+						recSrcStatMessage->openMinElapsedTimeNull = stats.openStats.sampled;
+						recSrcStatMessage->openMinElapsedTime = ticksToNanoseconds(stats.openStats.minElapsedTicks);
 
-					recSrcStatMessage->fetchMinElapsedTimeNull = FB_FALSE;
-					recSrcStatMessage->fetchMinElapsedTime = ticksToNanoseconds(stats.fetchStats.minElapsedTicks);
+						recSrcStatMessage->openMaxElapsedTimeNull = stats.openStats.sampled;
+						recSrcStatMessage->openMaxElapsedTime = ticksToNanoseconds(stats.openStats.maxElapsedTicks);
 
-					recSrcStatMessage->fetchMaxElapsedTimeNull = FB_FALSE;
-					recSrcStatMessage->fetchMaxElapsedTime = ticksToNanoseconds(stats.fetchStats.maxElapsedTicks);
+						recSrcStatMessage->openTotalElapsedTimeNull = FB_FALSE;
+						recSrcStatMessage->openTotalElapsedTime = ticksToNanoseconds(stats.openStats.totalElapsedTicks);
 
-					recSrcStatMessage->fetchTotalElapsedTimeNull = FB_FALSE;
-					recSrcStatMessage->fetchTotalElapsedTime = ticksToNanoseconds(stats.fetchStats.totalElapsedTicks);
+						recSrcStatMessage->fetchCounterNull = FB_FALSE;
+						recSrcStatMessage->fetchCounter = stats.fetchStats.counter;
 
-					addBatch(recSrcStatBatch, recSrcStatBatchSize, recSrcStatMessage);
+						recSrcStatMessage->fetchMinElapsedTimeNull = stats.fetchStats.sampled;
+						recSrcStatMessage->fetchMinElapsedTime = ticksToNanoseconds(stats.fetchStats.minElapsedTicks);
+
+						recSrcStatMessage->fetchMaxElapsedTimeNull = stats.fetchStats.sampled;
+						recSrcStatMessage->fetchMaxElapsedTime = ticksToNanoseconds(stats.fetchStats.maxElapsedTicks);
+
+						recSrcStatMessage->fetchTotalElapsedTimeNull = FB_FALSE;
+						recSrcStatMessage->fetchTotalElapsedTime = ticksToNanoseconds(stats.fetchStats.totalElapsedTicks);
+
+						addBatch(recSrcStatBatch, recSrcStatBatchSize, recSrcStatMessage);
+					}
 				}
 
 				profileRequest.recordSourcesStats.clear();
@@ -951,10 +1116,10 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 					psqlStatMessage->counterNull = FB_FALSE;
 					psqlStatMessage->counter = statsIt.second.counter;
 
-					psqlStatMessage->minElapsedTimeNull = FB_FALSE;
+					psqlStatMessage->minElapsedTimeNull = statsIt.second.sampled;
 					psqlStatMessage->minElapsedTime = ticksToNanoseconds(statsIt.second.minElapsedTicks);
 
-					psqlStatMessage->maxElapsedTimeNull = FB_FALSE;
+					psqlStatMessage->maxElapsedTimeNull = statsIt.second.sampled;
 					psqlStatMessage->maxElapsedTime = ticksToNanoseconds(statsIt.second.maxElapsedTicks);
 
 					psqlStatMessage->totalElapsedTimeNull = FB_FALSE;
@@ -975,6 +1140,8 @@ void ProfilerPlugin::flush(ThrowStatusExceptionWrapper* status)
 
 			for (const auto requestId : finishedRequests)
 				session->requests.remove(requestId);
+
+			session->resetRequestCache();
 
 			++sessionIdx;
 		}
@@ -1002,211 +1169,7 @@ void ProfilerPlugin::createInitialMetadata(ThrowStatusExceptionWrapper* status, 
 
 		"create sequence plg$profiler.plg$prof_profile_id",
 
-		"grant usage on sequence plg$profiler.plg$prof_profile_id to plg$profiler",
-
-		R"""(
-		create table plg$profiler.plg$prof_sessions (
-		    profile_id bigint not null
-		        constraint plg$prof_sessions_pk
-		            primary key
-		            using index plg$prof_sessions_profile,
-		    attachment_id bigint not null,
-		    user_name char(63) character set utf8 not null,
-		    description varchar(255) character set utf8,
-		    start_timestamp timestamp with time zone not null,
-		    finish_timestamp timestamp with time zone
-		))""",
-
-		"grant select, update, insert, delete on table plg$profiler.plg$prof_sessions to plg$profiler",
-
-		R"""(
-		create table plg$profiler.plg$prof_statements (
-		    profile_id bigint not null
-		        constraint plg$prof_statements_session_fk
-		            references plg$profiler.plg$prof_sessions
-		            on delete cascade
-		            using index plg$prof_statements_profile,
-		    statement_id bigint not null,
-		    parent_statement_id bigint,
-		    statement_type varchar(20) character set utf8 not null,
-		    schema_name char(63) character set utf8,
-		    package_name char(63) character set utf8,
-		    routine_name char(63) character set utf8,
-		    sql_text blob sub_type text character set utf8,
-		    constraint plg$prof_statements_pk
-		        primary key (profile_id, statement_id)
-		        using index plg$prof_statements_profile_statement,
-		    constraint plg$prof_statements_parent_statement_fk
-		        foreign key (profile_id, parent_statement_id)
-		        references plg$profiler.plg$prof_statements (profile_id, statement_id)
-		        on delete cascade
-		        using index plg$prof_statements_parent_statement
-		))""",
-
-		"grant select, update, insert, delete on table plg$profiler.plg$prof_statements to plg$profiler",
-
-		R"""(
-		create table plg$profiler.plg$prof_cursors (
-		    profile_id bigint not null
-		        constraint plg$prof_cursors_session_fk
-		            references plg$profiler.plg$prof_sessions
-		            on delete cascade
-		            using index plg$prof_cursors_profile,
-		    statement_id bigint not null,
-		    cursor_id integer not null,
-		    name char(63) character set utf8,
-		    line_num integer,
-		    column_num integer,
-		    constraint plg$prof_cursors_pk
-		        primary key (profile_id, statement_id, cursor_id)
-		        using index plg$prof_cursors_profile_statement_cursor,
-		    constraint plg$prof_cursors_statement_fk
-		        foreign key (profile_id, statement_id) references plg$profiler.plg$prof_statements
-		        on delete cascade
-		        using index plg$prof_cursors_profile_statement
-		))""",
-
-		"grant select, update, insert, delete on table plg$profiler.plg$prof_cursors to plg$profiler",
-
-		R"""(
-		create table plg$profiler.plg$prof_record_sources (
-		    profile_id bigint not null
-		        constraint plg$prof_record_sources_session_fk
-		            references plg$profiler.plg$prof_sessions
-		            on delete cascade
-		            using index plg$prof_record_sources_profile,
-		    statement_id bigint not null,
-		    cursor_id integer not null,
-		    record_source_id integer not null,
-		    parent_record_source_id integer,
-		    level integer not null,
-		    access_path blob sub_type text character set utf8 not null,
-		    constraint plg$prof_record_sources_pk
-		        primary key (profile_id, statement_id, cursor_id, record_source_id)
-		        using index plg$prof_record_sources_profile_statement_cursor_recsource,
-		    constraint plg$prof_record_sources_statement_fk
-		        foreign key (profile_id, statement_id) references plg$profiler.plg$prof_statements
-		        on delete cascade
-		        using index plg$prof_record_sources_profile_statement,
-		    constraint plg$prof_record_sources_cursor_fk
-		        foreign key (profile_id, statement_id, cursor_id) references plg$profiler.plg$prof_cursors
-		        on delete cascade
-		        using index plg$prof_record_sources_profile_statement_cursor,
-		    constraint plg$prof_record_sources_parent_record_source_fk
-		        foreign key (profile_id, statement_id, cursor_id, parent_record_source_id)
-		        references plg$profiler.plg$prof_record_sources (profile_id, statement_id, cursor_id, record_source_id)
-		        on delete cascade
-		        using index plg$prof_record_sources_profile_statement_cursor_parent_rec_src
-		))""",
-
-		"grant select, update, insert, delete on table plg$profiler.plg$prof_record_sources to plg$profiler",
-
-		R"""(
-		create table plg$profiler.plg$prof_requests (
-		    profile_id bigint not null
-		        constraint plg$prof_requests_session_fk
-		            references plg$profiler.plg$prof_sessions
-		            on delete cascade
-		            using index plg$prof_requests_profile,
-		    statement_id bigint not null,
-		    request_id bigint not null,
-		    caller_statement_id bigint,
-		    caller_request_id bigint,
-		    start_timestamp timestamp with time zone not null,
-		    finish_timestamp timestamp with time zone,
-		    total_elapsed_time bigint,
-		    constraint plg$prof_requests_pk
-		        primary key (profile_id, statement_id, request_id)
-		        using index plg$prof_requests_profile_request_statement,
-		    constraint plg$prof_requests_statement_fk
-		        foreign key (profile_id, statement_id) references plg$profiler.plg$prof_statements
-		        on delete cascade
-		        using index plg$prof_requests_profile_statement,
-		    constraint plg$prof_requests_caller_statement_fk
-		        foreign key (profile_id, caller_statement_id) references plg$profiler.plg$prof_statements
-		        on delete cascade
-		        using index plg$prof_requests_profile_caller_statement,
-		    constraint plg$prof_requests_caller_request_fk
-		        foreign key (profile_id, caller_statement_id, caller_request_id)
-		        references plg$profiler.plg$prof_requests (profile_id, statement_id, request_id)
-		        on delete cascade
-		        using index plg$prof_requests_profile_caller_statement_caller_request
-		))""",
-
-		"grant select, update, insert, delete on table plg$profiler.plg$prof_requests to plg$profiler",
-
-		R"""(
-		create table plg$profiler.plg$prof_psql_stats (
-		    profile_id bigint not null
-		        constraint plg$prof_psql_stats_session_fk
-		            references plg$profiler.plg$prof_sessions
-		            on delete cascade
-		            using index plg$prof_psql_stats_profile,
-		    statement_id bigint not null,
-		    request_id bigint not null,
-		    line_num integer not null,
-		    column_num integer not null,
-		    counter bigint not null,
-		    min_elapsed_time bigint not null,
-		    max_elapsed_time bigint not null,
-		    total_elapsed_time bigint not null,
-		    constraint plg$prof_psql_stats_pk
-		        primary key (profile_id, statement_id, request_id, line_num, column_num)
-		        using index plg$prof_psql_stats_profile_statement_request_line_column,
-		    constraint plg$prof_psql_stats_request_fk
-		        foreign key (profile_id, statement_id, request_id) references plg$profiler.plg$prof_requests
-		        on delete cascade
-		        using index plg$prof_psql_stats_profile_request,
-		    constraint plg$prof_psql_stats_statement_fk
-		        foreign key (profile_id, statement_id) references plg$profiler.plg$prof_statements
-		        on delete cascade
-		        using index plg$prof_psql_stats_profile_statement
-		))""",
-
-		"grant select, update, insert, delete on table plg$profiler.plg$prof_psql_stats to plg$profiler",
-
-		R"""(
-		create table plg$profiler.plg$prof_record_source_stats (
-		    profile_id bigint not null
-		        constraint plg$prof_record_source_stats_session_fk
-		            references plg$profiler.plg$prof_sessions
-		            on delete cascade
-		            using index plg$prof_record_source_stats_profile_id,
-		    statement_id bigint not null,
-		    request_id bigint not null,
-		    cursor_id integer not null,
-		    record_source_id integer not null,
-		    open_counter bigint not null,
-		    open_min_elapsed_time bigint not null,
-		    open_max_elapsed_time bigint not null,
-		    open_total_elapsed_time bigint not null,
-		    fetch_counter bigint not null,
-		    fetch_min_elapsed_time bigint not null,
-		    fetch_max_elapsed_time bigint not null,
-		    fetch_total_elapsed_time bigint not null,
-		    constraint plg$prof_record_source_stats_pk
-		        primary key (profile_id, statement_id, request_id, cursor_id, record_source_id)
-		        using index plg$prof_record_source_stats_profile_stat_req_cur_recsource,
-		    constraint plg$prof_record_source_stats_request_fk
-		        foreign key (profile_id, statement_id, request_id) references plg$profiler.plg$prof_requests
-		        on delete cascade
-		        using index plg$prof_record_source_stats_profile_request,
-		    constraint plg$prof_record_source_stats_statement_fk
-		        foreign key (profile_id, statement_id) references plg$profiler.plg$prof_statements
-		        on delete cascade
-		        using index plg$prof_record_source_stats_profile_statement,
-		    constraint plg$prof_record_source_stats_cursor_fk
-		        foreign key (profile_id, statement_id, cursor_id) references plg$profiler.plg$prof_cursors
-		        on delete cascade
-		        using index plg$prof_record_source_stats_statement_cursor,
-		    constraint plg$prof_record_source_stats_record_source_fk
-		        foreign key (profile_id, statement_id, cursor_id, record_source_id)
-		        references plg$profiler.plg$prof_record_sources
-		        on delete cascade
-		        using index plg$prof_record_source_stats_statement_cursor_record_source
-		))""",
-
-		"grant select, update, insert, delete on table plg$profiler.plg$prof_record_source_stats to plg$profiler"
+		"grant usage on sequence plg$profiler.plg$prof_profile_id to plg$profiler"
 	};
 
 	for (const auto createSql : createSqlStaments)
@@ -1215,17 +1178,492 @@ void ProfilerPlugin::createInitialMetadata(ThrowStatusExceptionWrapper* status, 
 			nullptr, nullptr, nullptr, nullptr);
 	}
 
-	recreateViews(status, attachment, transaction);
+	createMetadataTables(status, attachment, transaction);
+	recreateSnapshotViews(status, attachment, transaction);
+	recreateAggregateViews(status, attachment, transaction);
 
 	transaction->commit(status);
 	transaction.clear();
 }
 
-void ProfilerPlugin::recreateViews(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+// Brings the secure metadata (created by createInitialMetadata or upgradeMetadata of older versions)
+// to the current version. Each step is applied only when the database doesn't have it yet.
+void ProfilerPlugin::migrateMetadata(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+	RefPtr<ITransaction> transaction, bool minMaxNotNull, bool samplingIntervalMissing)
+{
+	const auto execute = [&](const char* sql)
+	{
+		attachment->execute(status, transaction, 0, sql, SQL_DIALECT_CURRENT, nullptr, nullptr, nullptr, nullptr);
+	};
+
+	// Min/max times are unknown when timings are sampled, so they are stored as NULL.
+	if (minMaxNotNull)
+	{
+		execute("alter table plg$profiler.plg$prof_psql_stats_data alter column min_elapsed_time drop not null");
+		execute("alter table plg$profiler.plg$prof_psql_stats_data alter column max_elapsed_time drop not null");
+		execute("alter table plg$profiler.plg$prof_record_source_stats_data "
+			"alter column open_min_elapsed_time drop not null");
+		execute("alter table plg$profiler.plg$prof_record_source_stats_data "
+			"alter column open_max_elapsed_time drop not null");
+		execute("alter table plg$profiler.plg$prof_record_source_stats_data "
+			"alter column fetch_min_elapsed_time drop not null");
+		execute("alter table plg$profiler.plg$prof_record_source_stats_data "
+			"alter column fetch_max_elapsed_time drop not null");
+	}
+
+	// Sampling interval of the session, NULL for sessions recorded before this column existed.
+	if (samplingIntervalMissing)
+	{
+		execute("alter table plg$profiler.plg$prof_sessions_data add sampling_interval integer");
+
+		// No other view depends on it, so it can be recreated alone.
+		recreateSnapshotView(status, attachment, transaction,
+			"plg$prof_sessions", SESSIONS_VIEW_COLUMNS, "plg$prof_sessions_data");
+	}
+
+	transaction->commit(status);
+	transaction.clear();
+}
+
+void ProfilerPlugin::upgradeMetadata(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
 	RefPtr<ITransaction> transaction)
 {
-	constexpr const char* sqlStaments[] = {
-		R"""(
+	createMetadataTables(status, attachment, transaction);
+
+	static constexpr auto copySessionsSql = deindentStr(R"""(
+		insert into plg$profiler.plg$prof_sessions_data
+		    (profile_id, attachment_id, user_name, description, start_timestamp, finish_timestamp)
+		    select profile_id, attachment_id, user_name, description, start_timestamp, finish_timestamp
+		        from plg$profiler.plg$prof_sessions
+		)""");
+
+	static constexpr auto copyStatementsSql = deindentStr(R"""(
+		insert into plg$profiler.plg$prof_statements_data
+		    (user_name, profile_id, statement_id, parent_statement_id, statement_type, schema_name, package_name,
+		     routine_name, sql_text)
+		    select ses.user_name, sta.profile_id, sta.statement_id, sta.parent_statement_id, sta.statement_type,
+		           sta.schema_name, sta.package_name, sta.routine_name, sta.sql_text
+		        from plg$profiler.plg$prof_statements sta
+		        join plg$profiler.plg$prof_sessions ses
+		          on ses.profile_id = sta.profile_id
+		)""");
+
+	static constexpr auto copyCursorsSql = deindentStr(R"""(
+		insert into plg$profiler.plg$prof_cursors_data
+		    (user_name, profile_id, statement_id, cursor_id, name, line_num, column_num)
+		    select ses.user_name, cur.profile_id, cur.statement_id, cur.cursor_id, cur.name, cur.line_num,
+		           cur.column_num
+		        from plg$profiler.plg$prof_cursors cur
+		        join plg$profiler.plg$prof_sessions ses
+		          on ses.profile_id = cur.profile_id
+		)""");
+
+	static constexpr auto copyRecordSourcesSql = deindentStr(R"""(
+		insert into plg$profiler.plg$prof_record_sources_data
+		    (user_name, profile_id, statement_id, cursor_id, record_source_id, parent_record_source_id, level,
+		     access_path)
+		    select ses.user_name, recsrc.profile_id, recsrc.statement_id, recsrc.cursor_id, recsrc.record_source_id,
+		           recsrc.parent_record_source_id, recsrc.level, recsrc.access_path
+		        from plg$profiler.plg$prof_record_sources recsrc
+		        join plg$profiler.plg$prof_sessions ses
+		          on ses.profile_id = recsrc.profile_id
+		)""");
+
+	static constexpr auto copyRequestsSql = deindentStr(R"""(
+		insert into plg$profiler.plg$prof_requests_data
+		    (user_name, profile_id, statement_id, request_id, caller_statement_id, caller_request_id,
+		     start_timestamp, finish_timestamp, total_elapsed_time)
+		    select ses.user_name, req.profile_id, req.statement_id, req.request_id, req.caller_statement_id,
+		           req.caller_request_id, req.start_timestamp, req.finish_timestamp, req.total_elapsed_time
+		        from plg$profiler.plg$prof_requests req
+		        join plg$profiler.plg$prof_sessions ses
+		          on ses.profile_id = req.profile_id
+		)""");
+
+	static constexpr auto copyPsqlStatsSql = deindentStr(R"""(
+		insert into plg$profiler.plg$prof_psql_stats_data
+		    (user_name, profile_id, statement_id, request_id, line_num, column_num, counter, min_elapsed_time,
+		     max_elapsed_time, total_elapsed_time)
+		    select ses.user_name, pstat.profile_id, pstat.statement_id, pstat.request_id, pstat.line_num,
+		           pstat.column_num, pstat.counter, pstat.min_elapsed_time, pstat.max_elapsed_time,
+		           pstat.total_elapsed_time
+		        from plg$profiler.plg$prof_psql_stats pstat
+		        join plg$profiler.plg$prof_sessions ses
+		          on ses.profile_id = pstat.profile_id
+		)""");
+
+	static constexpr auto copyRecordSourceStatsSql = deindentStr(R"""(
+		insert into plg$profiler.plg$prof_record_source_stats_data
+		    (user_name, profile_id, statement_id, request_id, cursor_id, record_source_id, open_counter,
+		     open_min_elapsed_time, open_max_elapsed_time, open_total_elapsed_time, fetch_counter,
+		     fetch_min_elapsed_time, fetch_max_elapsed_time, fetch_total_elapsed_time)
+		    select ses.user_name, rstat.profile_id, rstat.statement_id, rstat.request_id, rstat.cursor_id,
+		           rstat.record_source_id, rstat.open_counter, rstat.open_min_elapsed_time,
+		           rstat.open_max_elapsed_time, rstat.open_total_elapsed_time, rstat.fetch_counter,
+		           rstat.fetch_min_elapsed_time, rstat.fetch_max_elapsed_time, rstat.fetch_total_elapsed_time
+		        from plg$profiler.plg$prof_record_source_stats rstat
+		        join plg$profiler.plg$prof_sessions ses
+		          on ses.profile_id = rstat.profile_id
+		)""");
+
+	attachment->execute(status, transaction, 0, copySessionsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, copyStatementsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, copyCursorsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, copyRecordSourcesSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, copyRequestsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, copyPsqlStatsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, copyRecordSourceStatsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+
+	constexpr const char* dropSqlStatements[] = {
+		"drop view plg$profiler.plg$prof_record_source_stats_view",
+		"drop view plg$profiler.plg$prof_psql_stats_view",
+		"drop view plg$profiler.plg$prof_statement_stats_view",
+		"drop table plg$profiler.plg$prof_record_source_stats",
+		"drop table plg$profiler.plg$prof_psql_stats",
+		"drop table plg$profiler.plg$prof_requests",
+		"drop table plg$profiler.plg$prof_record_sources",
+		"drop table plg$profiler.plg$prof_cursors",
+		"drop table plg$profiler.plg$prof_statements",
+		"drop table plg$profiler.plg$prof_sessions"
+	};
+
+	for (const auto dropSql : dropSqlStatements)
+	{
+		attachment->execute(status, transaction, 0, dropSql, SQL_DIALECT_CURRENT,
+			nullptr, nullptr, nullptr, nullptr);
+	}
+
+	recreateSnapshotViews(status, attachment, transaction);
+	recreateAggregateViews(status, attachment, transaction);
+
+	transaction->commit(status);
+	transaction.clear();
+}
+
+void ProfilerPlugin::createMetadataTables(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+	RefPtr<ITransaction> transaction)
+{
+	static constexpr auto createSessionsSql = deindentStr(R"""(
+		create table plg$profiler.plg$prof_sessions_data (
+		    profile_id bigint not null
+		        constraint plg$prof_sessions_data_pk
+		            primary key
+		            using index plg$prof_sessions_data_profile,
+		    attachment_id bigint not null,
+		    user_name char(63) character set utf8 default current_user not null,
+		    description varchar(255) character set utf8,
+		    start_timestamp timestamp with time zone not null,
+		    finish_timestamp timestamp with time zone,
+		    sampling_interval integer,
+		    constraint plg$prof_sessions_data_profile_user_uk
+		        unique (profile_id, user_name)
+		        using index plg$prof_sessions_data_profile_user
+		))""");
+
+	static constexpr auto createStatementsSql = deindentStr(R"""(
+		create table plg$profiler.plg$prof_statements_data (
+		    user_name char(63) character set utf8 default current_user not null,
+		    profile_id bigint not null,
+		    statement_id bigint not null,
+		    parent_statement_id bigint,
+		    statement_type varchar(20) character set utf8 not null,
+		    schema_name char(63) character set utf8,
+		    package_name char(63) character set utf8,
+		    routine_name char(63) character set utf8,
+		    sql_text blob sub_type text character set utf8,
+		    constraint plg$prof_statements_data_pk
+		        primary key (profile_id, statement_id)
+		        using index plg$prof_statements_data_profile_statement,
+		    constraint plg$prof_statements_data_profile_user_statement_uk
+		        unique (profile_id, user_name, statement_id)
+		        using index plg$prof_statements_data_profile_user_statement,
+		    constraint plg$prof_statements_data_session_fk
+		        foreign key (profile_id, user_name)
+		        references plg$profiler.plg$prof_sessions_data (profile_id, user_name)
+		        on delete cascade
+		        using index plg$prof_statements_data_profile_user,
+		    constraint plg$prof_statements_data_parent_fk
+		        foreign key (profile_id, user_name, parent_statement_id)
+		        references plg$profiler.plg$prof_statements_data (profile_id, user_name, statement_id)
+		        on delete cascade
+		        using index plg$prof_statements_data_parent_statement
+		))""");
+
+	static constexpr auto createCursorsSql = deindentStr(R"""(
+		create table plg$profiler.plg$prof_cursors_data (
+		    user_name char(63) character set utf8 default current_user not null,
+		    profile_id bigint not null,
+		    statement_id bigint not null,
+		    cursor_id integer not null,
+		    name char(63) character set utf8,
+		    line_num integer,
+		    column_num integer,
+		    constraint plg$prof_cursors_data_pk
+		        primary key (profile_id, statement_id, cursor_id)
+		        using index plg$prof_cursors_data_profile_statement_cursor,
+		    constraint plg$prof_cursors_data_profile_user_statement_cursor_uk
+		        unique (profile_id, user_name, statement_id, cursor_id)
+		        using index plg$prof_cursors_data_profile_user_statement_cursor,
+		    constraint plg$prof_cursors_data_session_fk
+		        foreign key (profile_id, user_name)
+		        references plg$profiler.plg$prof_sessions_data (profile_id, user_name)
+		        on delete cascade
+		        using index plg$prof_cursors_data_profile_user,
+		    constraint plg$prof_cursors_data_statement_fk
+		        foreign key (profile_id, user_name, statement_id)
+		        references plg$profiler.plg$prof_statements_data (profile_id, user_name, statement_id)
+		        on delete cascade
+		        using index plg$prof_cursors_data_profile_user_statement
+		))""");
+
+	static constexpr auto createRecordSourcesSql = deindentStr(R"""(
+		create table plg$profiler.plg$prof_record_sources_data (
+		    user_name char(63) character set utf8 default current_user not null,
+		    profile_id bigint not null,
+		    statement_id bigint not null,
+		    cursor_id integer not null,
+		    record_source_id integer not null,
+		    parent_record_source_id integer,
+		    level integer not null,
+		    access_path blob sub_type text character set utf8 not null,
+		    constraint plg$prof_record_sources_data_pk
+		        primary key (profile_id, statement_id, cursor_id, record_source_id)
+		        using index plg$prof_recsrc_data_prof_stmt_cur_recsrc,
+		    constraint plg$prof_record_sources_data_prof_user_stmt_cur_recsrc_uk
+		        unique (profile_id, user_name, statement_id, cursor_id, record_source_id)
+		        using index plg$prof_recsrc_data_prof_user_stmt_cur_recsrc,
+		    constraint plg$prof_record_sources_data_session_fk
+		        foreign key (profile_id, user_name)
+		        references plg$profiler.plg$prof_sessions_data (profile_id, user_name)
+		        on delete cascade
+		        using index plg$prof_recsrc_data_profile_user,
+		    constraint plg$prof_record_sources_data_statement_fk
+		        foreign key (profile_id, user_name, statement_id)
+		        references plg$profiler.plg$prof_statements_data (profile_id, user_name, statement_id)
+		        on delete cascade
+		        using index plg$prof_recsrc_data_prof_user_stmt,
+		    constraint plg$prof_record_sources_data_cursor_fk
+		        foreign key (profile_id, user_name, statement_id, cursor_id)
+		        references plg$profiler.plg$prof_cursors_data (profile_id, user_name, statement_id, cursor_id)
+		        on delete cascade
+		        using index plg$prof_recsrc_data_prof_user_stmt_cur,
+		    constraint plg$prof_record_sources_data_parent_fk
+		        foreign key (profile_id, user_name, statement_id, cursor_id, parent_record_source_id)
+		        references plg$profiler.plg$prof_record_sources_data
+		            (profile_id, user_name, statement_id, cursor_id, record_source_id)
+		        on delete cascade
+		        using index plg$prof_recsrc_data_parent_recsrc
+		))""");
+
+	static constexpr auto createRequestsSql = deindentStr(R"""(
+		create table plg$profiler.plg$prof_requests_data (
+		    user_name char(63) character set utf8 default current_user not null,
+		    profile_id bigint not null,
+		    statement_id bigint not null,
+		    request_id bigint not null,
+		    caller_statement_id bigint,
+		    caller_request_id bigint,
+		    start_timestamp timestamp with time zone not null,
+		    finish_timestamp timestamp with time zone,
+		    total_elapsed_time bigint,
+		    constraint plg$prof_requests_data_pk
+		        primary key (profile_id, statement_id, request_id)
+		        using index plg$prof_requests_data_profile_statement_request,
+		    constraint plg$prof_requests_data_profile_user_statement_request_uk
+		        unique (profile_id, user_name, statement_id, request_id)
+		        using index plg$prof_requests_data_prof_user_stmt_req,
+		    constraint plg$prof_requests_data_session_fk
+		        foreign key (profile_id, user_name)
+		        references plg$profiler.plg$prof_sessions_data (profile_id, user_name)
+		        on delete cascade
+		        using index plg$prof_requests_data_profile_user,
+		    constraint plg$prof_requests_data_statement_fk
+		        foreign key (profile_id, user_name, statement_id)
+		        references plg$profiler.plg$prof_statements_data (profile_id, user_name, statement_id)
+		        on delete cascade
+		        using index plg$prof_requests_data_prof_user_stmt,
+		    constraint plg$prof_requests_data_caller_statement_fk
+		        foreign key (profile_id, user_name, caller_statement_id)
+		        references plg$profiler.plg$prof_statements_data (profile_id, user_name, statement_id)
+		        on delete cascade
+		        using index plg$prof_requests_data_caller_statement,
+		    constraint plg$prof_requests_data_caller_request_fk
+		        foreign key (profile_id, user_name, caller_statement_id, caller_request_id)
+		        references plg$profiler.plg$prof_requests_data (profile_id, user_name, statement_id, request_id)
+		        on delete cascade
+		        using index plg$prof_requests_data_caller_request
+		))""");
+
+	static constexpr auto createPsqlStatsSql = deindentStr(R"""(
+		create table plg$profiler.plg$prof_psql_stats_data (
+		    user_name char(63) character set utf8 default current_user not null,
+		    profile_id bigint not null,
+		    statement_id bigint not null,
+		    request_id bigint not null,
+		    line_num integer not null,
+		    column_num integer not null,
+		    counter bigint not null,
+		    min_elapsed_time bigint,
+		    max_elapsed_time bigint,
+		    total_elapsed_time bigint not null,
+		    constraint plg$prof_psql_stats_data_pk
+		        primary key (profile_id, statement_id, request_id, line_num, column_num)
+		        using index plg$prof_psql_data_prof_stmt_req_line_col,
+		    constraint plg$prof_psql_stats_data_session_fk
+		        foreign key (profile_id, user_name)
+		        references plg$profiler.plg$prof_sessions_data (profile_id, user_name)
+		        on delete cascade
+		        using index plg$prof_psql_data_profile_user,
+		    constraint plg$prof_psql_stats_data_request_fk
+		        foreign key (profile_id, user_name, statement_id, request_id)
+		        references plg$profiler.plg$prof_requests_data (profile_id, user_name, statement_id, request_id)
+		        on delete cascade
+		        using index plg$prof_psql_data_prof_user_stmt_req,
+		    constraint plg$prof_psql_stats_data_statement_fk
+		        foreign key (profile_id, user_name, statement_id)
+		        references plg$profiler.plg$prof_statements_data (profile_id, user_name, statement_id)
+		        on delete cascade
+		        using index plg$prof_psql_data_prof_user_stmt
+		))""");
+
+	static constexpr auto createRecordSourceStatsSql = deindentStr(R"""(
+		create table plg$profiler.plg$prof_record_source_stats_data (
+		    user_name char(63) character set utf8 default current_user not null,
+		    profile_id bigint not null,
+		    statement_id bigint not null,
+		    request_id bigint not null,
+		    cursor_id integer not null,
+		    record_source_id integer not null,
+		    open_counter bigint not null,
+		    open_min_elapsed_time bigint,
+		    open_max_elapsed_time bigint,
+		    open_total_elapsed_time bigint not null,
+		    fetch_counter bigint not null,
+		    fetch_min_elapsed_time bigint,
+		    fetch_max_elapsed_time bigint,
+		    fetch_total_elapsed_time bigint not null,
+		    constraint plg$prof_record_source_stats_data_pk
+		        primary key (profile_id, statement_id, request_id, cursor_id, record_source_id)
+		        using index plg$prof_rstat_data_prof_stmt_req_cur_recsrc,
+		    constraint plg$prof_record_source_stats_data_session_fk
+		        foreign key (profile_id, user_name)
+		        references plg$profiler.plg$prof_sessions_data (profile_id, user_name)
+		        on delete cascade
+		        using index plg$prof_rstat_data_profile_user,
+		    constraint plg$prof_record_source_stats_data_request_fk
+		        foreign key (profile_id, user_name, statement_id, request_id)
+		        references plg$profiler.plg$prof_requests_data (profile_id, user_name, statement_id, request_id)
+		        on delete cascade
+		        using index plg$prof_rstat_data_prof_user_stmt_req,
+		    constraint plg$prof_record_source_stats_data_statement_fk
+		        foreign key (profile_id, user_name, statement_id)
+		        references plg$profiler.plg$prof_statements_data (profile_id, user_name, statement_id)
+		        on delete cascade
+		        using index plg$prof_rstat_data_prof_user_stmt,
+		    constraint plg$prof_record_source_stats_data_cursor_fk
+		        foreign key (profile_id, user_name, statement_id, cursor_id)
+		        references plg$profiler.plg$prof_cursors_data (profile_id, user_name, statement_id, cursor_id)
+		        on delete cascade
+		        using index plg$prof_rstat_data_prof_user_stmt_cur,
+		    constraint plg$prof_record_source_stats_data_record_source_fk
+		        foreign key (profile_id, user_name, statement_id, cursor_id, record_source_id)
+		        references plg$profiler.plg$prof_record_sources_data
+		            (profile_id, user_name, statement_id, cursor_id, record_source_id)
+		        on delete cascade
+		        using index plg$prof_rstat_data_prof_user_stmt_cur_recsrc
+		))""");
+
+	attachment->execute(status, transaction, 0, createSessionsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, createStatementsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, createCursorsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, createRecordSourcesSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, createRequestsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, createPsqlStatsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, createRecordSourceStatsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+}
+
+void ProfilerPlugin::recreateSnapshotViews(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+	RefPtr<ITransaction> transaction)
+{
+	const auto addView = [&](const char* viewName, const char* selectList, const char* tableName)
+	{
+		recreateSnapshotView(status, attachment, transaction, viewName, selectList, tableName);
+	};
+
+	addView("plg$prof_sessions", SESSIONS_VIEW_COLUMNS, "plg$prof_sessions_data");
+
+	addView("plg$prof_statements",
+		"user_name, profile_id, statement_id, parent_statement_id, statement_type, schema_name, package_name, "
+		"routine_name, sql_text",
+		"plg$prof_statements_data");
+
+	addView("plg$prof_cursors",
+		"user_name, profile_id, statement_id, cursor_id, name, line_num, column_num",
+		"plg$prof_cursors_data");
+
+	addView("plg$prof_record_sources",
+		"user_name, profile_id, statement_id, cursor_id, record_source_id, parent_record_source_id, level, access_path",
+		"plg$prof_record_sources_data");
+
+	addView("plg$prof_requests",
+		"user_name, profile_id, statement_id, request_id, caller_statement_id, caller_request_id, start_timestamp, "
+		"finish_timestamp, total_elapsed_time",
+		"plg$prof_requests_data");
+
+	addView("plg$prof_psql_stats",
+		"user_name, profile_id, statement_id, request_id, line_num, column_num, counter, min_elapsed_time, "
+		"max_elapsed_time, total_elapsed_time",
+		"plg$prof_psql_stats_data");
+
+	addView("plg$prof_record_source_stats",
+		"user_name, profile_id, statement_id, request_id, cursor_id, record_source_id, open_counter, "
+		"open_min_elapsed_time, open_max_elapsed_time, open_total_elapsed_time, fetch_counter, "
+		"fetch_min_elapsed_time, fetch_max_elapsed_time, fetch_total_elapsed_time",
+		"plg$prof_record_source_stats_data");
+}
+
+void ProfilerPlugin::recreateSnapshotView(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+	RefPtr<ITransaction> transaction, const char* viewName, const char* selectList, const char* tableName)
+{
+	constexpr auto visibilityPredicate =
+		"user_name = current_user or rdb$system_privilege(profile_any_attachment)";
+
+	string statementsSql;
+
+	statementsSql.printf(
+		"recreate view plg$profiler.%s as "
+		"select %s from plg$profiler.%s where %s with check option",
+		viewName, selectList, tableName, visibilityPredicate);
+
+	attachment->execute(status, transaction, 0, statementsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+
+	statementsSql.printf(
+		"grant select, update, insert, delete on table plg$profiler.%s to plg$profiler",
+		viewName);
+
+	attachment->execute(status, transaction, 0, statementsSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+}
+
+void ProfilerPlugin::recreateAggregateViews(ThrowStatusExceptionWrapper* status, RefPtr<IAttachment> attachment,
+	RefPtr<ITransaction> transaction)
+{
+	static constexpr auto createStatementStatsViewSql = deindentStr(R"""(
 		recreate view plg$profiler.plg$prof_statement_stats_view
 		as
 		select req.profile_id,
@@ -1264,11 +1702,9 @@ void ProfilerPlugin::recreateViews(ThrowStatusExceptionWrapper* status, RefPtr<I
 		           sta_parent.statement_type,
 		           sta_parent.routine_name
 		  order by sum(req.total_elapsed_time) desc
-		)""",
+		)""");
 
-		"grant select on table plg$profiler.plg$prof_statement_stats_view to plg$profiler",
-
-		R"""(
+	static constexpr auto createPsqlStatsViewSql = deindentStr(R"""(
 		recreate view plg$profiler.plg$prof_psql_stats_view
 		as
 		select pstat.profile_id,
@@ -1311,11 +1747,9 @@ void ProfilerPlugin::recreateViews(ThrowStatusExceptionWrapper* status, RefPtr<I
 		           pstat.line_num,
 		           pstat.column_num
 		  order by sum(pstat.total_elapsed_time) desc
-		)""",
+		)""");
 
-		"grant select on table plg$profiler.plg$prof_psql_stats_view to plg$profiler",
-
-		R"""(
+	static constexpr auto createRecordSourceStatsViewSql = deindentStr(R"""(
 		recreate view plg$profiler.plg$prof_record_source_stats_view
 		as
 		select rstat.profile_id,
@@ -1385,23 +1819,29 @@ void ProfilerPlugin::recreateViews(ThrowStatusExceptionWrapper* status, RefPtr<I
 		           recsrc.level,
 		           recsrc.access_path
 		  order by coalesce(sum(rstat.open_total_elapsed_time), 0) + coalesce(sum(rstat.fetch_total_elapsed_time), 0) desc
-		)""",
+		)""");
 
-		"grant select on table plg$profiler.plg$prof_record_source_stats_view to plg$profiler"
-	};
-
-	for (const auto sqlStatement : sqlStaments)
-	{
-		attachment->execute(status, transaction, 0, sqlStatement, SQL_DIALECT_CURRENT,
-			nullptr, nullptr, nullptr, nullptr);
-	}
+	attachment->execute(status, transaction, 0, createStatementStatsViewSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0,
+		"grant select on table plg$profiler.plg$prof_statement_stats_view to plg$profiler",
+		SQL_DIALECT_CURRENT, nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, createPsqlStatsViewSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0,
+		"grant select on table plg$profiler.plg$prof_psql_stats_view to plg$profiler",
+		SQL_DIALECT_CURRENT, nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0, createRecordSourceStatsViewSql.c_str(), SQL_DIALECT_CURRENT,
+		nullptr, nullptr, nullptr, nullptr);
+	attachment->execute(status, transaction, 0,
+		"grant select on table plg$profiler.plg$prof_record_source_stats_view to plg$profiler",
+		SQL_DIALECT_CURRENT, nullptr, nullptr, nullptr, nullptr);
 }
 
 // Load objects in engine caches so they can be used in the user's transaction.
 void ProfilerPlugin::loadMetadata(ThrowStatusExceptionWrapper* status)
 {
-	constexpr auto loadObjectsSql =
-		R"""(
+	static constexpr auto loadObjectsSql = deindentStr(R"""(
 		select *
 		    from plg$profiler%schema.plg$prof_sessions
 		    cross join plg$profiler%schema.plg$prof_statements
@@ -1410,11 +1850,11 @@ void ProfilerPlugin::loadMetadata(ThrowStatusExceptionWrapper* status)
 		    cross join plg$profiler%schema.plg$prof_psql_stats
 		    cross join plg$profiler%schema.plg$prof_record_source_stats
 		    where next value for plg$profiler.plg$prof_profile_id = 0
-		)""";
+		)""");
 
 	auto transaction = makeNoIncRef(userAttachment->startTransaction(status, 0, nullptr));
 
-	makeNoIncRef(userAttachment->prepare(status, transaction, 0, loadObjectsSql, SQL_DIALECT_CURRENT, 0));
+	makeNoIncRef(userAttachment->prepare(status, transaction, 0, loadObjectsSql.c_str(), SQL_DIALECT_CURRENT, 0));
 
 	transaction->commit(status);
 	transaction.clear();
@@ -1521,6 +1961,8 @@ void Session::defineRecordSource(SINT64 statementId, unsigned cursorId, unsigned
 void Session::onRequestStart(ThrowStatusExceptionWrapper* status, SINT64 statementId, SINT64 requestId,
 	SINT64 callerStatementId, SINT64 callerRequestId, ISC_TIMESTAMP_TZ timestamp)
 {
+	resetRequestCache();
+
 	const auto request = requests.put(detailedRequests ? requestId : -statementId);
 
 	if (!request)
@@ -1539,11 +1981,16 @@ void Session::onRequestStart(ThrowStatusExceptionWrapper* status, SINT64 stateme
 void Session::onRequestFinish(ThrowStatusExceptionWrapper* status, SINT64 statementId, SINT64 requestId,
 	ISC_TIMESTAMP_TZ timestamp, IProfilerStats* stats)
 {
-	if (const auto request = requests.get(requestId))
+	if (const auto request = getRequest(statementId, requestId))
 	{
+		const FB_UINT64 elapsedTicks = stats->getElapsedTicks();
+
 		request->dirty = true;
 		request->finishTimestamp = timestamp;
-		request->totalElapsedTicks = stats->getElapsedTicks();
+
+		// The aggregated request of a statement accumulates the time of all its executions.
+		request->totalElapsedTicks = detailedRequests ?
+			elapsedTicks : request->totalElapsedTicks.value_or(0) + elapsedTicks;
 	}
 }
 
@@ -1552,7 +1999,7 @@ void Session::afterPsqlLineColumn(SINT64 statementId, SINT64 requestId,
 {
 	if (const auto request = getRequest(statementId, requestId))
 	{
-		const auto profileStats = request->psqlStats.getOrPut({line, column});
+		const auto profileStats = &request->psqlStats[{line, column}];
 		profileStats->hit(stats->getElapsedTicks());
 	}
 }
@@ -1562,7 +2009,7 @@ void Session::afterRecordSourceOpen(SINT64 statementId, SINT64 requestId, unsign
 {
 	if (const auto request = getRequest(statementId, requestId))
 	{
-		const auto profileStats = request->recordSourcesStats.getOrPut({cursorId, recSourceId});
+		const auto profileStats = &request->getRecordSourceStats(cursorId, recSourceId);
 		profileStats->openStats.hit(stats->getElapsedTicks());
 	}
 }
@@ -1572,9 +2019,30 @@ void Session::afterRecordSourceGetRecord(SINT64 statementId, SINT64 requestId, u
 {
 	if (const auto request = getRequest(statementId, requestId))
 	{
-		const auto profileStats = request->recordSourcesStats.getOrPut({cursorId, recSourceId});
+		const auto profileStats = &request->getRecordSourceStats(cursorId, recSourceId);
 		profileStats->fetchStats.hit(stats->getElapsedTicks());
 	}
+}
+
+void Session::addPsqlLineColumnStats(SINT64 statementId, SINT64 requestId, unsigned line, unsigned column,
+	FB_UINT64 counter, FB_UINT64 elapsedTicks)
+{
+	if (const auto request = getRequest(statementId, requestId))
+		request->psqlStats[{line, column}].add(counter, elapsedTicks);
+}
+
+void Session::addRecordSourceOpenStats(SINT64 statementId, SINT64 requestId, unsigned cursorId, unsigned recSourceId,
+	FB_UINT64 counter, FB_UINT64 elapsedTicks)
+{
+	if (const auto request = getRequest(statementId, requestId))
+		request->getRecordSourceStats(cursorId, recSourceId).openStats.add(counter, elapsedTicks);
+}
+
+void Session::addRecordSourceGetRecordStats(SINT64 statementId, SINT64 requestId, unsigned cursorId,
+	unsigned recSourceId, FB_UINT64 counter, FB_UINT64 elapsedTicks)
+{
+	if (const auto request = getRequest(statementId, requestId))
+		request->getRecordSourceStats(cursorId, recSourceId).fetchStats.add(counter, elapsedTicks);
 }
 
 //--------------------------------------

@@ -469,6 +469,7 @@ MonitoringSnapshot::MonitoringSnapshot(thread_db* tdbb, MemoryPool& pool)
 	const auto ctx_var_buffer = allocBuffer(tdbb, pool, rel_mon_ctx_vars);
 	const auto mem_usage_buffer = allocBuffer(tdbb, pool, rel_mon_mem_usage);
 	const auto tab_stat_buffer = allocBuffer(tdbb, pool, rel_mon_tab_stats);
+	const auto ts_stat_buffer = allocBuffer(tdbb, pool, rel_mon_ts_stats);
 	const auto local_temp_tables_buffer = allocBuffer(tdbb, pool, rel_mon_local_temp_tables);
 	const auto local_temp_table_columns_buffer = allocBuffer(tdbb, pool, rel_mon_local_temp_table_columns);
 
@@ -606,6 +607,9 @@ MonitoringSnapshot::MonitoringSnapshot(thread_db* tdbb, MemoryPool& pool)
 		case rel_mon_tab_stats:
 			buffer = tab_stat_buffer;
 			break;
+		case rel_mon_ts_stats:
+			buffer = ts_stat_buffer;
+			break;
 		case rel_mon_local_temp_tables:
 			buffer = local_temp_tables_buffer;
 			break;
@@ -698,7 +702,7 @@ MonitoringSnapshot::MonitoringSnapshot(thread_db* tdbb, MemoryPool& pool)
 				}
 			}
 
-			buffer->store(record);
+			buffer->store(tdbb, record);
 		}
 	}
 }
@@ -787,7 +791,9 @@ void SnapshotData::putField(thread_db* tdbb, Record* record, const DumpField& fi
 		from_desc.makeLong(0, &local_id);
 		MOV_move(tdbb, &from_desc, &to_desc);
 	}
-	else if (field.type == VALUE_TABLE_ID_OBJECT_NAME || field.type == VALUE_TABLE_ID_SCHEMA_NAME)
+	else if (field.type == VALUE_TABLE_ID_OBJECT_NAME ||
+		field.type == VALUE_TABLE_ID_SCHEMA_NAME ||
+		field.type == VALUE_TABLE_ID_PACKAGE_NAME)
 	{
 		// special case: translate relation ID into name
 		fb_assert(field.length == sizeof(SLONG));
@@ -798,8 +804,13 @@ void SnapshotData::putField(thread_db* tdbb, Record* record, const DumpField& fi
 		if (!relation || relation->rel_name.object.isEmpty())
 			return;
 
-		const auto& name = field.type == VALUE_TABLE_ID_OBJECT_NAME ?
-			relation->rel_name.object : relation->rel_name.schema;
+		const auto& name = field.type ==
+			VALUE_TABLE_ID_OBJECT_NAME ? relation->rel_name.object :
+			field.type == VALUE_TABLE_ID_SCHEMA_NAME ? relation->rel_name.schema :
+			relation->rel_name.package;
+
+		if (field.type == VALUE_TABLE_ID_PACKAGE_NAME && name.isEmpty())
+			return;
 
 		dsc from_desc;
 		from_desc.makeText(name.length(), CS_METADATA, (UCHAR*) name.c_str());
@@ -871,6 +882,32 @@ void SnapshotData::putField(thread_db* tdbb, Record* record, const DumpField& fi
 		dsc from_desc;
 		from_desc.makeBoolean(&value);
 		MOV_move(tdbb, &from_desc, &to_desc);
+	}
+	else if (field.type == VALUE_TABLESPACE_ID)
+	{
+		// special case: translate tablespace ID into name
+		fb_assert(field.length == sizeof(ULONG));
+		ULONG pageSpaceId;
+		memcpy(&pageSpaceId, field.data, field.length);
+
+		MetaName name;
+
+		if (pageSpaceId == 0)
+			name = TEMP_TABLESPACE_NAME;
+		else if (pageSpaceId == DB_PAGE_SPACE)
+			name = PRIMARY_TABLESPACE_NAME;
+		else if (PageSpace::isTablespace(pageSpaceId))
+		{
+			if (const auto tableSpace = Tablespace::lookup(tdbb, pageSpaceId))
+				name = tableSpace->getName();
+		}
+
+		if (name.hasData())
+		{
+			dsc from_desc;
+			from_desc.makeText(name.length(), CS_METADATA, (UCHAR*) name.c_str());
+			MOV_move(tdbb, &from_desc, &to_desc);
+		}
 	}
 	else
 	{
@@ -1534,7 +1571,33 @@ void Monitoring::putStatistics(thread_db* tdbb, SnapshotData::DumpRecord& record
 	record.storeInteger(f_mon_rec_imgc, statistics[RecordStatType::IMGC]);
 	record.write();
 
-	// logical I/O statistics (table wise)
+	// physical I/O statistics (per tablespace)
+
+	for (const auto& counts : statistics.getPageCounters())
+	{
+		if (counts.isEmpty())
+			continue;
+
+		const auto io_stat_id = getGlobalId(fb_utils::genUniqueId());
+
+		record.reset(rel_mon_ts_stats);
+		record.storeGlobalId(f_mon_ts_stat_id, id);
+		record.storeInteger(f_mon_ts_stat_group, stat_group);
+		record.storeTablespaceId(f_mon_ts_name, counts.getGroupId());
+		record.storeGlobalId(f_mon_tab_io_stat_id, io_stat_id);
+		record.write();
+
+		record.reset(rel_mon_io_stats);
+		record.storeGlobalId(f_mon_io_stat_id, io_stat_id);
+		record.storeInteger(f_mon_io_stat_group, stat_group);
+		record.storeInteger(f_mon_io_page_reads, counts[PageStatType::READS]);
+		record.storeInteger(f_mon_io_page_writes, counts[PageStatType::WRITES]);
+		record.storeInteger(f_mon_io_page_fetches, counts[PageStatType::FETCHES]);
+		record.storeInteger(f_mon_io_page_marks, counts[PageStatType::MARKS]);
+		record.write();
+	}
+
+	// logical I/O statistics (per table)
 
 	for (const auto& counts : statistics.getTableCounters())
 	{
@@ -1549,15 +1612,17 @@ void Monitoring::putStatistics(thread_db* tdbb, SnapshotData::DumpRecord& record
 
 		bool lttFound = false;
 		std::string_view tableType = "PERSISTENT";
+		const RelationPermanent* relation = nullptr;
 
 		if (stat_group != stat_database)
 		{
-			if (const auto* relation = MetadataCache::getPerm<Cached::Relation>(tdbb, counts.getGroupId(),
-				CacheFlag::AUTOCREATE))
+			if ((relation = MetadataCache::getPerm<Cached::Relation>(tdbb, counts.getGroupId(),
+					CacheFlag::AUTOCREATE)))
 			{
-				if ((relation->rel_flags & REL_temp_ltt))
+				if ((relation->rel_flags & REL_temp_ltt) && relation->rel_name.package.isEmpty())
 				{
 					record.storeString(f_mon_tab_sch_name, relation->rel_name.schema);
+					record.storeString(f_mon_tab_pkg_name, relation->rel_name.package);
 					record.storeString(f_mon_tab_name, relation->rel_name.object);
 					lttFound = true;
 					tableType = "LOCAL TEMPORARY";
@@ -1570,8 +1635,11 @@ void Monitoring::putStatistics(thread_db* tdbb, SnapshotData::DumpRecord& record
 		if (!lttFound)
 		{
 			record.storeTableIdSchemaName(f_mon_tab_sch_name, counts.getGroupId());
+			record.storeTableIdPackageName(f_mon_tab_pkg_name, counts.getGroupId());
 			record.storeTableIdObjectName(f_mon_tab_name, counts.getGroupId());
 		}
+		else
+			fb_assert(relation);
 
 		record.storeString(f_mon_tab_type, tableType);
 

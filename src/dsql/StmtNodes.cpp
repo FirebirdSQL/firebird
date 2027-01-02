@@ -25,6 +25,7 @@
 #include "../common/classes/BaseStream.h"
 #include "../common/classes/MsgPrint.h"
 #include "../common/classes/VaryStr.h"
+#include "../dsql/AggNodes.h"
 #include "../dsql/BoolNodes.h"
 #include "../dsql/ExprNodes.h"
 #include "../dsql/StmtNodes.h"
@@ -36,14 +37,18 @@
 #include "../jrd/Coercion.h"
 #include "../jrd/Function.h"
 #include "../jrd/optimizer/Optimizer.h"
+#include "../jrd/RecordBuffer.h"
 #include "../jrd/RecordSourceNodes.h"
 #include "../jrd/VirtualTable.h"
+#include "../jrd/btr.h"
+#include "../jrd/sort.h"
 #include "../jrd/extds/ExtDS.h"
 #include "../jrd/recsrc/RecordSource.h"
 #include "../jrd/recsrc/Cursor.h"
 #include "../jrd/replication/Publisher.h"
 #include "../jrd/trace/TraceManager.h"
 #include "../jrd/trace/TraceJrdHelpers.h"
+#include "../jrd/btr_proto.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/dfw_proto.h"
 #include "../jrd/dpm_proto.h"
@@ -65,6 +70,7 @@
 #include "../dsql/make_proto.h"
 #include "../dsql/pass1_proto.h"
 #include "../dsql/DsqlStatementCache.h"
+#include "../jrd/BulkInsert.h"
 
 using namespace Firebird;
 using namespace Jrd;
@@ -111,6 +117,10 @@ static void preModifyEraseTriggers(thread_db* tdbb, Triggers& triggers,
 static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 	StreamType stream, CompoundStmtNode* compoundNode, const std::optional<OverrideClause>* insertOverride);
 static void restartRequest(const Request* request, jrd_tra* transaction);
+static void copyOuterStream(thread_db* tdbb, CompilerScratch* csb, StreamType innerStream,
+	StreamType outerStream, bool expandViews);
+static void markOuterStreamUpdate(CompilerScratch* csb, StreamType stream);
+static void setOuterStreamLocalTable(CompilerScratch* csb, StreamType innerStream);
 static void revertParametersOrder(Array<dsql_par*>& parameters);
 static void validateExpressions(thread_db* tdbb, const Array<ValidateInfo>& validations);
 
@@ -119,6 +129,50 @@ static void validateExpressions(thread_db* tdbb, const Array<ValidateInfo>& vali
 
 namespace
 {
+	class AutoLocalTableContext
+	{
+	public:
+		AutoLocalTableContext(thread_db* aTdbb, Request* aRequest,
+			const DeclareLocalTableNode* localTable, Request* aLocalTableRequest, jrd_tra* transaction)
+			: tdbb(aTdbb),
+			  request(aRequest),
+			  oldTransaction(aTdbb->getTransaction()),
+			  oldFrameId(aTdbb->tdbb_temp_frame_id)
+		{
+			const auto localTableRequest = (localTable && localTable->useLtt) ? aLocalTableRequest : nullptr;
+
+			oldSnapshot.init();
+			tdbb->setTransaction(transaction);
+			tdbb->tdbb_temp_frame_id = localTableRequest ? localTableRequest->getLocalTableInstanceId(tdbb) : 0;
+
+			Request::AutoTranCtx autoTranCtx;
+
+			if (localTableRequest && localTableRequest->getLocalTableAutoTranCtx(autoTranCtx))
+			{
+				restoreSnapshot = true;
+				oldSnapshot = request->req_snapshot;
+				request->req_snapshot = autoTranCtx.m_snapshot;
+			}
+		}
+
+		~AutoLocalTableContext()
+		{
+			if (restoreSnapshot)
+				request->req_snapshot = oldSnapshot;
+
+			tdbb->tdbb_temp_frame_id = oldFrameId;
+			tdbb->setTransaction(oldTransaction);
+		}
+
+	private:
+		thread_db* tdbb;
+		Request* request;
+		jrd_tra* oldTransaction;
+		FB_UINT64 oldFrameId;
+		Request::SnapshotData oldSnapshot;
+		bool restoreSnapshot = false;
+	};
+
 	// Node copier that remaps the field id 0 of stream 0 to a given field id.
 	class RemapFieldNodeCopier : public NodeCopier
 	{
@@ -652,6 +706,12 @@ const StmtNode* BlockNode::execute(thread_db* tdbb, Request* request, ExeState* 
 							request->req_caller = exeState->oldRequest;
 							handled = true;
 						}
+
+						// Go on only if this handler ran to its end. Otherwise it's suspended, a jump is
+						// in progress or there are nodes left to execute, and the next handler would
+						// overwrite the pending operation and resume point.
+						if (temp != handlerNode || request->req_operation == Request::req_unwind)
+							break;
 					}
 				}
 
@@ -779,6 +839,343 @@ bool BlockNode::testAndFixupError(thread_db* tdbb, Request* request, const Excep
 //--------------------
 
 
+static RegisterNode<BulkInsertNode> regBulkInsertNode({blr_bulk_insert});
+
+DmlNode* BulkInsertNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR blrOp)
+{
+	auto node = FB_NEW_POOL(pool) BulkInsertNode(pool);
+
+	if (csb->csb_blr_reader.peekByte() == blr_marks)
+		/*node->marks |= */PAR_marks(csb);
+
+	// Should be enough for cursor stability
+	AutoSetRestore<StmtNode*> autoCurrentDMLNode(&csb->csb_currentDMLNode, node);
+
+	//AutoSetRestore<ForNode*> autoCurrentForNode(&csb->csb_currentForNode, node);
+
+	const auto rseBlr = csb->csb_blr_reader.peekByte();
+
+	switch (rseBlr)
+	{
+	case blr_null:
+		csb->csb_blr_reader.getByte();
+		break;		// no RSE
+
+	case blr_rse:
+	case blr_lateral_rse:
+	case blr_singular:
+	case blr_scrollable:
+		node->rse = PAR_rse(tdbb, csb);
+		break;
+
+	default:
+		node->rse = PAR_rse(tdbb, csb, blrOp);
+		break;
+	}
+
+	const UCHAR* blrPos = csb->csb_blr_reader.getPos();
+
+	node->target = PAR_parseRecordSource(tdbb, csb);
+
+	if (!nodeIs<RelationSourceNode>(node->target) &&
+		!nodeIs<LocalTableSourceNode>(node->target))
+	{
+		csb->csb_blr_reader.setPos(blrPos);
+		PAR_syntax_error(csb, "relation source");
+	}
+
+	node->statement = PAR_parse_stmt(tdbb, csb);
+
+	return node;
+}
+
+string BulkInsertNode::internalPrint(NodePrinter& printer) const
+{
+	StmtNode::internalPrint(printer);
+
+	NODE_PRINT(printer, rse);
+	NODE_PRINT(printer, target);
+	NODE_PRINT(printer, statement);
+	NODE_PRINT(printer, cursor);
+
+	return "BulkInsertNode";
+}
+
+BulkInsertNode* BulkInsertNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
+{
+	fb_assert(false); // not implemented
+	return nullptr;
+}
+
+void BulkInsertNode::genBlr(DsqlCompilerScratch* dsqlScratch)
+{
+	fb_assert(false); // not implemented
+}
+
+BulkInsertNode* BulkInsertNode::pass1(thread_db* tdbb, CompilerScratch* csb)
+{
+	if (rse)
+	{
+		AutoSetRestore<bool> autoImplicitCursor(&csb->csb_implicit_cursor, true);
+		doPass1(tdbb, csb, rse.getAddress());
+	}
+
+	preprocessAssignments(tdbb, csb, target->getStream(), nodeAs<CompoundStmtNode>(statement), nullptr);
+	doPass1(tdbb, csb, statement.getAddress());
+
+	const StreamType stream = target->getStream();
+	auto& tail = csb->csb_rpt[stream];
+	tail.csb_flags |= csb_store;
+
+	jrd_rel* const relation = tail.csb_relation(tdbb);
+	fb_assert(relation);
+
+	pass1Update(tdbb, csb, relation,
+		relation->rel_triggers[TRIGGER_PRE_STORE],	// unused inside pass1Update
+		stream, stream, SCL_insert, nullptr, 0, 0);
+
+	return this;
+}
+
+BulkInsertNode* BulkInsertNode::pass2(thread_db* tdbb, CompilerScratch* csb)
+{
+	if (rse)
+	{
+		AutoSetCurrentCursorId autoSetCurrentCursorId(csb);
+
+		StreamList streams;
+		streams.add(target->getStream());
+
+		StreamStateHolder stateHolder(csb, streams);
+		stateHolder.activate();
+
+		rse->pass2Rse(tdbb, csb);
+		doPass2(tdbb, csb, statement.getAddress(), this);
+
+		RecordSource* const rsb = CMP_post_rse(tdbb, csb, rse.getObject());
+
+		cursor = FB_NEW_POOL(*tdbb->getDefaultPool())
+			Cursor(csb, rsb, rse, true, line, column, "");
+
+		csb->csb_fors.add(cursor);
+	}
+	else
+		doPass2(tdbb, csb, statement.getAddress(), this);
+
+	impureOffset = csb->allocImpure<Impure>();
+
+	return this;
+}
+
+const StmtNode* BulkInsertNode::execute(thread_db* tdbb, Request* request, ExeState* exeState) const
+{
+	if (request->req_operation == Request::req_evaluate)
+	{
+		if (cursor)
+			fromCursor(tdbb, request);
+		else
+			fromMessage(tdbb, request);
+
+		request->req_operation = Request::req_return;
+	}
+
+	return parentStmt;
+}
+
+void BulkInsertNode::fromCursor(thread_db* tdbb, Request* request) const
+{
+	jrd_tra* transaction = request->req_transaction;
+
+	const StreamType stream = target->getStream();
+	record_param* rpb = &request->req_rpb[stream];
+	jrd_rel* relation = rpb->rpb_relation;
+	RLCK_reserve_relation(tdbb, transaction, relation->getPermanent(), true);
+
+	const Format* format = relation->currentFormat(tdbb);
+	auto record = VIO_record(tdbb, rpb, format, tdbb->getDefaultPool());
+
+	rpb->rpb_address = record->getData();
+	rpb->rpb_length = format->fmt_length;
+	rpb->rpb_format_number = format->fmt_version;
+
+	auto compound = nodeAs<CompoundStmtNode>(statement);
+
+	HalfStaticArray<dsc, 16> toDescs(*tdbb->getDefaultPool(), compound->statements.getCount());
+	prepareTarget(tdbb, request, toDescs.begin());
+
+	cursor->open(tdbb);
+	auto bulk = transaction->getBulkInsert(tdbb, relation, true);
+	fb_assert(bulk);
+
+	Cleanup clean([&] {
+		cursor->close(tdbb);
+		transaction->finiBulkInsert(tdbb, false);
+	});
+
+	while (cursor->fetchNext(tdbb))
+	{
+		rpb->rpb_number.setValue(BOF_NUMBER);
+		record->nullify();
+		record->setTransactionNumber(transaction->tra_number);
+
+		assignValues(tdbb, request, relation, record, toDescs.begin());
+
+		bulk->putRecord(tdbb, rpb, transaction);
+		REPL_store(tdbb, rpb, transaction);
+	}
+
+	transaction->finiBulkInsert(tdbb, true);
+}
+
+void BulkInsertNode::fromMessage(thread_db* tdbb, Request* request) const
+{
+	Impure* impure = request->getImpure<Impure>(impureOffset);
+	jrd_tra* transaction = request->req_transaction;
+
+	const StreamType stream = target->getStream();
+	record_param* rpb = &request->req_rpb[stream];
+
+	jrd_rel* relation = rpb->rpb_relation;
+
+	const Format* format = relation->currentFormat(tdbb);
+	auto record = VIO_record(tdbb, rpb, format, tdbb->getDefaultPool());
+
+	rpb->rpb_address = record->getData();
+	rpb->rpb_length = format->fmt_length;
+	rpb->rpb_format_number = format->fmt_version;
+	rpb->rpb_number.setValue(BOF_NUMBER);
+
+	record->nullify();
+	record->setTransactionNumber(transaction->tra_number);
+
+	if (!impure->descs)
+	{
+		RLCK_reserve_relation(tdbb, transaction, relation->getPermanent(), true);
+
+		auto compound = nodeAs<CompoundStmtNode>(statement);
+		const auto count = compound->statements.getCount();
+
+		impure->descs = FB_NEW_POOL(*request->req_pool) Array<dsc>(*request->req_pool, count);
+
+		prepareTarget(tdbb, request, impure->descs->getBuffer(count));
+	}
+	auto bulk = transaction->getBulkInsert(tdbb, relation, true);
+	assignValues(tdbb, request, relation, record, impure->descs->begin());
+
+	bulk->putRecord(tdbb, rpb, transaction);
+	REPL_store(tdbb, rpb, transaction);
+}
+
+void BulkInsertNode::prepareTarget(thread_db* tdbb, Request* request, dsc* descs) const
+{
+	auto compound = nodeAs<CompoundStmtNode>(statement);
+	fb_assert(compound->onlyAssignments);
+
+	dsc* toDesc = descs;
+	for (auto stmt : compound->statements)
+	{
+		auto assign = nodeAs<AssignmentNode>(stmt);
+
+		// Get descriptor of target field
+		const auto* toField = nodeAs<FieldNode>(assign->asgnTo);
+		*toDesc = *EVL_assign_to(tdbb, toField);
+		toDesc++;
+	}
+}
+
+void BulkInsertNode::assignValues(thread_db* tdbb, Request* request, jrd_rel* relation, Record* record, dsc* to_desc) const
+{
+	auto compound = nodeAs<CompoundStmtNode>(statement);
+
+	// assignments
+	for (auto stmt : compound->statements)
+	{
+		auto assign = nodeAs<AssignmentNode>(stmt);
+		//EXE_assignment(tdbb, assign);
+
+		if (assign->flags & FLAG_LINE_COLUMN)
+		{
+			request->req_src_line = assign->line;
+			request->req_src_column = assign->column;
+		}
+
+		const FieldNode* toField = nodeAs<FieldNode>(assign->asgnTo);
+
+		fb_assert(record == request->req_rpb[toField->fieldStream].rpb_record);
+
+		dsc* from_desc = EVL_expr(tdbb, request, assign->asgnFrom);
+
+		if (!from_desc)
+		{
+			const auto relField = (*relation->rel_fields)[toField->fieldId];
+			if (relField->fld_not_null)
+			{
+				string name;
+				auto& rel_name = relation->getName();
+
+				if (!rel_name.isEmpty())
+					name.printf("%s.\"%s\"", rel_name.toQuotedString().c_str(), relField->fld_name.c_str());
+				else
+					name = relField->fld_name.toQuotedString();
+
+				if (name.isEmpty())
+					name = UNKNOWN_STRING_MARK;
+
+				// validation error for column @1, value \"@2\"
+				ERR_post(Arg::Gds(isc_not_valid) << Arg::Str(name) << Arg::Str(NULL_STRING_MARK));
+			}
+
+			fb_assert(record->isNull(toField->fieldId));
+			to_desc->dsc_flags |= DSC_null;
+		}
+		else
+		{
+			record->clearNull(toField->fieldId);
+
+			if (DTYPE_IS_BLOB_OR_QUAD(from_desc->dsc_dtype) || DTYPE_IS_BLOB_OR_QUAD(to_desc->dsc_dtype))
+			{
+				// ASF: Don't let MOV_move call blb::move because MOV
+				// will not pass the destination field to blb::move.
+
+				blb::move(tdbb, from_desc, to_desc, relation, record, toField->fieldId, true);
+			}
+			else if (!DSC_EQUIV(from_desc, to_desc, false))
+			{
+				MOV_move(tdbb, from_desc, to_desc);
+			}
+			else if (DTYPE_IS_TEXT(from_desc->dsc_dtype))
+			{
+				// Force slow move to properly handle the case when source string is provided with real length instead of padded length
+				MOV_move(tdbb, from_desc, to_desc);
+			}
+			else if (from_desc->dsc_dtype == dtype_short)
+			{
+				*((SSHORT*) to_desc->dsc_address) = *((SSHORT*) from_desc->dsc_address);
+			}
+			else if (from_desc->dsc_dtype == dtype_long)
+			{
+				*((SLONG*) to_desc->dsc_address) = *((SLONG*) from_desc->dsc_address);
+			}
+			else if (from_desc->dsc_dtype == dtype_int64)
+			{
+				*((SINT64*) to_desc->dsc_address) = *((SINT64*) from_desc->dsc_address);
+			}
+			else
+			{
+				memcpy(to_desc->dsc_address, from_desc->dsc_address, from_desc->dsc_length);
+			}
+
+			to_desc->dsc_flags &= ~DSC_null;
+		}
+
+		to_desc++;
+	}
+}
+
+
+//--------------------
+
+
 static RegisterNode<CompoundStmtNode> regCompoundStmtNode({blr_begin});
 
 DmlNode* CompoundStmtNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR /*blrOp*/)
@@ -890,7 +1287,7 @@ const StmtNode* CompoundStmtNode::execute(thread_db* tdbb, Request* request, Exe
 			{
 				const StmtNode* stmt = i->getObject();
 
-				if (stmt->hasLineColumn)
+				if (stmt->flags & FLAG_LINE_COLUMN)
 				{
 					request->req_src_line = stmt->line;
 					request->req_src_column = stmt->column;
@@ -1048,9 +1445,19 @@ CursorStmtNode* CursorStmtNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 				  Arg::Gds(isc_dsql_unsupported_in_auto_trans) << Arg::Str(stmt));
 	}
 
-	// Resolve the cursor.
-	cursorNumber = PASS1_cursor_name(dsqlScratch, dsqlName,
-		DeclareCursorNode::CUR_TYPE_EXPLICIT, true)->cursorNumber;
+	// Resolve the cursor. Sub-routines may use explicit cursors from the outer scope.
+	bool isOuter = false;
+	const auto resolved = PASS1_cursor_name(dsqlScratch, dsqlName,
+		DeclareCursorNode::CUR_TYPE_EXPLICIT, true, &isOuter);
+
+	if (isOuter)
+	{
+		dsqlOuterCursor = resolved;
+		outerCursorNumber = resolved->cursorNumber;
+		cursorNumber = dsqlScratch->getOuterCursorNumber(resolved->cursorNumber);
+	}
+	else
+		cursorNumber = resolved->cursorNumber;
 
 	// Process a scroll node, if exists.
 	if (scrollExpr)
@@ -1058,6 +1465,20 @@ CursorStmtNode* CursorStmtNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	// Process an assignment node, if exists.
 	dsqlIntoStmt = dsqlPassArray(dsqlScratch, dsqlIntoStmt);
+
+	if (dsqlOuterCursor && dsqlIntoStmt)
+	{
+		// The select list items of the outer cursor are generated in the sub-routine BLR,
+		// with the cursor contexts mapped to inner ones (blr_outer_map_context).
+
+		auto& items = resolved->rse->dsqlSelectList->items;
+		MemoryPool& pool = dsqlScratch->getPool();
+
+		dsqlOuterItems = FB_NEW_POOL(pool) ValueListNode(pool, items.getCount());
+
+		for (FB_SIZE_T i = 0; i < items.getCount(); ++i)
+			dsqlOuterItems->items[i] = DsqlOuterCursorFieldNode::create(dsqlScratch, resolved, items[i]);
+	}
 
 	return this;
 }
@@ -1070,6 +1491,7 @@ string CursorStmtNode::internalPrint(NodePrinter& printer) const
 	NODE_PRINT(printer, dsqlIntoStmt);
 	NODE_PRINT(printer, cursorOp);
 	NODE_PRINT(printer, cursorNumber);
+	NODE_PRINT(printer, outerCursorNumber);
 	NODE_PRINT(printer, scrollOp);
 	NODE_PRINT(printer, scrollExpr);
 	NODE_PRINT(printer, intoStmt);
@@ -1093,14 +1515,15 @@ void CursorStmtNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 			dsqlScratch->appendUChar(blr_null);
 	}
 
-	DeclareCursorNode* cursor = NULL;
+	auto cursor = dsqlOuterCursor;
 
-	for (Array<DeclareCursorNode*>::iterator itr = dsqlScratch->cursors.begin();
-		 itr != dsqlScratch->cursors.end();
-		 ++itr)
+	if (!cursor)
 	{
-		if ((*itr)->cursorNumber == cursorNumber)
-			cursor = *itr;
+		for (const auto cursorIt : dsqlScratch->cursors)
+		{
+			if (cursorIt->cursorNumber == cursorNumber)
+				cursor = cursorIt;
+		}
 	}
 
 	fb_assert(cursor);
@@ -1112,7 +1535,7 @@ void CursorStmtNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 
 	if (dsqlIntoStmt)
 	{
-		ValueListNode* list = cursor->rse->dsqlSelectList;
+		ValueListNode* list = dsqlOuterItems ? dsqlOuterItems : cursor->rse->dsqlSelectList.getObject();
 
 		if (list->items.getCount() != dsqlIntoStmt->items.getCount())
 		{
@@ -1142,30 +1565,111 @@ void CursorStmtNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 
 CursorStmtNode* CursorStmtNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 {
+	if (const auto outerNumber = csb->outerCursorsMap.get(cursorNumber))
+		outerCursorNumber = *outerNumber;
+
 	doPass1(tdbb, csb, scrollExpr.getAddress());
 	doPass1(tdbb, csb, intoStmt.getAddress());
+
 	return this;
 }
 
 CursorStmtNode* CursorStmtNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 {
+	if (outerCursorNumber.has_value())
+	{
+		// Subroutines are compiled after the main routine, so its cursors are already known.
+		const auto mainCsb = csb->mainCsb;
+		const auto number = outerCursorNumber.value();
+
+		if (!mainCsb || number >= mainCsb->csb_cursors.getCount() || !mainCsb->csb_cursors[number])
+			ERR_post(Arg::Gds(isc_dsql_cursor_err));
+	}
+
 	ExprNode::doPass2(tdbb, csb, scrollExpr.getAddress());
 	doPass2(tdbb, csb, intoStmt.getAddress(), this);
+
 	return this;
+}
+
+static bool fetchCursor(thread_db* tdbb, const Cursor* cursor, UCHAR cursorOp, UCHAR scrollOp,
+	const dsc* offsetDesc, SINT64 offset)
+{
+	if (cursorOp == blr_cursor_fetch)
+		return cursor->fetchNext(tdbb);
+
+	fb_assert(cursorOp == blr_cursor_fetch_scroll);
+
+	switch (scrollOp)
+	{
+		case blr_scroll_forward:
+			return cursor->fetchNext(tdbb);
+		case blr_scroll_backward:
+			return cursor->fetchPrior(tdbb);
+		case blr_scroll_bof:
+			return cursor->fetchFirst(tdbb);
+		case blr_scroll_eof:
+			return cursor->fetchLast(tdbb);
+		case blr_scroll_absolute:
+			return offsetDesc ? cursor->fetchAbsolute(tdbb, offset) : false;
+		case blr_scroll_relative:
+			return offsetDesc ? cursor->fetchRelative(tdbb, offset) : false;
+		default:
+			fb_assert(false);
+			return false;
+	}
 }
 
 const StmtNode* CursorStmtNode::execute(thread_db* tdbb, Request* request, ExeState* /*exeState*/) const
 {
-	fb_assert(cursorNumber < request->req_cursors.getCount());
-	const Cursor* const cursor = request->req_cursors[cursorNumber];
-	bool fetched = false;
+	// Cursors of the main routine accessed by subroutines live in the main routine request.
+	// Cursor methods work with the tdbb request, so it's switched around their calls.
+	const bool isOuter = outerCursorNumber.has_value();
+	const auto cursorRequest = isOuter ? request->getMainRequest() : request;
+	const auto number = outerCursorNumber.value_or(cursorNumber);
+
+	if (number >= cursorRequest->req_cursors.getCount() || !cursorRequest->req_cursors[number])
+	{
+		// Possible when a subroutine is called before the outer cursor declaration is executed.
+		fb_assert(isOuter);
+		status_exception::raise(Arg::Gds(isc_cursor_not_open));
+	}
+
+	const Cursor* const cursor = cursorRequest->req_cursors[number];
+
+	if (isOuter && request->req_operation == Request::req_evaluate)
+	{
+		// OPEN, FETCH and CLOSE are not allowed inside IN AUTONOMOUS TRANSACTION blocks
+		// (see dsqlPass), so do not allow them in subroutines called inside these blocks.
+		for (auto callerRequest = request; ; callerRequest = callerRequest->req_caller)
+		{
+			// The caller chain of a subroutine request always reaches the main routine request.
+			fb_assert(callerRequest);
+
+			if (callerRequest->req_auto_trans.hasData())
+			{
+				const char* stmt = cursorOp == blr_cursor_open ? "OPEN CURSOR" :
+					cursorOp == blr_cursor_close ? "CLOSE CURSOR" : "FETCH CURSOR";
+
+				status_exception::raise(Arg::Gds(isc_sqlerr) << Arg::Num(-901) <<
+					Arg::Gds(isc_dsql_unsupported_in_auto_trans) << Arg::Str(stmt));
+			}
+
+			if (callerRequest == cursorRequest)
+				break;
+		}
+	}
 
 	switch (cursorOp)
 	{
 		case blr_cursor_open:
 			if (request->req_operation == Request::req_evaluate)
 			{
+				AutoSetRestore2<Request*, thread_db> autoSetRequest(
+					tdbb, &thread_db::getRequest, &thread_db::setRequest, cursorRequest);
+				Cursor::BusyGuard busyGuard(cursorRequest, cursor);
 				cursor->open(tdbb);
+
 				request->req_operation = Request::req_return;
 			}
 			return parentStmt;
@@ -1173,7 +1677,11 @@ const StmtNode* CursorStmtNode::execute(thread_db* tdbb, Request* request, ExeSt
 		case blr_cursor_close:
 			if (request->req_operation == Request::req_evaluate)
 			{
+				AutoSetRestore2<Request*, thread_db> autoSetRequest(
+					tdbb, &thread_db::getRequest, &thread_db::setRequest, cursorRequest);
+				cursor->checkNotBusy(cursorRequest);
 				cursor->close(tdbb);
+
 				request->req_operation = Request::req_return;
 			}
 			return parentStmt;
@@ -1183,52 +1691,47 @@ const StmtNode* CursorStmtNode::execute(thread_db* tdbb, Request* request, ExeSt
 			switch (request->req_operation)
 			{
 				case Request::req_evaluate:
+				{
 					if (cursor->isUpdateCounters())
 						request->req_records_affected.clear();
 
-					if (cursorOp == blr_cursor_fetch)
-						fetched = cursor->fetchNext(tdbb);
-					else
+					// The scroll offset belongs to this request, so evaluate it before switching requests.
+					const dsc* offsetDesc = cursorOp == blr_cursor_fetch_scroll ?
+						EVL_expr(tdbb, request, scrollExpr) : nullptr;
+					const SINT64 offset = offsetDesc ? MOV_get_int64(tdbb, offsetDesc, 0) : 0;
+					bool fetched;
+
+					Cursor::BusyGuard busyGuard(cursorRequest, cursor);
+
+					if (isOuter)
 					{
-						fb_assert(cursorOp == blr_cursor_fetch_scroll);
+						AutoSetRestore2<Request*, thread_db> autoSetRequest(
+							tdbb, &thread_db::getRequest, &thread_db::setRequest, cursorRequest);
 
-						const dsc* desc = EVL_expr(tdbb, request, scrollExpr);
-						const SINT64 offset = desc ? MOV_get_int64(tdbb, desc, 0) : 0;
+						// Fetch counters are updated in this request below, not in the main routine one.
+						AutoSaveRestore<ULONG> autoRecordsSelected(&cursorRequest->req_records_selected);
+						AutoSaveRestore<AffectedRows> autoRecordsAffected(&cursorRequest->req_records_affected);
 
-						switch (scrollOp)
-						{
-							case blr_scroll_forward:
-								fetched = cursor->fetchNext(tdbb);
-								break;
-							case blr_scroll_backward:
-								fetched = cursor->fetchPrior(tdbb);
-								break;
-							case blr_scroll_bof:
-								fetched = cursor->fetchFirst(tdbb);
-								break;
-							case blr_scroll_eof:
-								fetched = cursor->fetchLast(tdbb);
-								break;
-							case blr_scroll_absolute:
-								fetched = desc ? cursor->fetchAbsolute(tdbb, offset) : false;
-								break;
-							case blr_scroll_relative:
-								fetched = desc ? cursor->fetchRelative(tdbb, offset) : false;
-								break;
-							default:
-								fb_assert(false);
-								fetched = false;
-						}
+						fetched = fetchCursor(tdbb, cursor, cursorOp, scrollOp, offsetDesc, offset);
 					}
+					else
+						fetched = fetchCursor(tdbb, cursor, cursorOp, scrollOp, offsetDesc, offset);
 
 					if (fetched)
 					{
+						if (isOuter && cursor->isUpdateCounters())
+						{
+							request->req_records_selected++;
+							request->req_records_affected.bumpFetched();
+						}
+
 						request->req_operation = Request::req_evaluate;
 						return intoStmt;
 					}
 
 					request->req_operation = Request::req_return;
 					return parentStmt;
+				}
 
 				default:
 					return parentStmt;
@@ -1259,6 +1762,14 @@ DmlNode* DeclareCursorNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScr
 
 	USHORT count = csb->csb_blr_reader.getWord();
 	node->refs = PAR_args(tdbb, csb, count, count);
+
+	if (csb->csb_cursors.getCount() <= node->cursorNumber)
+		csb->csb_cursors.grow(node->cursorNumber + 1);
+
+	if (csb->outerCursorsMap.exist(node->cursorNumber))
+		PAR_error(csb, Arg::Gds(isc_random) << "Invalid blr_dcl_cursor: cursor number used by blr_outer_map_cursor");
+
+	csb->csb_cursors[node->cursorNumber] = node;
 
 	return node;
 }
@@ -1400,8 +1911,13 @@ DmlNode* DeclareLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compile
 	const auto node = FB_NEW_POOL(pool) DeclareLocalTableNode(pool);
 	node->tableNumber = blrReader.getWord();
 
+	if (node->tableNumber >= MAX_DECLARED_LTT_COUNT)
+		PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table number");
+
 	csb->csb_localTables.grow(node->tableNumber + 1);
-	fb_assert(!csb->csb_localTables[node->tableNumber]);
+	if (csb->csb_localTables[node->tableNumber])
+		PAR_error(csb, Arg::Gds(isc_random) << "Duplicate local table number");
+
 	csb->csb_localTables[node->tableNumber] = node;
 
 	USHORT fieldCount = 0;
@@ -1410,6 +1926,52 @@ DmlNode* DeclareLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compile
 	{
 		switch (verb)
 		{
+			case blr_dcl_local_table_ltt:
+				if (node->useLtt)
+					PAR_error(csb, Arg::Gds(isc_random) << "Duplicate local table ltt sub code");
+
+				node->useLtt = true;
+				break;
+
+			case blr_dcl_local_table_index:
+			{
+				auto& index = node->indexes.add();
+				blrReader.getMetaName(index.name);
+				const auto flags = blrReader.getByte();
+
+				if (flags & ~(blr_dcl_local_table_index_unique | blr_dcl_local_table_index_descending))
+					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index flags");
+
+				index.unique = flags & blr_dcl_local_table_index_unique;
+				index.descending = flags & blr_dcl_local_table_index_descending;
+
+				const auto segmentCount = blrReader.getByte();
+
+				if (segmentCount == 0 || segmentCount > MAX_INDEX_SEGMENTS)
+					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index segment count");
+
+				for (USHORT i = 0; i < segmentCount; ++i)
+				{
+					if (blrReader.getByte() != blr_dcl_local_table_index_segment)
+						PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index segment subcode");
+
+					auto& segment = index.segments.add();
+					segment.fieldId = blrReader.getWord();
+					segment.length = 0;
+
+					if (blrReader.peekByte() == blr_dcl_local_table_index_seg_length)
+					{
+						blrReader.getByte();
+						segment.length = blrReader.getWord();
+					}
+				}
+
+				if (blrReader.getByte() != blr_end)
+					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index terminator");
+
+				break;
+			}
+
 			case blr_dcl_local_table_format:
 				if (node->format)
 					PAR_error(csb, Arg::Gds(isc_random) << "duplicate local table format");
@@ -1417,12 +1979,14 @@ DmlNode* DeclareLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compile
 				fieldCount = blrReader.getWord();
 				node->format = Format::newFormat(pool, fieldCount);
 				node->format->fmt_length = FLAG_BYTES(fieldCount);
+				node->notNullFields.grow(fieldCount);
 
 				for (USHORT fieldNum = 0; fieldNum < fieldCount; ++fieldNum)
 				{
 					dsc& fmtDesc = node->format->fmt_desc[fieldNum];
-					//// TODO: Support NOT NULL fields with blr_not_nullable.
-					PAR_desc(tdbb, csb, &fmtDesc, nullptr);
+					ItemInfo itemInfo;
+					PAR_desc(tdbb, csb, &fmtDesc, &itemInfo);
+					node->notNullFields[fieldNum] = !itemInfo.nullable;
 
 					if (fmtDesc.dsc_dtype >= dtype_aligned)
 						node->format->fmt_length = FB_ALIGN(node->format->fmt_length, type_alignments[fmtDesc.dsc_dtype]);
@@ -1433,21 +1997,274 @@ DmlNode* DeclareLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compile
 
 				break;
 
+			case blr_dcl_local_table_field_names:
+			{
+				if (node->fieldNames.hasData())
+					PAR_error(csb, Arg::Gds(isc_random) << "duplicate local table field names");
+
+				const USHORT nameCount = blrReader.getWord();
+				node->fieldNames.grow(nameCount);
+
+				for (USHORT fieldNum = 0; fieldNum < nameCount; ++fieldNum)
+					blrReader.getMetaName(node->fieldNames[fieldNum]);
+
+				break;
+			}
+
 			default:
 				PAR_error(csb, Arg::Gds(isc_random) << "Invalid blr_dcl_local_table sub code");
 		}
 	}
 
+	if (node->fieldNames.hasData() && node->fieldNames.getCount() != fieldCount)
+	{
+		PAR_error(csb, Arg::Gds(isc_random) <<
+			"Local table field names count does not match format field count");
+	}
+
 	if (fieldCount == 0)
 		PAR_error(csb, Arg::Gds(isc_random) << "Local table without fields");
+
+	if (node->indexes.hasData())
+	{
+		if (!node->useLtt)
+			PAR_error(csb, Arg::Gds(isc_random) << "Indexes are not supported for non-LTT local tables");
+
+		SortedArray<MetaName> indexNames;
+
+		for (const auto& index : node->indexes)
+		{
+			if (index.name.isEmpty())
+				PAR_error(csb, Arg::Gds(isc_random) << "Local table index without a name");
+
+			if (indexNames.exist(index.name))
+				PAR_error(csb, Arg::Gds(isc_random) << "Duplicate local table index name");
+
+			indexNames.add(index.name);
+
+			for (const auto& segment: index.segments)
+			{
+				if (segment.fieldId >= fieldCount)
+					PAR_error(csb, Arg::Gds(isc_random) << "Invalid local table index field id");
+
+				const auto fieldType = node->format->fmt_desc[segment.fieldId].dsc_dtype;
+				if (fieldType == dtype_blob)
+					PAR_error(csb, Arg::Gds(isc_random) << "BLOB fields cannot be indexed in local tables");
+
+				if (segment.length && fieldType > dtype_any_text)
+				{
+					string msg;
+					msg.printf("Attempt to specify a length for non-text field %s in index %s",
+						node->fieldNames[segment.fieldId].c_str(), index.name.toQuotedString().c_str());
+
+					PAR_error(csb, Arg::Gds(isc_random) << msg);
+				}
+			}
+		}
+	}
 
 	return node;
 }
 
 DeclareLocalTableNode* DeclareLocalTableNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
+	if (dsqlName.isEmpty())
+	{
+		tableNumber = dsqlScratch->localTableNumber++;
+		dsqlScratch->localTables.push(this);
+		return this;
+	}
+
+	fb_assert(dsqlTable);
+
+	const auto& tableName = dsqlTable->name;
+
+	if (tableName.schema.hasData() || tableName.package.hasData())
+	{
+		status_exception::raise(
+			Arg::Gds(isc_random) <<
+			"Local temporary table declarations cannot use qualified names");
+	}
+
+	if (dsqlScratch->getLocalTable(dsqlName))
+	{
+		ERRD_post(
+			Arg::Gds(isc_sqlerr) << Arg::Num(-637) <<
+			Arg::Gds(isc_dsql_duplicate_spec) << dsqlName.toQuotedString());
+	}
+
+	useLtt = true;
 	tableNumber = dsqlScratch->localTableNumber++;
 	dsqlScratch->localTables.push(this);
+	dsqlScratch->putLocalTable(this);
+
+	auto& pool = dsqlScratch->getPool();
+	dsqlRelation = FB_NEW_POOL(pool) dsql_rel(pool);
+	dsqlRelation->rel_name = QualifiedName(dsqlName);
+	dsqlRelation->rel_flags = REL_ltt_declared;
+	dsqlRelation->rel_local_table_number = tableNumber;
+	dsqlRelation->rel_dbkey_length = 8;
+
+	dsql_fld** fieldPtr = &dsqlRelation->rel_fields;
+	USHORT position = 0;
+
+	for (const auto clause : dsqlTable->clauses)
+	{
+		if (clause->type != RelationNode::Clause::TYPE_ADD_COLUMN)
+			continue;
+
+		const auto addColumn = static_cast<const RelationNode::AddColumnClause*>(clause.getObject());
+		const auto field = addColumn->field;
+
+		if (addColumn->defaultValue)
+		{
+			status_exception::raise(
+				Arg::Gds(isc_random) <<
+				"DEFAULT is not allowed for LOCAL TEMPORARY TABLE columns");
+		}
+
+		if (addColumn->computed)
+		{
+			status_exception::raise(
+				Arg::Gds(isc_random) <<
+				"COMPUTED BY is not allowed for LOCAL TEMPORARY TABLE columns");
+		}
+
+		if (addColumn->identityOptions)
+		{
+			status_exception::raise(
+				Arg::Gds(isc_random) <<
+				"IDENTITY columns are not allowed for LOCAL TEMPORARY TABLEs");
+		}
+
+		if (field->dimensions != 0)
+		{
+			status_exception::raise(
+				Arg::Gds(isc_random) <<
+				"Array type columns are not allowed for LOCAL TEMPORARY TABLEs");
+		}
+
+		bool notNull = false;
+
+		for (const auto& constraint : addColumn->constraints)
+		{
+			if (constraint.constraintType != RelationNode::AddConstraintClause::CTYPE_NOT_NULL ||
+				constraint.name.hasData())
+			{
+				status_exception::raise(
+					Arg::Gds(isc_random) <<
+					"Only NOT NULL constraints without names are supported on LOCAL TEMPORARY TABLEs");
+			}
+
+			notNull = true;
+		}
+
+		for (dsql_fld* existing = dsqlRelation->rel_fields; existing; existing = existing->fld_next)
+		{
+			if (existing->fld_name == field->fld_name)
+			{
+				ERRD_post(
+					Arg::Gds(isc_sqlerr) << Arg::Num(-637) <<
+					Arg::Gds(isc_dsql_duplicate_spec) << field->fld_name.toQuotedString());
+			}
+		}
+
+		field->resolve(dsqlScratch);
+		field->notNull = notNull;
+		field->fld_relation = dsqlRelation;
+		field->fld_id = position;
+		field->fld_pos = position++;
+
+		if (!notNull)
+			field->flags |= FLD_nullable;
+
+		*fieldPtr = field;
+		fieldPtr = &field->fld_next;
+		notNullFields.add(notNull);
+	}
+
+	for (const auto clause : dsqlTable->clauses)
+	{
+		switch (clause->type)
+		{
+			case RelationNode::Clause::TYPE_ADD_COLUMN:
+				break;
+
+			case RelationNode::Clause::TYPE_ADD_INLINE_TABLE_INDEX:
+			{
+				const auto addIndex = static_cast<const RelationNode::AddInlineTableIndexClause*>(clause.getObject());
+				const auto indexNode = addIndex->indexNode;
+
+				if (indexNode->name.schema.hasData() || indexNode->name.package.hasData())
+				{
+					status_exception::raise(
+						Arg::Gds(isc_random) <<
+						"Local temporary table index declarations cannot use qualified names");
+				}
+
+				for (const auto& index : indexes)
+				{
+					if (index.name == indexNode->name.object)
+						ERRD_post(Arg::Gds(isc_no_dup) << indexNode->name.toQuotedString());
+				}
+
+				fb_assert(indexNode->segments && indexNode->segments->hasData());
+
+				if (indexNode->segments->getCount() == 0 ||
+					indexNode->segments->getCount() > MAX_INDEX_SEGMENTS)
+				{
+					status_exception::raise(Arg::Gds(isc_idx_key_err) << indexNode->name.toQuotedString());
+				}
+
+				auto& index = indexes.add();
+				index.name = indexNode->name.object;
+				index.unique = indexNode->unique;
+				index.descending = indexNode->descending;
+
+				for (const auto& segment : *indexNode->segments)
+				{
+					const dsql_fld* field = nullptr;
+
+					for (auto existing = dsqlRelation->rel_fields; existing; existing = existing->fld_next)
+					{
+						if (existing->fld_name == segment.name)
+						{
+							field = existing;
+							break;
+						}
+					}
+
+					if (!field)
+					{
+						status_exception::raise(
+							Arg::Gds(isc_dyn_column_does_not_exist) << segment.name.c_str() << dsqlName.toQuotedString());
+					}
+
+					if (field->dtype == dtype_blob)
+						status_exception::raise(Arg::Gds(isc_blob_idx_err) << index.name.c_str());
+
+					const auto foundSeg = std::find_if(index.segments.begin(), index.segments.end(),
+						[field](const auto& seg) { return seg.fieldId == field->fld_id; });
+
+					if (foundSeg != index.segments.end())
+					{
+						// msg 240 "Field %s cannot be used twice in index %s"
+						status_exception::raise(
+							Arg::PrivateDyn(240) << field->fld_name.c_str() << index.name.toQuotedString());
+					}
+
+					index.segments.add({field->fld_id, segment.length});
+				}
+
+				break;
+			}
+
+			default:
+				status_exception::raise(
+					Arg::Gds(isc_random) <<
+					"Table constraints are not supported for local temporary table declarations");
+		}
+	}
 
 	return this;
 }
@@ -1457,6 +2274,8 @@ string DeclareLocalTableNode::internalPrint(NodePrinter& printer) const
 	StmtNode::internalPrint(printer);
 
 	NODE_PRINT(printer, tableNumber);
+	NODE_PRINT(printer, dsqlName);
+	NODE_PRINT(printer, useLtt);
 
 	return "DeclareLocalTableNode";
 }
@@ -1465,19 +2284,85 @@ void DeclareLocalTableNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
 	dsqlScratch->appendUChar(blr_dcl_local_table);
 	dsqlScratch->appendUShort(tableNumber);
+
+	if (useLtt)
+		dsqlScratch->appendUChar(blr_dcl_local_table_ltt);
+
+	if (dsqlRelation)
+	{
+		USHORT fieldCount = 0;
+
+		for (auto field = dsqlRelation->rel_fields; field; field = field->fld_next)
+			++fieldCount;
+
+		// Format layout: count + descriptors only.
+		dsqlScratch->appendUChar(blr_dcl_local_table_format);
+		dsqlScratch->appendUShort(fieldCount);
+
+		for (auto field = dsqlRelation->rel_fields; field; field = field->fld_next)
+			dsqlScratch->putType(field, true);
+
+		// Field names are optional and use a separate subcode.
+		dsqlScratch->appendUChar(blr_dcl_local_table_field_names);
+		dsqlScratch->appendUShort(fieldCount);
+
+		for (auto field = dsqlRelation->rel_fields; field; field = field->fld_next)
+			dsqlScratch->appendNullString(field->fld_name.c_str());
+
+		for (const auto& index : indexes)
+		{
+			dsqlScratch->appendUChar(blr_dcl_local_table_index);
+			dsqlScratch->appendNullString(index.name.c_str());
+
+			UCHAR flags = 0;
+
+			if (index.unique)
+				flags |= blr_dcl_local_table_index_unique;
+
+			if (index.descending)
+				flags |= blr_dcl_local_table_index_descending;
+
+			dsqlScratch->appendUChar(flags);
+			dsqlScratch->appendUChar(index.segments.getCount());
+
+			for (const auto& segment : index.segments)
+			{
+				dsqlScratch->appendUChar(blr_dcl_local_table_index_segment);
+				dsqlScratch->appendUShort(segment.fieldId);
+
+				if (segment.length)
+				{
+					dsqlScratch->appendUChar(blr_dcl_local_table_index_seg_length);
+					dsqlScratch->appendUShort(segment.length);
+				}
+			}
+
+			dsqlScratch->appendUChar(blr_end);
+		}
+
+		dsqlScratch->appendUChar(blr_end);
+	}
 }
 
 DeclareLocalTableNode* DeclareLocalTableNode::copy(thread_db* tdbb, NodeCopier& copier) const
 {
 	const auto node = FB_NEW_POOL(*tdbb->getDefaultPool()) DeclareLocalTableNode(*tdbb->getDefaultPool());
 	node->format = format;
+	node->notNullFields = notNullFields;
+	node->fieldNames = fieldNames;
+	node->indexes = indexes;
 	node->tableNumber = tableNumber;
+	node->useLtt = useLtt;
 	return node;
 }
 
-DeclareLocalTableNode* DeclareLocalTableNode::pass2(thread_db* /*tdbb*/, CompilerScratch* csb)
+DeclareLocalTableNode* DeclareLocalTableNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 {
 	impureOffset = csb->allocImpure<Impure>();
+
+	if (useLtt)
+		getRelation(tdbb, nullptr);
+
 	return this;
 }
 
@@ -1485,7 +2370,13 @@ const StmtNode* DeclareLocalTableNode::execute(thread_db* tdbb, Request* request
 {
 	if (request->req_operation == Request::req_evaluate)
 	{
-		if (auto& recordBuffer = getImpure(tdbb, request, false)->recordBuffer)
+		if (useLtt)
+		{
+			reset(tdbb, request);
+			getRelation(tdbb, request);
+			createFrameIndexes(tdbb, request);
+		}
+		else if (auto& recordBuffer = getImpure(tdbb, request, false)->recordBuffer)
 			recordBuffer->reset();
 
 		request->req_operation = Request::req_return;
@@ -1494,17 +2385,261 @@ const StmtNode* DeclareLocalTableNode::execute(thread_db* tdbb, Request* request
 	return parentStmt;
 }
 
-DeclareLocalTableNode::Impure* DeclareLocalTableNode::getImpure(thread_db* tdbb, Request* request, bool createWhenDead) const
+void DeclareLocalTableNode::validateRecord(const DeclareLocalTableNode* table, const Record* record)
+{
+	if (!table || !record)
+		return;
+
+	for (FB_SIZE_T i = 0; i < table->notNullFields.getCount(); ++i)
+	{
+		if (table->notNullFields[i] && record->isNull(i))
+		{
+			string fieldName;
+
+			if (i < table->fieldNames.getCount() && table->fieldNames[i].hasData())
+				fieldName.printf("\"%s\"", table->fieldNames[i].c_str());
+			else
+				fieldName.printf("local table field %" SIZEFORMAT, i + 1);
+
+			ERR_post(Arg::Gds(isc_not_valid_for_var) << Arg::Str(fieldName) << Arg::Str(NULL_STRING_MARK));
+		}
+	}
+}
+
+DeclareLocalTableNode::Impure* DeclareLocalTableNode::getImpure(thread_db* tdbb, Request* request,
+	bool createWhenDead) const
 {
 	const auto impure = request->getImpure<Impure>(impureOffset);
 
 	if (createWhenDead && !impure->recordBuffer)
 	{
+		fb_assert(!useLtt);
+
 		impure->recordBuffer = FB_NEW_POOL(*tdbb->getDefaultPool())
 			RecordBuffer(*tdbb->getDefaultPool(), format);
 	}
 
 	return impure;
+}
+
+jrd_rel* DeclareLocalTableNode::getRelation(thread_db* tdbb, Request* request) const
+{
+	if (relation)
+		return relation;
+
+	const auto dbb = tdbb->getDatabase();
+
+	auto& pool = request ? *request->req_pool : *tdbb->getDefaultPool();
+
+	if (tableNumber >= MAX_DECLARED_LTT_COUNT)
+	{
+		ERR_post(Arg::Gds(isc_imp_exc) <<
+				 Arg::Gds(isc_random) <<
+				 Arg::Str("Too many local temporary tables declared in a single statement"));
+	}
+
+	const auto id = MIN_DECLARED_LTT_ID + tableNumber;
+
+	QualifiedName name;
+	name.object.printf("RDB$PSQL_LTT_%u", tableNumber);
+
+	const auto permanent = FB_NEW_POOL(pool) Cached::Relation(tdbb, pool, id);
+	permanent->rel_name = name;
+	permanent->rel_flags = REL_sql_relation | REL_temp_ltt | REL_temp_frame;
+
+	const auto newRelation = FB_NEW_POOL(pool) jrd_rel(pool, permanent);
+	newRelation->rel_current_fmt = 1;
+	newRelation->rel_dbkey_length = 8;
+	newRelation->rel_fields = vec<jrd_fld*>::newVector(pool, newRelation->rel_fields, format->fmt_count);
+	newRelation->setPageSpaceId(dbb->dbb_page_manager.getTempPageSpaceID(tdbb));
+
+	const auto relFormat = Format::newFormat(pool, format->fmt_count);
+	relFormat->fmt_length = format->fmt_length;
+	relFormat->fmt_version = newRelation->rel_current_fmt;
+
+	for (FB_SIZE_T i = 0; i < format->fmt_count; ++i)
+	{
+		relFormat->fmt_desc[i] = format->fmt_desc[i];
+
+		auto& field = (*newRelation->rel_fields)[i];
+		field = FB_NEW_POOL(pool) jrd_fld(pool);
+
+		if (i < fieldNames.getCount() && fieldNames[i].hasData())
+			field->fld_name = fieldNames[i];
+		else
+			field->fld_name.printf("FIELD_%" SIZEFORMAT, i + 1);
+
+		field->fld_length = relFormat->fmt_desc[i].dsc_length;
+		field->fld_pos = i;
+		field->fld_flags = notNullFields[i] ? FLD_not_null : 0;
+	}
+
+	permanent->addFormat(relFormat);
+	newRelation->rel_current_format = relFormat;
+	permanent->storeObject(tdbb, newRelation, 0);
+
+	for (FB_SIZE_T i = 0; i < indexes.getCount(); ++i)
+	{
+		const auto& index = indexes[i];
+		auto* idp = permanent->rel_indices.ensurePermanent(tdbb, i);
+		AutoPtr<IndexVersion> idv(FB_NEW_POOL(pool) IndexVersion(pool, idp));
+		idv->setLtt(tdbb, QualifiedName(index.name), index.unique, index.descending, index.segments.getCount());
+		idp->storeObject(tdbb, idv, 0);
+		idv.release();
+	}
+
+	relation = newRelation;
+
+	return relation;
+}
+
+void DeclareLocalTableNode::getIndexDescription(thread_db* tdbb, FB_SIZE_T indexId, index_desc* idx) const
+{
+	fb_assert(idx);
+	fb_assert(indexId < indexes.getCount());
+
+	memset(idx, 0, sizeof(*idx));
+
+	const auto& index = indexes[indexId];
+	idx->idx_id = indexId;
+	idx->idx_count = index.segments.getCount();
+
+	if (index.unique)
+		idx->idx_flags |= idx_unique;
+
+	if (index.descending)
+		idx->idx_flags |= idx_descending;
+
+	for (FB_SIZE_T i = 0; i < index.segments.getCount(); ++i)
+	{
+		const auto& segment = index.segments[i];
+		const auto& desc = format->fmt_desc[segment.fieldId];
+
+		idx->idx_rpt[i].idx_field = segment.fieldId;
+		idx->idx_rpt[i].idx_itype = DFW_assign_index_type(tdbb, QualifiedName(index.name), desc.dsc_dtype,
+			desc.isText() ? desc.getTextType() : ttype_none);
+		idx->idx_rpt[i].idx_length = segment.length;
+	}
+}
+
+void DeclareLocalTableNode::createFrameIndexes(thread_db* tdbb, Request* request) const
+{
+	if (indexes.isEmpty())
+		return;
+
+	fb_assert(relation);
+
+	const auto frameId = request->getLocalTableInstanceId(tdbb);
+	AutoSetRestore<FB_UINT64> autoFrameId(&tdbb->tdbb_temp_frame_id, frameId);
+	relation->getPages(tdbb);
+
+	const auto transaction = request->req_transaction ?
+		request->req_transaction : tdbb->getAttachment()->getSysTransaction();
+
+	for (FB_SIZE_T indexId = 0; indexId < indexes.getCount(); ++indexId)
+		createFrameIndex(tdbb, indexId, transaction);
+}
+
+void DeclareLocalTableNode::createFrameIndex(thread_db* tdbb, FB_SIZE_T indexId, jrd_tra* transaction) const
+{
+	// Frame relations are statement-owned and are not visible through the metadata cache used by
+	// IDX_create_index's worker attachment, so create their empty indexes synchronously here.
+	index_desc idx;
+	getIndexDescription(tdbb, indexId, &idx);
+
+	const auto& index = indexes[indexId];
+	const auto& indexName = index.name;
+	SelectivityList selectivity(*tdbb->getDefaultPool());
+
+	const auto dbb = tdbb->getDatabase();
+	const auto nullIndLen = !(idx.idx_flags & idx_descending) && idx.idx_count == 1 ? 1 : 0;
+	const auto keyLength = ROUNDUP(BTR_key_length(tdbb, relation, &idx) + nullIndLen, sizeof(SINT64));
+
+	if (keyLength >= dbb->getMaxIndexKeyLength())
+		ERR_post(Arg::Gds(isc_no_meta_update) << Arg::Gds(isc_keytoobig) << indexName.toQuotedString());
+
+	sort_key_def keyDesc[2];
+	keyDesc[0].setSkdLength(SKD_bytes, keyLength);
+	keyDesc[0].skd_flags = SKD_ascending;
+	keyDesc[0].setSkdOffset();
+	keyDesc[0].skd_vary_offset = 0;
+	keyDesc[1].setSkdLength(SKD_int64, sizeof(RecordNumber));
+	keyDesc[1].skd_flags = SKD_ascending;
+	keyDesc[1].setSkdOffset(keyDesc);
+	keyDesc[1].skd_vary_offset = 0;
+
+	PartitionedSort sort(dbb, &transaction->tra_sorts);
+
+	IndexCreation creation(IdxCreate::AtOnce, relation, &idx, QualifiedName(indexName), transaction);
+	creation.sort = &sort;
+	creation.key_desc = keyDesc;
+	creation.key_length = keyLength;
+	creation.nullIndLen = nullIndLen;
+	creation.dup_recno = -1;
+	creation.duplicates.setValue(0);
+
+	BTR_reserve_slot(tdbb, creation);
+
+	const auto scb = FB_NEW_POOL(transaction->tra_sorts.getPool())
+		Sort(dbb, &transaction->tra_sorts, keyLength + sizeof(index_sort_record), 2, 1, keyDesc, nullptr, nullptr);
+	sort.addPartition(scb);
+	sort.buildMergeTree();
+	BTR_create(tdbb, creation, selectivity);
+}
+
+void DeclareLocalTableNode::reset(thread_db* tdbb, Request* request) const
+{
+	if (relation)
+	{
+		const auto permanent = relation->getPermanent();
+		const auto tempInstanceId = request->getLocalTableInstanceId(tdbb);
+		const auto transaction = request->req_transaction;
+
+		try
+		{
+			{	// scope
+				// getTempPages() resolves frame relation pages using tdbb_temp_frame_id
+				AutoSetRestore<FB_UINT64> autoFrameId(&tdbb->tdbb_temp_frame_id, tempInstanceId);
+				permanent->deletePages(tdbb, tempInstanceId);
+			}
+
+			if (transaction)
+				transaction->discardTempFrameActions(relation, tempInstanceId);
+		}
+		catch (const Exception&)
+		{
+			fb_assert(false);
+
+			if (transaction)
+			{
+				try
+				{
+					transaction->discardTempFrameActions(relation, tempInstanceId);
+				}
+				catch (const Exception&)
+				{
+					// Preserve the original frame teardown error.
+					fb_assert(false);
+				}
+			}
+
+			for (auto current = transaction; current; current = current->tra_outer)
+				current->tra_flags |= TRA_invalidated;
+
+			throw;
+		}
+	}
+}
+
+void DeclareLocalTableNode::destroyRelation(thread_db* tdbb) const
+{
+	if (relation)
+	{
+		const auto permanent = relation->getPermanent();
+		permanent->freePages(tdbb);
+		Cached::Relation::cleanup(tdbb, permanent);
+		relation = nullptr;
+	}
 }
 
 
@@ -1537,7 +2672,7 @@ DmlNode* DeclareSubFuncNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 		CompilerScratch* const subCsb = node->subCsb =
 			FB_NEW_POOL(csb->csb_pool) CompilerScratch(csb->csb_pool, csb);
 
-		subCsb->csb_g_flags |= csb_subroutine | (csb->csb_g_flags & csb_get_dependencies);
+		subCsb->csb_g_flags |= csb_subroutine | (csb->csb_g_flags & (csb_get_dependencies | csb_search_system_schema));
 		subCsb->csb_blr_reader = csb->csb_blr_reader;
 
 		BlrReader& reader = subCsb->csb_blr_reader;
@@ -1547,11 +2682,13 @@ DmlNode* DeclareSubFuncNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 		if (type != SUB_ROUTINE_TYPE_PSQL)
 			PAR_syntax_error(csb, "sub function type");
 
-		UCHAR deterministic = reader.getByte();
-		if (deterministic != 0 && deterministic != 1)
-			PAR_syntax_error(csb, "sub function deterministic");
+		UCHAR flags = reader.getByte();
+		if (flags & ~(blr_subfunc_decl_flag_deterministic | blr_subfunc_decl_flag_aggregate))
+			PAR_syntax_error(csb, "sub function flags");
 
-		subFunc->fun_deterministic = deterministic == 1;
+		subFunc->fun_deterministic = flags & blr_subfunc_decl_flag_deterministic;
+		subFunc->fun_aggregate = flags & blr_subfunc_decl_flag_aggregate;
+		node->aggregate = subFunc->fun_aggregate;
 
 		USHORT defaultCount = 0;
 		parseParameters(tdbb, pool, subCsb, subFunc->getInputFields(), &defaultCount);
@@ -1604,7 +2741,8 @@ DmlNode* DeclareSubFuncNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 
 bool DeclareSubFuncNode::isForwardDecl() const
 {
-	return !dsqlBlock || !dsqlBlock->body;
+	return !dsqlBlock || (!aggregate && !dsqlBlock->body) ||
+		(aggregate && !aggregateOnAccumulateBody && !aggregateOnGroupBody);
 }
 
 void DeclareSubFuncNode::parseParameters(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb,
@@ -1647,7 +2785,12 @@ string DeclareSubFuncNode::internalPrint(NodePrinter& printer) const
 
 	NODE_PRINT(printer, name);
 	NODE_PRINT(printer, dsqlDeterministic);
+	NODE_PRINT(printer, aggregate);
 	NODE_PRINT(printer, dsqlBlock);
+	NODE_PRINT(printer, aggregateOnStartBody);
+	NODE_PRINT(printer, aggregateOnAccumulateBody);
+	NODE_PRINT(printer, aggregateOnGroupBody);
+	NODE_PRINT(printer, aggregateOnFinishBody);
 
 	return "DeclareSubFuncNode";
 }
@@ -1666,6 +2809,7 @@ DeclareSubFuncNode* DeclareSubFuncNode::dsqlPass(DsqlCompilerScratch* dsqlScratc
 
 	dsqlFunction->udf_flags = UDF_subfunc;
 	dsqlFunction->udf_name.object = name;
+	dsqlFunction->udf_aggregate = aggregate;
 
 	fb_assert(dsqlBlock->returns.getCount() == 1);
 	auto returnType = dsqlBlock->returns[0]->type;
@@ -1679,6 +2823,9 @@ DeclareSubFuncNode* DeclareSubFuncNode::dsqlPass(DsqlCompilerScratch* dsqlScratc
 
 	if (dsqlDeterministic)
 		dsqlSignature.flags |= Signature::FLAG_DETERMINISTIC;
+
+	if (aggregate)
+		dsqlSignature.flags |= Signature::FLAG_AGGREGATE;
 
 	SignatureParameter sigRet(pool);
 	sigRet.type = 1;
@@ -1774,7 +2921,20 @@ DeclareSubFuncNode* DeclareSubFuncNode::dsqlPass(DsqlCompilerScratch* dsqlScratc
 		DsqlCompilerScratch::FLAG_SUB_ROUTINE |
 		(dsqlScratch->flags & DsqlCompilerScratch::FLAG_DDL);
 
-	dsqlBlock = dsqlBlock->dsqlPass(blockScratch);
+	if (!aggregate)
+		dsqlBlock = dsqlBlock->dsqlPass(blockScratch);
+	else
+	{
+		blockScratch->compileAggregateFunction(
+			dsqlBlock->parameters,
+			dsqlBlock->returns[0],
+			dsqlBlock->localDeclList,
+			aggregateOnStartBody,
+			aggregateOnAccumulateBody,
+			aggregateOnGroupBody,
+			aggregateOnFinishBody,
+			true);
+	}
 
 	return this;
 }
@@ -1784,13 +2944,16 @@ void DeclareSubFuncNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	if (isForwardDecl())
 		return;
 
-	GEN_statement(blockScratch, dsqlBlock);
+	if (!aggregate)
+		GEN_statement(blockScratch, dsqlBlock);
 
 	dsqlScratch->appendUChar(blr_subfunc_decl);
 	dsqlScratch->appendNullString(name.c_str());
 
 	dsqlScratch->appendUChar(SUB_ROUTINE_TYPE_PSQL);
-	dsqlScratch->appendUChar(dsqlDeterministic ? 1 : 0);
+	dsqlScratch->appendUChar(
+		(dsqlDeterministic ? blr_subfunc_decl_flag_deterministic : 0) |
+		(aggregate ? blr_subfunc_decl_flag_aggregate : 0));
 
 	genParameters(dsqlScratch, dsqlBlock->parameters);
 	genParameters(dsqlScratch, dsqlBlock->returns);
@@ -1860,7 +3023,7 @@ DmlNode* DeclareSubProcNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 		CompilerScratch* const subCsb = node->subCsb =
 			FB_NEW_POOL(csb->csb_pool) CompilerScratch(csb->csb_pool, csb);
 
-		subCsb->csb_g_flags |= csb_subroutine | (csb->csb_g_flags & csb_get_dependencies);
+		subCsb->csb_g_flags |= csb_subroutine | (csb->csb_g_flags & (csb_get_dependencies | csb_search_system_schema));
 		subCsb->csb_blr_reader = csb->csb_blr_reader;
 
 		BlrReader& reader = subCsb->csb_blr_reader;
@@ -1904,7 +3067,7 @@ DmlNode* DeclareSubProcNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerSc
 			PAR_error(csb, Arg::Gds(isc_prc_out_param_mismatch) << name);
 
 		Format* format = Format::newFormat(pool, paramArray.getCount());
-		subProc->prc_record_format = format;
+		subProc->setRecordFormat(format);
 		format->fmt_length = FLAG_BYTES(format->fmt_count);
 
 		for (USHORT i = 0; i < count - 1u; i += 2u)
@@ -2289,6 +3452,8 @@ DmlNode* EraseNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 	EraseNode* node = FB_NEW_POOL(pool) EraseNode(pool);
 	node->stream = csb->csb_rpt[n].csb_stream;
+	node->localTableNumber = csb->csb_rpt[node->stream].csb_local_table_number;
+	node->localTableOuterDecl = csb->csb_rpt[node->stream].csb_outer_local_table;
 
 	if (csb->csb_blr_reader.peekByte() == blr_marks)
 		node->marks |= PAR_marks(csb);
@@ -2301,13 +3466,19 @@ DmlNode* EraseNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 StmtNode* EraseNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
-	auto relation = dsqlRelation;
-
-	dsqlScratch->qualifyExistingName(relation->dsqlName, obj_relation);
+	NestConst<RelationSourceNode> relation = nodeAs<RelationSourceNode>(dsqlRelation);
+	fb_assert(relation);
 
 	const auto node = FB_NEW_POOL(dsqlScratch->getPool()) EraseNode(dsqlScratch->getPool());
 	node->dsqlCursorName = dsqlCursorName;
 	node->dsqlSkipLocked = dsqlSkipLocked;
+
+	if (relation->dsqlName.schema.hasData() ||
+		relation->dsqlName.package.hasData() ||
+		(dsqlCursorName.hasData() && !dsqlScratch->getLocalTable(relation->dsqlName.object)))
+	{
+		dsqlScratch->qualifyExistingName(relation->dsqlName, obj_relation);
+	}
 
 	if (dsqlCursorName.hasData() && dsqlScratch->isPsql())
 	{
@@ -2365,7 +3536,7 @@ StmtNode* EraseNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		rse->dsqlFlags |= RecordSourceNode::DFLAG_SINGLETON;
 
 	node->dsqlRse = rse;
-	node->dsqlRelation = nodeAs<RelationSourceNode>(rse->dsqlStreams->items[0]);
+	node->dsqlRelation = rse->dsqlStreams->items[0];
 
 	node->dsqlReturning = dsqlProcessReturning(dsqlScratch, node->dsqlRelation->dsqlContext->ctx_relation,
 		dsqlReturning, dsqlCursorName.hasData());
@@ -2519,12 +3690,16 @@ void EraseNode::pass1Erase(thread_db* tdbb, CompilerScratch* csb, EraseNode* nod
 
 		jrd_rel* const relation = tail->csb_relation(tdbb);
 
-		//// TODO: LocalTableSourceNode
 		if (!relation)
 		{
-			ERR_post(
-				Arg::Gds(isc_wish_list) <<
-				Arg::Gds(isc_random) << "erase local_table");
+			if (tail->csb_local_table_number.has_value())
+			{
+				node->localTableNumber = tail->csb_local_table_number;
+				node->localTableOuterDecl = tail->csb_outer_local_table;
+				return;
+			}
+
+			ERR_post(Arg::Gds(isc_wish_list) << Arg::Gds(isc_random) << "erase non-relation source");
 		}
 
 		view = relation->isView() ? relation : view;
@@ -2635,6 +3810,8 @@ EraseNode* EraseNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 		forNode = pass2FindForNode(parentStmt, stream);
 
 	csb->csb_rpt[stream].csb_flags |= csb_update;
+	outerStream = csb->csb_rpt[stream].csb_outer_stream;
+	markOuterStreamUpdate(csb, stream);
 
 	impureOffset = csb->allocImpure<impure_state>();
 
@@ -2691,8 +3868,35 @@ const StmtNode* EraseNode::erase(thread_db* tdbb, Request* request, WhichTrigger
 	impure_state* impure = request->getImpure<impure_state>(impureOffset);
 
 	jrd_tra* transaction = request->req_transaction;
-	record_param* rpb = &request->req_rpb[stream];
+
+	// The record of a main routine cursor stream is in the main routine request, and its
+	// memory should be allocated there.
+	const auto rpbRequest = outerStream.has_value() ? request->getMainRequest() : request;
+	std::optional<Jrd::ContextPoolHolder> rpbPoolHolder;
+
+	if (outerStream.has_value())
+		rpbPoolHolder.emplace(tdbb, rpbRequest->req_pool);
+
+	record_param* rpb = &rpbRequest->req_rpb[outerStream.value_or(stream)];
 	jrd_rel* relation = rpb->rpb_relation;
+	Request* localTableRequest = request;
+	const DeclareLocalTableNode* localTable = nullptr;
+
+	if (localTableNumber.has_value())
+	{
+		localTableRequest = request->getLocalTableRequest(localTableOuterDecl);
+		localTable = request->getStatement()->localTables[localTableNumber.value()];
+
+		if (localTable->useLtt)
+		{
+			transaction = localTableRequest->getLocalTableTransaction();
+
+			if (!relation)
+				relation = rpb->rpb_relation = localTable->getRelation(tdbb, localTableRequest);
+		}
+	}
+
+	AutoLocalTableContext autoTransaction(tdbb, request, localTable, localTableRequest, transaction);
 
 	switch (request->req_operation)
 	{
@@ -2706,8 +3910,11 @@ const StmtNode* EraseNode::erase(thread_db* tdbb, Request* request, WhichTrigger
 			if (!statement)
 				break;
 
-			const Format* format = rpb->rpb_relation->currentFormat(tdbb);
-			Record* record = VIO_record(tdbb, rpb, format, tdbb->getDefaultPool());
+			const Format* format = relation ? rpb->rpb_relation->currentFormat(tdbb) : localTable->format.getObject();
+			Record* record = relation ? VIO_record(tdbb, rpb, format, tdbb->getDefaultPool()) : rpb->rpb_record;
+
+			if (!record)
+				record = rpb->rpb_record = FB_NEW_POOL(*tdbb->getDefaultPool()) Record(*tdbb->getDefaultPool(), format);
 
 			rpb->rpb_address = record->getData();
 			rpb->rpb_length = format->fmt_length;
@@ -2730,27 +3937,29 @@ const StmtNode* EraseNode::erase(thread_db* tdbb, Request* request, WhichTrigger
 	}
 
 	request->req_operation = Request::req_return;
-	RLCK_reserve_relation(tdbb, transaction, relation->getPermanent(), true);
+
+	if (relation)
+		RLCK_reserve_relation(tdbb, transaction, relation->getPermanent(), true);
 
 	if (rpb->rpb_runtime_flags & RPB_just_deleted)
 		return parentStmt;
 
-	if (rpb->rpb_number.isBof() || (!relation->isView() && !rpb->rpb_number.isValid()))
+	if (rpb->rpb_number.isBof() || ((relation ? !relation->isView() : true) && !rpb->rpb_number.isValid()))
 		ERR_post(Arg::Gds(isc_no_cur_rec));
 
-	if (forNode && forNode->isWriteLockMode(request))
+	if (relation && forNode && forNode->isWriteLockMode(request))
 	{
 		forceWriteLock(tdbb, rpb, transaction);
 		return parentStmt;
 	}
 
-	if (forNode && (marks & StmtNode::MARK_MERGE))
+	if (relation && forNode && (marks & StmtNode::MARK_MERGE))
 		forNode->checkRecordUpdated(tdbb, request, rpb);
 
 	// If the stream was sorted, the various fields in the rpb are probably junk.
 	// Just to make sure that everything is cool, refetch and release the record.
 
-	if (rpb->rpb_runtime_flags & RPB_refetch)
+	if (relation && (rpb->rpb_runtime_flags & RPB_refetch))
 	{
 		VIO_refetch_record(tdbb, rpb, transaction, false, false);
 		rpb->rpb_runtime_flags &= ~RPB_refetch;
@@ -2765,10 +3974,18 @@ const StmtNode* EraseNode::erase(thread_db* tdbb, Request* request, WhichTrigger
 	// transaction and delete should be skipped.
 	const bool skipLocked = rpb->rpb_stream_flags & RPB_s_skipLocked;
 	CondSavepointAndMarker spPreTriggers(tdbb, transaction,
-		skipLocked && !(transaction->tra_flags & TRA_system) && relation->rel_triggers[TRIGGER_PRE_ERASE]);
+		relation && skipLocked && !(transaction->tra_flags & TRA_system) && relation->rel_triggers[TRIGGER_PRE_ERASE]);
 
 	// Handle pre-operation trigger.
-	preModifyEraseTriggers(tdbb, relation->rel_triggers[TRIGGER_PRE_ERASE], whichTrig, rpb, NULL, TRIGGER_DELETE);
+	if (relation)
+		preModifyEraseTriggers(tdbb, relation->rel_triggers[TRIGGER_PRE_ERASE], whichTrig, rpb, NULL, TRIGGER_DELETE);
+
+	if (!relation)
+	{
+		fb_assert(localTable);
+		fb_assert(false);
+		ERR_post(Arg::Gds(isc_wish_list));
+	}
 
 	if (auto* extFile = relation->getExtFile())
 		extFile->erase(rpb, transaction);
@@ -2808,28 +4025,28 @@ const StmtNode* EraseNode::erase(thread_db* tdbb, Request* request, WhichTrigger
 	spPreTriggers.release();
 
 	// Handle post operation trigger.
-	if ((relation->rel_triggers[TRIGGER_POST_ERASE] || relation->isSystem()) && whichTrig != PRE_TRIG)
+	if (relation && (relation->rel_triggers[TRIGGER_POST_ERASE] || relation->isSystem()) && whichTrig != PRE_TRIG)
 	{
 		EXE_execute_triggers(tdbb, relation->rel_triggers[TRIGGER_POST_ERASE], rpb, NULL, TRIGGER_DELETE, POST_TRIG);
 	}
 
-	if (forNode && (marks & StmtNode::MARK_MERGE))
+	if (relation && forNode && (marks & StmtNode::MARK_MERGE))
 		forNode->setRecordUpdated(tdbb, request, rpb);
 
 	// Call IDX_erase (which checks constraints) after all post erase triggers have fired.
 	// This is required for cascading referential integrity, which can be implemented as
 	// post_erase triggers.
 
-	if (!relation->isView())
+	if (!relation || !relation->isView())
 	{
-		if (!relation->getExtFile() && !relation->isVirtual())
+		if (relation && !relation->getExtFile() && !relation->isVirtual())
 			IDX_erase(tdbb, rpb, transaction);
 
 		// Mark this rpb as already deleted to skip the subsequent attempts
 		rpb->rpb_runtime_flags |= RPB_just_deleted;
 	}
 
-	if (!relation->isView() || (whichTrig == ALL_TRIGS || whichTrig == POST_TRIG))
+	if (!relation || !relation->isView() || (whichTrig == ALL_TRIGS || whichTrig == POST_TRIG))
 	{
 		if (!(marks & MARK_AVOID_COUNTERS))
 		{
@@ -3495,6 +4712,8 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	auto& pool = dsqlScratch->getPool();
 
+	SortedObjectsArray<MetaName> namedOutputs;
+
 	if (dsqlCallSyntax && !dsqlScratch->isPsql() && inputSources && inputSources->items.hasData())
 	{
 		const auto positionalArgCount = inputSources->items.getCount() -
@@ -3554,6 +4773,28 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (outputTargets && outputTargets->items.hasData())
 			{
+				// In DSQL, an unresolved :name used as output argument is the same as a question mark.
+				for (auto& target : outputTargets->items)
+				{
+					if (const auto varNode = nodeAs<VariableNode>(target);
+						varNode &&
+						varNode->dsqlNamedParamIndex &&
+						!dsqlScratch->mainScratch &&
+						!dsqlScratch->resolveVariable(varNode->dsqlName))
+					{
+						if (namedOutputs.exist(varNode->dsqlName))
+						{
+							ERRD_post(
+								Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+								Arg::Gds(isc_dsql_named_param_output_conflict) <<
+									Arg::Str(varNode->dsqlName.toQuotedString()));
+						}
+
+						namedOutputs.add(varNode->dsqlName);
+						target = FB_NEW_POOL(pool) ParameterNode(pool);
+					}
+				}
+
 				auto targetArgIt = outputTargets->items.begin();
 				const auto targetArgEnd = outputTargets->items.end();
 				const auto positionalArgCount = outputTargets->items.getCount() -
@@ -3694,6 +4935,22 @@ ExecProcedureNode* ExecProcedureNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (mismatchStatus.hasData())
 				status_exception::raise(Arg::Gds(isc_prcmismat) << dsqlName.toQuotedString() << mismatchStatus);
+		}
+	}
+
+	// A named output argument cannot also be an input parameter.
+
+	if (namedOutputs.hasData())
+	{
+		for (const auto parameter : dsqlScratch->getDsqlStatement()->getSendMsg()->msg_parameters)
+		{
+			if (parameter->par_name.hasData() && namedOutputs.exist(parameter->par_name))
+			{
+				ERRD_post(
+					Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+					Arg::Gds(isc_dsql_named_param_output_conflict) <<
+						Arg::Str(parameter->par_name.toQuotedString()));
+			}
 		}
 	}
 
@@ -5079,15 +6336,25 @@ ExecBlockNode* ExecBlockNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 		newParam->type->fld_id = paramIt - node->parameters.begin();
 
+		dsql_var* variable = nullptr;
+
 		if (!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_SUB_ROUTINE))
 		{
 			newParam->type->resolve(dsqlScratch);
 
-			dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
+			variable = dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
 				dsql_var::TYPE_INPUT, 0, (USHORT) (2 * index), index);
 		}
 
 		newParam->parameterExpr = doDsqlPass(dsqlScratch, newParam->parameterExpr);
+
+		// A named parameter may be shared by more than one input, so the input must be read
+		// from the message item of its parameter.
+		if (const auto paramNode = nodeAs<ParameterNode>(newParam->parameterExpr);
+			variable && paramNode && paramNode->dsqlParameter)
+		{
+			variable->msgItem = paramNode->dsqlParameter->par_parameter;
+		}
 
 		if (newParam->defaultClause)
 			newParam->defaultClause->value = doDsqlPass(dsqlScratch, newParam->defaultClause->value);
@@ -5249,7 +6516,11 @@ void ExecBlockNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	dsqlScratch->setPsql(true);
 
 	if (localDeclList)
+	{
+		// Outer objects used in the declarations should be mapped before them.
+		dsqlScratch->putOuterMaps();
 		localDeclList->genBlr(dsqlScratch);
+	}
 
 	dsqlScratch->loopLevel = 0;
 
@@ -5656,6 +6927,17 @@ void ExceptionNode::setError(thread_db* tdbb) const
 //--------------------
 
 
+ExitNode* ExitNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
+{
+	if (dsqlScratch->aggregatePhase == AggregateFunctionPhase::GROUP)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-204) <<
+			Arg::Gds(isc_dsql_agg_exit_group));
+	}
+
+	return this;
+}
+
 string ExitNode::internalPrint(NodePrinter& printer) const
 {
 	StmtNode::internalPrint(printer);
@@ -5664,8 +6946,22 @@ string ExitNode::internalPrint(NodePrinter& printer) const
 
 void ExitNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
-	dsqlScratch->appendUChar(blr_leave);
-	dsqlScratch->appendUChar(0);
+	if (dsqlScratch->aggregatePhaseReturn)
+	{
+		dsqlScratch->appendUChar(blr_begin);
+
+		if (flags & FLAG_LINE_COLUMN)
+			dsqlScratch->putDebugSrcInfo(line, column);
+
+		dsqlScratch->appendUChar(blr_leave);
+		dsqlScratch->appendUChar((UCHAR) dsqlScratch->aggregatePhaseLabel);
+		dsqlScratch->appendUChar(blr_end);
+	}
+	else
+	{
+		dsqlScratch->appendUChar(blr_leave);
+		dsqlScratch->appendUChar(0);
+	}
 }
 
 
@@ -5792,7 +7088,7 @@ void ForNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 		dsqlScratch->appendUChar(dsqlLabelNumber);
 
 		// Put src info for blr_for.
-		if (hasLineColumn)
+		if (flags & FLAG_LINE_COLUMN)
 			dsqlScratch->putDebugSrcInfo(line, column);
 	}
 
@@ -5856,7 +7152,7 @@ StmtNode* ForNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 
 StmtNode* ForNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 {
-	AutoSetCurrentCursorId autoSetCurrentCursorId(csb);
+	AutoSetCurrentCursorId autoSetCurrentCursorId(csb, true);
 
 	rse->pass2Rse(tdbb, csb);
 
@@ -5928,7 +7224,7 @@ const StmtNode* ForNode::execute(thread_db* tdbb, Request* request, ExeState* /*
 
 		case Request::req_sync:
 			{
-				if (hasLineColumn)
+				if (flags & FLAG_LINE_COLUMN)
 				{
 					request->req_src_line = line;
 					request->req_src_column = column;
@@ -6160,7 +7456,7 @@ void ForRangeNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	fb_assert(dsqlLabelNumber < MAX_UCHAR);
 	dsqlScratch->appendUChar((UCHAR) dsqlLabelNumber);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_for_range);
@@ -6501,7 +7797,7 @@ LineColumnNode* LineColumnNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 	statement->line = line;
 	statement->column = column;
-	statement->hasLineColumn = true;
+	statement->flags |= FLAG_LINE_COLUMN;
 
 	return this;
 }
@@ -6559,6 +7855,8 @@ void LocalDeclarationsNode::checkUniqueFieldsNames(const LocalDeclarationsNode* 
 				name = varNode->dsqlDef->name.c_str();
 			else if (auto cursorNode = nodeAs<DeclareCursorNode>(statement))
 				name = cursorNode->dsqlName.c_str();
+			else if (auto tableNode = nodeAs<DeclareLocalTableNode>(statement))
+				name = tableNode->dsqlName.c_str();
 			else if (nodeAs<DeclareSubProcNode>(statement) || nodeAs<DeclareSubFuncNode>(statement))
 				continue;
 
@@ -6634,6 +7932,7 @@ void LocalDeclarationsNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 			DsqlDescMaker::fromField(&variable->desc, variable->field);
 		}
 		else if (nodeIs<DeclareCursorNode>(parameter) ||
+			nodeIs<DeclareLocalTableNode>(parameter) ||
 			nodeIs<DeclareSubProcNode>(parameter) ||
 			nodeIs<DeclareSubFuncNode>(parameter))
 		{
@@ -6643,6 +7942,10 @@ void LocalDeclarationsNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 		else
 			fb_assert(false);
 	}
+
+	// Outer objects used in variable initializers (passed in putLocalVariableDecl) should be
+	// mapped before them.
+	dsqlScratch->putOuterMaps();
 
 	for (const auto parameter : statements)
 	{
@@ -6732,7 +8035,7 @@ void LoopNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	dsqlScratch->appendUChar(blr_loop);
 	dsqlScratch->appendUChar(blr_begin);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_if);
@@ -6789,10 +8092,28 @@ const StmtNode* LoopNode::execute(thread_db* /*tdbb*/, Request* request, ExeStat
 
 StmtNode* MergeNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
+	// Clauses of the same kind are evaluated in order and the first qualifying one is used,
+	// so any clause after an unconditional one is unreachable.
+	const auto checkUnreachable = [](const auto& clauses, const char* kind)
+	{
+		for (FB_SIZE_T i = 0; i + 1 < clauses.getCount(); ++i)
+		{
+			if (!clauses[i].condition)
+			{
+				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+						  Arg::Gds(isc_dsql_merge_unreachable_when) << kind);
+			}
+		}
+	};
+
+	checkUnreachable(whenMatched, "MATCHED");
+	checkUnreachable(whenNotMatchedByTarget, "NOT MATCHED BY TARGET");
+	checkUnreachable(whenNotMatchedBySource, "NOT MATCHED BY SOURCE");
+
 	auto& pool = dsqlScratch->getPool();
 
 	RecordSourceNode* source = usingClause;		// USING
-	RelationSourceNode* target = relation;		// INTO
+	RecordSourceNode* target = relation;		// INTO
 
 	// Build a join between USING and INTO tables.
 	const auto join = FB_NEW_POOL(pool) RseNode(pool);
@@ -6831,7 +8152,7 @@ StmtNode* MergeNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	// Get the already processed relations.
 	const auto processedRse = nodeAs<RseNode>(mergeNode->rse->dsqlStreams->items[0]);
 	source = processedRse->dsqlStreams->items[0];
-	target = nodeAs<RelationSourceNode>(processedRse->dsqlStreams->items[1]);
+	target = processedRse->dsqlStreams->items[1];
 
 	mergeNode->oldContext = dsqlGetContext(target);
 
@@ -7299,7 +8620,7 @@ void MergeNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	}
 
 	// Put src info for blr_for.
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	// Generate FOR loop
@@ -7756,12 +9077,17 @@ DmlNode* ModifyNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* c
 
 	tail = CMP_csb_element(csb, newStream);
 	tail->csb_relation = csb->csb_rpt[orgStream].csb_relation;
+	tail->csb_format = csb->csb_rpt[orgStream].csb_format;
+	tail->csb_local_table_number = csb->csb_rpt[orgStream].csb_local_table_number;
+	tail->csb_outer_local_table = csb->csb_rpt[orgStream].csb_outer_local_table;
 
 	// Make the node and parse the sub-expression.
 
 	ModifyNode* node = FB_NEW_POOL(pool) ModifyNode(pool);
 	node->orgStream = orgStream;
 	node->newStream = newStream;
+	node->localTableNumber = csb->csb_rpt[orgStream].csb_local_table_number;
+	node->localTableOuterDecl = csb->csb_rpt[orgStream].csb_outer_local_table;
 
 	if (csb->csb_blr_reader.peekByte() == blr_marks)
 		node->marks |= PAR_marks(csb);
@@ -7798,7 +9124,13 @@ StmtNode* ModifyNode::internalDsqlPass(DsqlCompilerScratch* dsqlScratch, bool up
 
 	NestConst<RelationSourceNode> relation = nodeAs<RelationSourceNode>(dsqlRelation);
 	fb_assert(relation);
-	dsqlScratch->qualifyExistingName(relation->dsqlName, obj_relation);
+
+	if (relation->dsqlName.schema.hasData() ||
+		relation->dsqlName.package.hasData() ||
+		(dsqlCursorName.hasData() && !dsqlScratch->getLocalTable(relation->dsqlName.object)))
+	{
+		dsqlScratch->qualifyExistingName(relation->dsqlName, obj_relation);
+	}
 
 	NestConst<ValueExprNode>* ptr;
 
@@ -8118,12 +9450,17 @@ void ModifyNode::pass1Modify(thread_db* tdbb, CompilerScratch* csb, ModifyNode* 
 
 		jrd_rel* const relation = tail->csb_relation(tdbb);
 
-		//// TODO: LocalTableSourceNode
 		if (!relation)
 		{
-			ERR_post(
-				Arg::Gds(isc_wish_list) <<
-				Arg::Gds(isc_random) << "modify local_table");
+			if (tail->csb_local_table_number.has_value())
+			{
+				node->localTableNumber = tail->csb_local_table_number;
+				node->localTableOuterDecl = tail->csb_outer_local_table;
+				makeValidation(tdbb, csb, newStream, node->validations);
+				return;
+			}
+
+			ERR_post(Arg::Gds(isc_wish_list) << Arg::Gds(isc_random) << "modify non-relation source");
 		}
 
 		view = relation->isView() ? relation : view;
@@ -8258,6 +9595,9 @@ ModifyNode* ModifyNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 	if (!(marks & StmtNode::MARK_POSITIONED))
 		forNode = pass2FindForNode(parentStmt, orgStream);
 
+	outerOrgStream = csb->csb_rpt[orgStream].csb_outer_stream;
+	markOuterStreamUpdate(csb, orgStream);
+
 	impureOffset = csb->allocImpure<impure_state>();
 
 	return this;
@@ -8315,10 +9655,44 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 	jrd_tra* transaction = request->req_transaction;
 	impure_state* impure = request->getImpure<impure_state>(impureOffset);
 
-	record_param* orgRpb = &request->req_rpb[orgStream];
+	// The record of a main routine cursor stream is in the main routine request, and its
+	// memory should be allocated there. The new record is also allocated there, as VIO mixes
+	// structures of both records.
+	// As the pool holder covers the whole function, newRpb->rpb_record of this (subroutine)
+	// request also lives in the main routine request pool. That is safe because records are
+	// reused between executions and Statement::release releases the sub-statements (and their
+	// requests) before the main statement requests and pools.
+	const auto orgRequest = outerOrgStream.has_value() ? request->getMainRequest() : request;
+	std::optional<Jrd::ContextPoolHolder> orgPoolHolder;
+
+	if (outerOrgStream.has_value())
+		orgPoolHolder.emplace(tdbb, orgRequest->req_pool);
+
+	record_param* orgRpb = &orgRequest->req_rpb[outerOrgStream.value_or(orgStream)];
 	jrd_rel* relation = orgRpb->rpb_relation;
 
 	record_param* newRpb = &request->req_rpb[newStream];
+
+	const auto localTableRequest = request->getLocalTableRequest(localTableOuterDecl);
+	const auto localTable = localTableNumber.has_value() ?
+		request->getStatement()->localTables[localTableNumber.value()] : nullptr;
+
+	if (localTable && localTable->useLtt)
+	{
+		transaction = localTableRequest->getLocalTableTransaction();
+
+		if (!relation)
+			relation = orgRpb->rpb_relation = localTable->getRelation(tdbb, localTableRequest);
+
+		if (!newRpb->rpb_relation)
+			newRpb->rpb_relation = relation;
+
+		const auto tempInstanceId = localTableRequest->getLocalTableInstanceId(tdbb);
+		orgRpb->rpb_temp_instance_id = tempInstanceId;
+		newRpb->rpb_temp_instance_id = tempInstanceId;
+	}
+
+	AutoLocalTableContext autoTransaction(tdbb, request, localTable, localTableRequest, transaction);
 
 	switch (request->req_operation)
 	{
@@ -8326,7 +9700,7 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 			if (!(marks & MARK_AVOID_COUNTERS))
 				request->req_records_affected.bumpModified(false);
 
-			if (impure->sta_state == 0 && forNode && forNode->isWriteLockMode(request))
+			if (relation && impure->sta_state == 0 && forNode && forNode->isWriteLockMode(request))
 				request->req_operation = Request::req_return;
 			else
 				break;
@@ -8345,7 +9719,7 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 
 			if (impure->sta_state == 0)
 			{
-				if (forNode && forNode->isWriteLockMode(request))
+				if (relation && forNode && forNode->isWriteLockMode(request))
 				{
 					forceWriteLock(tdbb, orgRpb, transaction);
 					return parentStmt;
@@ -8361,13 +9735,27 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 				// transaction and update should be skipped.
 				const bool skipLocked = orgRpb->rpb_stream_flags & RPB_s_skipLocked;
 				CondSavepointAndMarker spPreTriggers(tdbb, transaction,
-					skipLocked && !(transaction->tra_flags & TRA_system) && relation->rel_triggers[TRIGGER_PRE_MODIFY]);
+					relation && skipLocked && !(transaction->tra_flags & TRA_system) &&
+					relation->rel_triggers[TRIGGER_PRE_MODIFY]);
 
-				preModifyEraseTriggers(tdbb, relation->rel_triggers[TRIGGER_PRE_MODIFY], whichTrig, orgRpb, newRpb,
-					TRIGGER_UPDATE);
+				if (relation)
+				{
+					preModifyEraseTriggers(tdbb, relation->rel_triggers[TRIGGER_PRE_MODIFY], whichTrig, orgRpb, newRpb,
+						TRIGGER_UPDATE);
+				}
 
 				if (validations.hasData())
 					validateExpressions(tdbb, validations);
+
+				if (localTable)
+					DeclareLocalTableNode::validateRecord(localTable, newRpb->rpb_record);
+
+				if (!relation)
+				{
+					fb_assert(localTable && !localTable->useLtt);
+					fb_assert(false);
+					ERR_post(Arg::Gds(isc_wish_list));
+				}
 
 				if (auto* extFile = relation->getExtFile())
 					extFile->modify(orgRpb, newRpb, transaction);
@@ -8404,23 +9792,24 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 				newRpb->rpb_number = orgRpb->rpb_number;
 				newRpb->rpb_number.setValid(true);
 
-				if ((relation->rel_triggers[TRIGGER_POST_MODIFY] || relation->isSystem()) && whichTrig != PRE_TRIG)
+				if (relation && (relation->rel_triggers[TRIGGER_POST_MODIFY] || relation->isSystem()) &&
+					whichTrig != PRE_TRIG)
 				{
 					EXE_execute_triggers(tdbb, relation->rel_triggers[TRIGGER_POST_MODIFY], orgRpb, newRpb,
 						TRIGGER_UPDATE, POST_TRIG);
 				}
 
-				if (forNode && (marks & StmtNode::MARK_MERGE))
+				if (relation && forNode && (marks & StmtNode::MARK_MERGE))
 					forNode->setRecordUpdated(tdbb, request, orgRpb);
 
 				// Now call IDX_modify_check_constrints after all post modify triggers
 				// have fired.  This is required for cascading referential integrity,
 				// which can be implemented as post_erase triggers.
 
-				if (!relation->getExtFile() && !relation->isView() && !relation->isVirtual())
+				if (relation && !relation->getExtFile() && !relation->isView() && !relation->isVirtual())
 					IDX_modify_check_constraints(tdbb, orgRpb, newRpb, transaction);
 
-				if (!relation->isView() ||
+				if (!relation || !relation->isView() ||
 					(!subMod && (whichTrig == ALL_TRIGS || whichTrig == POST_TRIG)))
 				{
 					if (!(marks & MARK_AVOID_COUNTERS))
@@ -8440,9 +9829,18 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 
 			if (whichTrig != PRE_TRIG)
 			{
-				Record* orgRecord = orgRpb->rpb_record;
-				orgRpb->rpb_record = newRpb->rpb_record;
-				newRpb->rpb_record = orgRecord;
+				if (outerOrgStream.has_value())
+				{
+					// Do not move records between requests, copy it instead.
+					const Record* newRecord = newRpb->rpb_record;
+					VIO_record(tdbb, orgRpb, newRecord->getFormat(), tdbb->getDefaultPool())->copyFrom(newRecord);
+				}
+				else
+				{
+					Record* orgRecord = orgRpb->rpb_record;
+					orgRpb->rpb_record = newRpb->rpb_record;
+					newRpb->rpb_record = orgRecord;
+				}
 			}
 			return parentStmt;
 
@@ -8451,7 +9849,8 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 	}
 
 	impure->sta_state = 0;
-	RLCK_reserve_relation(tdbb, transaction, relation->getPermanent(), true);
+	if (relation)
+		RLCK_reserve_relation(tdbb, transaction, relation->getPermanent(), true);
 
 	if (orgRpb->rpb_runtime_flags & RPB_just_deleted)
 	{
@@ -8459,17 +9858,17 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 		return parentStmt;
 	}
 
-	if (orgRpb->rpb_number.isBof() || (!relation->isView() && !orgRpb->rpb_number.isValid()))
+	if (orgRpb->rpb_number.isBof() || ((relation ? !relation->isView() : true) && !orgRpb->rpb_number.isValid()))
 		ERR_post(Arg::Gds(isc_no_cur_rec));
 
-	if (forNode && (marks & StmtNode::MARK_MERGE))
+	if (relation && forNode && (marks & StmtNode::MARK_MERGE))
 		forNode->checkRecordUpdated(tdbb, request, orgRpb);
 
 	// If the stream was sorted, the various fields in the rpb are
 	// probably junk.  Just to make sure that everything is cool,
 	// refetch and release the record.
 
-	if (orgRpb->rpb_runtime_flags & RPB_refetch)
+	if (relation && (orgRpb->rpb_runtime_flags & RPB_refetch))
 	{
 		VIO_refetch_record(tdbb, orgRpb, transaction, false, false);
 		orgRpb->rpb_runtime_flags &= ~RPB_refetch;
@@ -8486,8 +9885,12 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 	// exists for the stream and is big enough, and copying fields from the
 	// original record to the new record.
 
-	const Format* const newFormat = newRpb->rpb_relation->currentFormat(tdbb);
-	Record* newRecord = VIO_record(tdbb, newRpb, newFormat, tdbb->getDefaultPool());
+	const Format* const newFormat = relation ? newRpb->rpb_relation->currentFormat(tdbb) : localTable->format.getObject();
+	Record* newRecord = relation ? VIO_record(tdbb, newRpb, newFormat, tdbb->getDefaultPool()) : newRpb->rpb_record;
+
+	if (!newRecord)
+		newRecord = newRpb->rpb_record = FB_NEW_POOL(*tdbb->getDefaultPool()) Record(*tdbb->getDefaultPool(), newFormat);
+
 	newRpb->rpb_address = newRecord->getData();
 	newRpb->rpb_length = newFormat->fmt_length;
 	newRpb->rpb_format_number = newFormat->fmt_version;
@@ -8496,8 +9899,10 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 	if (!orgRecord)
 	{
 		const Format* const orgFormat = newFormat;
-		orgRecord = VIO_record(tdbb, orgRpb, orgFormat, tdbb->getDefaultPool());
+		orgRecord = relation ? VIO_record(tdbb, orgRpb, orgFormat, tdbb->getDefaultPool()) :
+			FB_NEW_POOL(*tdbb->getDefaultPool()) Record(*tdbb->getDefaultPool(), orgFormat);
 		orgRecord->setTransactionNumber(orgRpb->rpb_transaction_nr);
+		orgRpb->rpb_record = orgRecord;
 		orgRpb->rpb_address = orgRecord->getData();
 		orgRpb->rpb_length = orgFormat->fmt_length;
 		orgRpb->rpb_format_number = orgFormat->fmt_version;
@@ -8505,7 +9910,10 @@ const StmtNode* ModifyNode::modify(thread_db* tdbb, Request* request, WhichTrigg
 
 	// Copy the original record to the new record
 
-	VIO_copy_record(tdbb, relation, orgRecord, newRecord);
+	if (relation)
+		VIO_copy_record(tdbb, relation, orgRecord, newRecord);
+	else
+		newRecord->copyDataFrom(orgRecord, true);
 
 	newRpb->rpb_number = orgRpb->rpb_number;
 	newRpb->rpb_number.setValid(true);
@@ -8561,6 +9969,84 @@ DmlNode* OuterMapNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch*
 				break;
 			}
 
+			case blr_outer_map_local_table:
+			{
+				const USHORT outerNumber = blrReader.getWord();
+				const USHORT innerNumber = blrReader.getWord();
+
+				if (outerNumber >= csb->mainCsb->csb_localTables.getCount() ||
+					!csb->mainCsb->csb_localTables[outerNumber])
+				{
+					PAR_error(csb, Arg::Gds(isc_bad_loctab_num) << Arg::Num(outerNumber));
+				}
+
+				if (csb->csb_localTables.getCount() <= innerNumber)
+					csb->csb_localTables.grow(innerNumber + 1);
+
+				if (csb->csb_localTables[innerNumber])
+				{
+					PAR_error(csb, Arg::Gds(isc_random) <<
+						"Invalid blr_outer_map_local_table: inner local table already exists");
+				}
+
+				csb->csb_localTables[innerNumber] = csb->mainCsb->csb_localTables[outerNumber];
+				csb->outerLocalTablesMap.put(innerNumber, outerNumber);
+
+				// Streams of main routine cursors already mapped may be of this local table.
+				for (StreamType stream = 0; stream < csb->csb_n_stream; ++stream)
+				{
+					if (csb->csb_rpt[stream].csb_outer_stream.has_value())
+						setOuterStreamLocalTable(csb, stream);
+				}
+
+				break;
+			}
+
+			case blr_outer_map_cursor:
+			{
+				const USHORT outerNumber = blrReader.getWord();
+				const USHORT innerNumber = blrReader.getWord();
+
+				if (csb->outerCursorsMap.exist(innerNumber))
+				{
+					PAR_error(csb, Arg::Gds(isc_random) <<
+						"Invalid blr_outer_map_cursor: inner cursor already exists");
+				}
+
+				if (innerNumber < csb->csb_cursors.getCount() && csb->csb_cursors[innerNumber])
+				{
+					PAR_error(csb, Arg::Gds(isc_random) <<
+						"Invalid blr_outer_map_cursor: inner cursor number used by blr_dcl_cursor");
+				}
+
+				csb->outerCursorsMap.put(innerNumber, outerNumber);
+				break;
+			}
+
+			case blr_outer_map_context:
+			{
+				// Introduce an inner stream that represents a stream of the main routine.
+				// Its records are read from the main routine request.
+
+				const auto mainCsb = csb->mainCsb;
+				const USHORT outerContext = blrReader.getWord();
+
+				if (outerContext >= mainCsb->csb_rpt.getCount() ||
+					!(mainCsb->csb_rpt[outerContext].csb_flags & csb_used))
+				{
+					PAR_error(csb, Arg::Gds(isc_random) <<
+						"Invalid blr_outer_map_context: outer context does not exist");
+				}
+
+				const StreamType outerStream = mainCsb->csb_rpt[outerContext].csb_stream;
+				const StreamType innerStream = PAR_context2(csb, nullptr);
+
+				// Views of the main routine are expanded only when compiling it, so their
+				// streams are mapped later, in pass1.
+				copyOuterStream(tdbb, csb, innerStream, outerStream, false);
+				break;
+			}
+
 			default:
 				PAR_error(csb, Arg::Gds(isc_random) << "Invalid blr_outer_map sub code");
 		}
@@ -8574,6 +10060,26 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	fb_assert(csb->mainCsb);
 	if (!csb->mainCsb)
 		status_exception::raise(Arg::Gds(isc_random) << "Invalid blr_outer_map. Must be inside subroutine.");
+
+	// A sub-routine may have more than one blr_outer_map, but the maps are processed only once.
+	if (csb->outerMapsProcessed)
+		return this;
+
+	csb->outerMapsProcessed = true;
+
+	// The main routine is already compiled, so get the final information of its streams,
+	// including the ones of its expanded views.
+
+	StreamList innerStreams;
+
+	for (StreamType stream = 0; stream < csb->csb_n_stream; ++stream)
+	{
+		if (csb->csb_rpt[stream].csb_outer_stream.has_value())
+			innerStreams.add(stream);
+	}
+
+	for (const auto stream : innerStreams)
+		copyOuterStream(tdbb, csb, stream, csb->csb_rpt[stream].csb_outer_stream.value(), true);
 
 	for (const auto& [innerNumber, outerNumber] : csb->outerMessagesMap)
 	{
@@ -8601,8 +10107,8 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 
 	for (const auto& [innerNumber, outerNumber] : csb->outerVarsMap)
 	{
-		auto& outerVariables = *csb->mainCsb->csb_variables;
-		if (outerNumber >= outerVariables.count() || !outerVariables[outerNumber])
+		auto* outerVariables = csb->mainCsb->csb_variables;
+		if (!outerVariables || outerNumber >= outerVariables->count() || !(*outerVariables)[outerNumber])
 		{
 			fb_assert(false);
 			status_exception::raise(Arg::Gds(isc_random) <<
@@ -8619,7 +10125,34 @@ OuterMapNode* OuterMapNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 				"Invalid blr_outer_map_variable: inner variable already exist");
 		}
 
-		innerVariables[innerNumber] = outerVariables[outerNumber];
+		innerVariables[innerNumber] = (*outerVariables)[outerNumber];
+	}
+
+	for (const auto& [innerNumber, outerNumber] : csb->outerLocalTablesMap)
+	{
+		if (outerNumber >= csb->mainCsb->csb_localTables.getCount() ||
+			!csb->mainCsb->csb_localTables[outerNumber])
+		{
+			fb_assert(false);
+			status_exception::raise(Arg::Gds(isc_bad_loctab_num) << Arg::Num(outerNumber));
+		}
+
+		const auto outerLocalTable = csb->mainCsb->csb_localTables[outerNumber];
+
+		if (csb->csb_localTables.getCount() <= innerNumber)
+			csb->csb_localTables.grow(innerNumber + 1);
+
+		if (csb->csb_localTables[innerNumber])
+		{
+			if (csb->csb_localTables[innerNumber] != outerLocalTable)
+			{
+				fb_assert(false);
+				status_exception::raise(Arg::Gds(isc_random) <<
+					"Invalid blr_outer_map_local_table: inner local table already exist");
+			}
+		}
+		else
+			csb->csb_localTables[innerNumber] = outerLocalTable;
 	}
 
 	return this;
@@ -9070,6 +10603,16 @@ string StoreNode::internalPrint(NodePrinter& printer) const
 
 void StoreNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
+	if ((dsqlScratch->flags & DsqlCompilerScratch::FLAG_BULK_INSERT) &&
+		dsqlRse && !dsqlReturning && !overrideClause.has_value())
+	{
+		dsqlScratch->appendUChar(blr_bulk_insert);
+		GEN_expr(dsqlScratch, dsqlRse);
+		GEN_expr(dsqlScratch, target);
+		statement->genBlr(dsqlScratch);
+		return;
+	}
+
 	const bool useInternalAutoTrans =
 		(dsqlScratch->flags & DsqlCompilerScratch::FLAG_IN_AUTO_TRANS_BLOCK) &&
 		dsqlReturning && !dsqlScratch->isPsql() && dsqlReturningLocalTableNumber.has_value() &&
@@ -9428,14 +10971,23 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 	record_param* rpb = &request->req_rpb[stream];
 	jrd_rel* relation = rpb->rpb_relation;
 
-	if ((marks & MARK_BULK_INSERT) || request->req_batch_mode)
-		rpb->rpb_stream_flags |= RPB_s_bulk;
-
 	const auto localTableSource = nodeAs<LocalTableSourceNode>(target);
+	const auto localTableRequest = request->getLocalTableRequest(
+		localTableSource && localTableSource->outerDecl);
 	const auto localTable = localTableSource ?
 		request->getStatement()->localTables[localTableSource->tableNumber] :
 		nullptr;
-	const auto localTableImpure = localTable ? localTable->getImpure(tdbb, request) : nullptr;
+	const auto localTableImpure = localTable && !localTable->useLtt ?
+		localTable->getImpure(tdbb, localTableRequest) : nullptr;
+
+	if (localTable && localTable->useLtt)
+	{
+		transaction = localTableRequest->getLocalTableTransaction();
+		relation = rpb->rpb_relation = localTable->getRelation(tdbb, localTableRequest);
+		rpb->rpb_temp_instance_id = localTableRequest->getLocalTableInstanceId(tdbb);
+	}
+
+	AutoLocalTableContext autoTransaction(tdbb, request, localTable, localTableRequest, transaction);
 
 	switch (request->req_operation)
 	{
@@ -9458,7 +11010,8 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 			{
 				SavepointChangeMarker scMarker(transaction);
 
-				if (relation && (relation->rel_triggers[TRIGGER_PRE_STORE] || relation->isSystem()) && whichTrig != POST_TRIG)
+				if (!localTable && relation &&
+					(relation->rel_triggers[TRIGGER_PRE_STORE] || relation->isSystem()) && whichTrig != POST_TRIG)
 				{
 					EXE_execute_triggers(tdbb, relation->rel_triggers[TRIGGER_PRE_STORE], NULL, rpb,
 						TRIGGER_INSERT, PRE_TRIG);
@@ -9476,8 +11029,11 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 
 				cleanupRpb(tdbb, rpb);
 
-				if (localTableSource)
-					localTableImpure->recordBuffer->store(rpb->rpb_record);
+				if (localTable)
+					DeclareLocalTableNode::validateRecord(localTable, rpb->rpb_record);
+
+				if (localTable && !localTable->useLtt)
+					localTableImpure->recordBuffer->store(tdbb, rpb->rpb_record);
 				else if (auto* extFile = relation->getExtFile())
 					extFile->store(tdbb, rpb);
 				else if (relation->isVirtual())
@@ -9491,7 +11047,8 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 
 				rpb->rpb_number.setValid(true);
 
-				if (relation && (relation->rel_triggers[TRIGGER_POST_STORE] || relation->isSystem()) &&
+				if (!localTable && relation &&
+					(relation->rel_triggers[TRIGGER_POST_STORE] || relation->isSystem()) &&
 					whichTrig != PRE_TRIG)
 				{
 					EXE_execute_triggers(tdbb, relation->rel_triggers[TRIGGER_POST_STORE], NULL, rpb,
@@ -9527,13 +11084,12 @@ const StmtNode* StoreNode::store(thread_db* tdbb, Request* request, WhichTrigger
 	// exists for the stream and is big enough, and initialize all null flags
 	// to "missing."
 
-	const Format* format = localTableSource ?
-		request->getStatement()->localTables[localTableSource->tableNumber]->format :
+	const Format* format = localTable && !localTable->useLtt ? localTable->format.getObject() :
 		relation->currentFormat(tdbb);
 
 	Record* record;
 
-	if (localTableSource)
+	if (localTable && !localTable->useLtt)
 	{
 		record = rpb->rpb_record;
 
@@ -9798,7 +11354,7 @@ SetGeneratorNode* SetGeneratorNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 	CMP_post_access(tdbb, csb, generator.secName.schema, 0, SCL_usage, obj_schemas,
 		QualifiedName(generator.name.schema));
 
-	CMP_post_access(tdbb, csb, generator.secName.object, 0, SCL_usage, obj_generators, generator.name);
+	CMP_post_access(tdbb, csb, generator.secName.object, 0, SCL_alter, obj_generators, generator.name);
 
 	return this;
 }
@@ -9814,15 +11370,16 @@ const StmtNode* SetGeneratorNode::execute(thread_db* tdbb, Request* request, Exe
 	if (request->req_operation == Request::req_evaluate)
 	{
 		jrd_tra* const transaction = request->req_transaction;
+		const auto& sqlText = request->getStatement()->sqlText;
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_BEFORE,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		dsc* const desc = EVL_expr(tdbb, request, value);
 		DPM_gen_id(tdbb, generator.id, true, MOV_get_int64(tdbb, desc, 0));
 
 		DdlNode::executeDdlTrigger(tdbb, transaction, DdlNode::DTW_AFTER,
-			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, *request->getStatement()->sqlText);
+			DDL_TRIGGER_ALTER_SEQUENCE, generator.name, {}, sqlText);
 
 		request->req_operation = Request::req_return;
 	}
@@ -10043,6 +11600,16 @@ ReturnNode* ReturnNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 				  Arg::Gds(isc_dsql_unsupported_in_auto_trans) << Arg::Str("RETURN"));
 	}
 
+	const auto aggregatePhase = dsqlScratch->aggregatePhase;
+
+	if (aggregatePhase == AggregateFunctionPhase::START ||
+		aggregatePhase == AggregateFunctionPhase::ACCUMULATE ||
+		aggregatePhase == AggregateFunctionPhase::FINISH)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-204) <<
+			Arg::Gds(isc_dsql_agg_return));
+	}
+
 	ReturnNode* node = FB_NEW_POOL(dsqlScratch->getPool()) ReturnNode(dsqlScratch->getPool());
 	node->value = doDsqlPass(dsqlScratch, value);
 
@@ -10062,16 +11629,27 @@ void ReturnNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
 	dsqlScratch->appendUChar(blr_begin);
 
-	if (hasLineColumn)
+	if (flags & FLAG_LINE_COLUMN)
 		dsqlScratch->putDebugSrcInfo(line, column);
 
 	dsqlScratch->appendUChar(blr_assignment);
 	GEN_expr(dsqlScratch, value);
 	dsqlScratch->appendUChar(blr_variable);
 	dsqlScratch->appendUShort(0);
-	dsqlScratch->genReturn();
-	dsqlScratch->appendUChar(blr_leave);
-	dsqlScratch->appendUChar(0);
+
+	if (dsqlScratch->aggregatePhaseReturn)
+		dsqlScratch->appendUChar(blr_leave);
+	else
+		dsqlScratch->genReturn();
+
+	if (dsqlScratch->aggregatePhaseReturn)
+		dsqlScratch->appendUChar((UCHAR) dsqlScratch->aggregatePhaseLabel);
+	else
+	{
+		dsqlScratch->appendUChar(blr_leave);
+		dsqlScratch->appendUChar(0);
+	}
+
 	dsqlScratch->appendUChar(blr_end);
 }
 
@@ -10588,6 +12166,9 @@ DmlNode* TruncateLocalTableNode::parse(thread_db* tdbb, MemoryPool& pool, Compil
 	if (node->tableNumber >= csb->csb_localTables.getCount() || !csb->csb_localTables[node->tableNumber])
 		PAR_error(csb, Arg::Gds(isc_bad_loctab_num) << Arg::Num(node->tableNumber));
 
+	if (csb->csb_localTables[node->tableNumber]->useLtt)
+		PAR_error(csb, Arg::Gds(isc_random) << "TRUNCATE is not supported for declared local temporary tables");
+
 	return node;
 }
 
@@ -10619,6 +12200,8 @@ const StmtNode* TruncateLocalTableNode::execute(thread_db* tdbb, Request* reques
 	{
 		const auto localTable = request->getStatement()->localTables[tableNumber];
 
+		fb_assert(!localTable->useLtt);
+
 		if (auto& recordBuffer = localTable->getImpure(tdbb, request, false)->recordBuffer)
 			recordBuffer->reset();
 
@@ -10636,8 +12219,6 @@ StmtNode* UpdateOrInsertNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
 	auto& pool = dsqlScratch->getPool();
 
-	dsqlScratch->qualifyExistingName(relation->dsqlName, obj_relation);
-
 	if (!dsqlScratch->isPsql())
 		dsqlScratch->flags |= DsqlCompilerScratch::FLAG_UPDATE_OR_INSERT;
 
@@ -10651,7 +12232,6 @@ StmtNode* UpdateOrInsertNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	node->returning = returning;
 
 	const auto& relationName = relation->dsqlName;
-	auto baseName = relationName;
 	bool needSavePoint;
 
 	// Build the INSERT node.
@@ -10667,6 +12247,7 @@ StmtNode* UpdateOrInsertNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	DEV_BLKCHK(context, dsql_type_ctx);
 
 	const auto ctxRelation = context->ctx_relation;
+	auto baseName = relationName;
 	auto fieldsCopy = fields;
 
 	// If a field list isn't present, build one using the same rules of INSERT INTO table VALUES ...
@@ -11111,7 +12692,7 @@ StmtNode* UsingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 			if (const auto paramNode = nodeAs<ParameterNode>(temp))
 			{
-				if (paramNode->dsqlParameter)
+				if (paramNode->dsqlParameter && paramNode->dsqlName.isEmpty())
 				{
 					paramNode->dsqlParameter->par_name = newParam->name;
 					paramNode->dsqlParameter->par_alias = newParam->name;
@@ -11119,8 +12700,18 @@ StmtNode* UsingNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 			}
 		}
 
+		USHORT msgItem = (USHORT) (2 * index);
+
+		// A named parameter may be shared by more than one input, so the input must be read
+		// from the message item of its parameter.
+		if (const auto paramNode = nodeAs<ParameterNode>(newParam->parameterExpr);
+			paramNode && paramNode->dsqlParameter)
+		{
+			msgItem = paramNode->dsqlParameter->par_parameter;
+		}
+
 		dsqlScratch->makeVariable(newParam->type, newParam->name.c_str(),
-			dsql_var::TYPE_INPUT, 0, (USHORT) (2 * index), index);
+			dsql_var::TYPE_INPUT, 0, msgItem, index);
 
 		++index;
 	}
@@ -11375,7 +12966,8 @@ static dsql_ctx* dsqlGetContext(const RecordSourceNode* node)
 		return relNode->dsqlContext;
 	else if (auto tableValueFunctionNode = nodeAs<TableValueFunctionSourceNode>(node))
 		return tableValueFunctionNode->dsqlContext;
-	//// TODO: LocalTableSourceNode
+	else if (auto localTableNode = nodeAs<LocalTableSourceNode>(node))
+		return localTableNode->dsqlContext;
 	else if (auto rseNode = nodeAs<RseNode>(node))
 		return rseNode->dsqlContext;
 	else
@@ -11394,7 +12986,8 @@ static void dsqlGetContexts(DsqlContextStack& contexts, const RecordSourceNode* 
 		contexts.push(relNode->dsqlContext);
 	else if (auto tableValueFunctionNode = nodeAs<TableValueFunctionSourceNode>(node))
 		contexts.push(tableValueFunctionNode->dsqlContext);
-	//// TODO: LocalTableSourceNode
+	else if (auto localTableNode = nodeAs<LocalTableSourceNode>(node))
+		contexts.push(localTableNode->dsqlContext);
 	else if (auto rseNode = nodeAs<RseNode>(node))
 	{
 		if (rseNode->dsqlContext)	// derived table
@@ -11507,6 +13100,119 @@ static ValueListNode* dsqlPassArray(DsqlCompilerScratch* dsqlScratch, ValueListN
 	return output;
 }
 
+// Copy the information of a main routine stream to an inner stream representing it.
+// With expandViews, the streams of an expanded view are also mapped to inner streams.
+static void copyOuterStream(thread_db* tdbb, CompilerScratch* csb, StreamType innerStream,
+	StreamType outerStream, bool expandViews)
+{
+	const auto mainCsb = csb->mainCsb;
+	const auto outer = &mainCsb->csb_rpt[outerStream];
+	auto inner = CMP_csb_element(csb, innerStream);
+
+	inner->csb_outer_stream = outerStream;
+
+	// Resources should be registered in the sub-routine statement too.
+
+	if (outer->csb_relation)
+		inner->csb_relation = csb->csb_resources->relations.registerResource(outer->csb_relation());
+
+	if (outer->csb_view)
+		inner->csb_view = csb->csb_resources->relations.registerResource(outer->csb_view());
+
+	auto outerProcedure = outer->csb_procedure;
+
+	if (outerProcedure.isSubRoutine())
+		inner->csb_procedure = outerProcedure;
+	else if (const auto procedure = outerProcedure())
+		inner->csb_procedure = csb->csb_resources->procedures.registerResource(procedure);
+
+	inner->csb_table_value_fun = outer->csb_table_value_fun;
+	inner->csb_format = outer->csb_format;
+	inner->csb_internal_format = outer->csb_internal_format;
+	inner->csb_cursor_number = outer->csb_cursor_number;
+	inner->csb_alias = outer->csb_alias;
+
+	setOuterStreamLocalTable(csb, innerStream);
+
+	if (!expandViews)
+		return;
+
+	inner->activate();
+
+	const auto relation = outer->csb_relation ? outer->csb_relation(tdbb) : nullptr;
+	const auto outerMap = outer->csb_map;
+
+	if (!relation || !relation->rel_view_rse || !outerMap)
+		return;
+
+	// Map the streams of the view to inner streams, as done by the main routine view expansion.
+
+	StreamList viewStreams;
+	relation->rel_view_rse->computeRseStreams(viewStreams);
+
+	StreamType* const innerMap = CMP_alloc_map(tdbb, csb, innerStream);
+
+	for (const auto viewStream : viewStreams)
+	{
+		const StreamType outerBaseStream = outerMap[viewStream];
+		std::optional<StreamType> innerBaseStream;
+
+		for (StreamType stream = 0; stream < csb->csb_n_stream; ++stream)
+		{
+			if (csb->csb_rpt[stream].csb_outer_stream == outerBaseStream)
+			{
+				innerBaseStream = stream;
+				break;
+			}
+		}
+
+		if (!innerBaseStream.has_value())
+		{
+			innerBaseStream = csb->nextStream();
+			copyOuterStream(tdbb, csb, innerBaseStream.value(), outerBaseStream, true);
+
+			auto innerBase = &csb->csb_rpt[innerBaseStream.value()];
+			innerBase->csb_view_stream = innerStream;
+		}
+
+		innerMap[viewStream] = innerBaseStream.value();
+	}
+}
+
+// Positioned UPDATE/DELETE of a main routine cursor in a sub-routine.
+// Mark the main routine stream for update. Its record parameters are set up only after the
+// sub-routines are compiled.
+static void markOuterStreamUpdate(CompilerScratch* csb, StreamType stream)
+{
+	if (const auto outerStream = csb->csb_rpt[stream].csb_outer_stream; outerStream.has_value())
+		csb->mainCsb->csb_rpt[outerStream.value()].csb_flags |= csb_update;
+}
+
+// Set the local table of an inner stream representing a main routine stream of a declared local table.
+// The inner local table number is the one mapped by blr_outer_map_local_table, which may be parsed
+// before or after the stream map (blr_outer_map_context), so this is called in both cases.
+static void setOuterStreamLocalTable(CompilerScratch* csb, StreamType innerStream)
+{
+	auto inner = &csb->csb_rpt[innerStream];
+	const auto outer = &csb->mainCsb->csb_rpt[inner->csb_outer_stream.value()];
+
+	if (!outer->csb_local_table_number.has_value())
+		return;
+
+	// Sub-routines are not nested, so local tables of the main routine are not outer there.
+	fb_assert(!outer->csb_outer_local_table);
+
+	for (const auto& [innerNumber, outerNumber] : csb->outerLocalTablesMap)
+	{
+		if (outerNumber == outer->csb_local_table_number.value())
+		{
+			inner->csb_local_table_number = innerNumber;
+			inner->csb_outer_local_table = true;
+			break;
+		}
+	}
+}
+
 // Turn a cursor reference into a record selection expression.
 static dsql_ctx* dsqlPassCursorContext(DsqlCompilerScratch* dsqlScratch, const MetaName& cursor,
 	const RelationSourceNode* relation_name)
@@ -11516,8 +13222,10 @@ static dsql_ctx* dsqlPassCursorContext(DsqlCompilerScratch* dsqlScratch, const M
 	const auto& relName = relation_name->dsqlName;
 
 	// this function must throw an error if no cursor was found
+	// Sub-routines may use explicit cursors from the outer scope.
+	bool isOuter = false;
 	const DeclareCursorNode* node = PASS1_cursor_name(dsqlScratch, cursor,
-		DeclareCursorNode::CUR_TYPE_ALL, true);
+		DeclareCursorNode::CUR_TYPE_ALL, true, &isOuter);
 	fb_assert(node);
 
 	const RseNode* nodeRse = nodeAs<RseNode>(node->rse);
@@ -11535,9 +13243,9 @@ static dsql_ctx* dsqlPassCursorContext(DsqlCompilerScratch* dsqlScratch, const M
 
 	for (auto& recSource : temp->items)
 	{
-		if (auto relNode = nodeAs<RelationSourceNode>(recSource))
+		if (nodeIs<RelationSourceNode>(recSource) || nodeIs<LocalTableSourceNode>(recSource))
 		{
-			dsql_ctx* candidate = relNode->dsqlContext;
+			dsql_ctx* candidate = recSource->dsqlContext;
 			DEV_BLKCHK(candidate, dsql_type_ctx);
 			const dsql_rel* relation = candidate->ctx_relation;
 
@@ -11555,7 +13263,6 @@ static dsql_ctx* dsqlPassCursorContext(DsqlCompilerScratch* dsqlScratch, const M
 					context = candidate;
 			}
 		}
-		//// TODO: LocalTableSourceNode
 		else if (nodeIs<AggregateSourceNode>(recSource))
 		{
 			// cursor with aggregation is not updatable
@@ -11571,6 +13278,30 @@ static dsql_ctx* dsqlPassCursorContext(DsqlCompilerScratch* dsqlScratch, const M
 		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-504) <<
 				  Arg::Gds(isc_dsql_cursor_err) <<
 				  Arg::Gds(isc_dsql_cursor_rel_not_found) << relName.toQuotedString() << cursor.toQuotedString());
+	}
+
+	if (isOuter)
+	{
+		// The main routine context is mapped to an inner one (blr_outer_map_context).
+		// Use a copy of it, with the inner number and the current scope level.
+
+		dsqlScratch->putOuterContext(context->ctx_context);
+
+		const auto innerContext = FB_NEW_POOL(dsqlScratch->getPool()) dsql_ctx(dsqlScratch->getPool());
+		*innerContext = *context;
+		innerContext->ctx_context = *dsqlScratch->outerContextsMap.get(context->ctx_context);
+		innerContext->ctx_scope_level = dsqlScratch->scopeLevel;
+
+		// A declared local table of the main routine is also mapped (blr_outer_map_local_table),
+		// as positioned UPDATE/DELETE need the local table in the sub-routine.
+		if (const auto relation = context->ctx_relation; relation && (relation->rel_flags & REL_ltt_declared))
+		{
+			fb_assert(!context->ctx_local_table_outer);
+			dsqlScratch->getOuterLocalTableNumber(relation->rel_local_table_number.value());
+			innerContext->ctx_local_table_outer = true;
+		}
+
+		context = innerContext;
 	}
 
 	return context;
@@ -12429,7 +14160,9 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 	if (!relation)
 		return;
 
-	std::optional<IdentityType> identityType;
+	// A table may have more than one identity column, so track what was found in all assignments.
+	bool hasIdentity = false;
+	bool hasAlwaysIdentity = false;
 
 	for (FB_SIZE_T i = compoundNode->statements.getCount(); i--; )
 	{
@@ -12443,18 +14176,25 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 
 		if (assignToField)
 		{
+			// Walk from the target relation down to the base table field for each assignment.
+			jrd_rel* fieldRelation = relation;
 			int fieldId = assignToField->fieldId;
 			jrd_fld* fld;
 
 			while (true)
 			{
 				if (assignToField->fieldStream == stream &&
-					(fld = MET_get_field(relation, fieldId)))
+					(fld = MET_get_field(fieldRelation, fieldId)))
 				{
 					if (insertOverride && fld->fld_identity_type.has_value())
 					{
 						if (insertOverride->has_value() || !nodeIs<DefaultNode>(assignFrom))
-							identityType = fld->fld_identity_type;
+						{
+							hasIdentity = true;
+
+							if (fld->fld_identity_type == IDENT_TYPE_ALWAYS)
+								hasAlwaysIdentity = true;
+						}
 
 						if (*insertOverride == OverrideClause::USER_VALUE)
 						{
@@ -12468,15 +14208,16 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 						if (nodeIs<DefaultNode>(assignFrom))
 							compoundNode->statements.remove(i);
 					}
-					else if (relation->isView() && fld->fld_source_rel_field.first.hasData())
+					else if (fieldRelation->isView() && fld->fld_source_rel_field.first.hasData())
 					{
-						relation = MetadataCache::getVersioned<Cached::Relation>(tdbb, fld->fld_source_rel_field.first, CacheFlag::AUTOCREATE);
+						fieldRelation = MetadataCache::getVersioned<Cached::Relation>(tdbb,
+							fld->fld_source_rel_field.first, CacheFlag::AUTOCREATE);
 
-						fb_assert(relation);
-						if (!relation)
-							return;
+						fb_assert(fieldRelation);
+						if (!fieldRelation)
+							break;
 
-						if ((fieldId = MET_lookup_field(tdbb, relation, fld->fld_source_rel_field.second)) >= 0)
+						if ((fieldId = MET_lookup_field(tdbb, fieldRelation, fld->fld_source_rel_field.second)) >= 0)
 							continue;
 					}
 				}
@@ -12491,15 +14232,15 @@ static void preprocessAssignments(thread_db* tdbb, CompilerScratch* csb,
 
 	if (insertOverride->has_value())
 	{
-		if (!identityType.has_value())
+		if (!hasIdentity)
 			ERR_post(Arg::Gds(isc_overriding_without_identity) << relation->getName().toQuotedString());
 
-		if (identityType == IDENT_TYPE_BY_DEFAULT && *insertOverride == OverrideClause::SYSTEM_VALUE)
+		if (!hasAlwaysIdentity && *insertOverride == OverrideClause::SYSTEM_VALUE)
 			ERR_post(Arg::Gds(isc_overriding_system_invalid) << relation->getName().toQuotedString());
 	}
 	else
 	{
-		if (identityType == IDENT_TYPE_ALWAYS)
+		if (hasAlwaysIdentity)
 			ERR_post(Arg::Gds(isc_overriding_missing) << relation->getName().toQuotedString());
 	}
 }

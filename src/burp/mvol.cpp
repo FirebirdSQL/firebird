@@ -93,6 +93,7 @@ static void	 brio_fini(BurpGlobals*);
 
 static inline constexpr int MAX_HEADER_SIZE	= 512;
 static inline constexpr int ZC_BUFSIZE		= IO_BUFFER_SIZE;
+static inline constexpr ULONG MAX_BUFSIZE	= 32 * M_BYTES; // Theoretical limit. May be increased in case of regression
 
 static inline int get(BurpGlobals* tdgbl)
 {
@@ -1512,9 +1513,21 @@ static DESC next_volume( DESC handle, ULONG mode, bool full_buffer)
 		close_platf(handle);
 	}
 
+	// Forget the closed descriptor: its number may be reused at once,
+	// and closing it again at the end of gbak() would close an unrelated file.
+
+	tdgbl->file_desc = INVALID_HANDLE_VALUE;
+
+	if (burp_fil* const file = tdgbl->action->act_file)
+	{
+		file->fil_fd = INVALID_HANDLE_VALUE;
+
+		if (mode == MODE_WRITE && !tdgbl->stdIoMode)
+			file->fil_remove = true;
+	}
+
 	if (tdgbl->action->act_action == ACT_restore_join)
 	{
-		tdgbl->action->act_file->fil_fd = INVALID_HANDLE_VALUE;
 		if ((tdgbl->action->act_total > tdgbl->action->act_file->fil_seq) &&
 			(tdgbl->action->act_file = tdgbl->action->act_file->fil_next) &&
 			(tdgbl->action->act_file->fil_fd != INVALID_HANDLE_VALUE))
@@ -1524,6 +1537,12 @@ static DESC next_volume( DESC handle, ULONG mode, bool full_buffer)
 
 		BURP_error(50, true);	// msg 50 unexpected end of file on backup file
 	}
+
+	// A service can't prompt for the next volume.
+	// Only reading may get here in a service, see handling of a full disk in mvol_write().
+
+	if (tdgbl->uSvc->isService())
+		BURP_error(50, true);	// msg 50 unexpected end of file on backup file
 
 	// If we got here, we've got a live one... Up the volume number unless
 	// the old file was empty
@@ -1609,6 +1628,13 @@ static DESC next_volume( DESC handle, ULONG mode, bool full_buffer)
 		}
 
 		strcpy(tdgbl->mvol_old_file, new_file);
+
+		// Let the cleanup at the end of gbak() close the new volume if we fail later.
+		// Not with stdin/stdout: their pseudo file name must not be removed there.
+
+		if (tdgbl->action->act_file && !tdgbl->stdIoMode)
+			tdgbl->action->act_file->fil_fd = new_desc;
+
 		return new_desc;
 	}
 }
@@ -1797,6 +1823,10 @@ static bool read_header(DESC handle, ULONG* buffer_size, USHORT* format, bool in
 		case att_backup_blksize:
 			{
 				const ULONG temp_buffer_size = get_numeric();
+				if (temp_buffer_size == 0 || temp_buffer_size > MAX_BUFSIZE)
+					BURP_error(267, true, tdgbl->mvol_old_file);
+					// msg 267 backup file %s might be corrupt
+
 				if (init_flag)
 					*buffer_size = temp_buffer_size;
 			}

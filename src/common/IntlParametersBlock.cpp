@@ -265,6 +265,9 @@ IntlParametersBlock::TagType IntlSpbStart::checkTag(UCHAR tag, const char** tagN
 		{
 		FB_IPB_TAG(isc_spb_bkp_file);
 		FB_IPB_TAG(isc_spb_bkp_skip_data);
+		FB_IPB_TAG(isc_spb_bkp_include_data);
+		FB_IPB_TAG(isc_spb_bkp_skip_schema_data);
+		FB_IPB_TAG(isc_spb_bkp_include_schema_data);
 			return TAG_STRING;
 		}
 		break;
@@ -320,6 +323,8 @@ IntlParametersBlock::TagType IntlSpbStart::checkTag(UCHAR tag, const char** tagN
 		FB_IPB_TAG(isc_spb_sts_table);
 			return TAG_STRING;
 		FB_IPB_TAG(isc_spb_sts_schema);
+			return TAG_STRING;
+		FB_IPB_TAG(isc_spb_sts_tablespace);
 			return TAG_STRING;
 		FB_IPB_TAG(isc_spb_command_line);
 			return TAG_COMMAND_LINE;

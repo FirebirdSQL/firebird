@@ -38,6 +38,46 @@
 using namespace Firebird;
 
 
+namespace
+{
+	USHORT getExactNumericPrecision(UCHAR dtype)
+	{
+		switch (dtype)
+		{
+			case dtype_short:
+				return 5;
+
+			case dtype_long:
+				return 10;
+
+			case dtype_int64:
+				return 19;
+
+			case dtype_int128:
+				return 39;
+
+			default:
+				fb_assert(false);
+				return 0;
+		}
+	}
+
+	UCHAR getExactNumericType(USHORT precision)
+	{
+		if (precision <= 5)
+			return dtype_short;
+
+		if (precision <= 10)
+			return dtype_long;
+
+		if (precision <= 19)
+			return dtype_int64;
+
+		return dtype_int128;
+	}
+}
+
+
 SSHORT DataTypeUtilBase::getResultBlobSubType(const dsc* value1, const dsc* value2)
 {
 	const SSHORT subType1 = value1->getBlobSubType();
@@ -135,8 +175,24 @@ void DataTypeUtilBase::makeFromList(dsc* result, const char* expressionName, int
 				}
 				else if (result->isUnknown() || result->isExact() || !arg->isExact())
 				{
-					result->dsc_dtype = MAX(result->dsc_dtype, arg->dsc_dtype);
-					result->dsc_length = MAX(result->dsc_length, arg->dsc_length);
+					if (result->isExact() && arg->isExact())
+					{
+						const int scale = MIN(result->dsc_scale, arg->dsc_scale);
+						const int integerDigits = MAX(
+							getExactNumericPrecision(result->dsc_dtype) + result->dsc_scale,
+							getExactNumericPrecision(arg->dsc_dtype) + arg->dsc_scale);
+						const UCHAR dtype =
+							getExactNumericType(static_cast<USHORT>(integerDigits - scale));
+
+						result->dsc_dtype = dtype;
+						result->dsc_length = type_lengths[dtype];
+					}
+					else
+					{
+						result->dsc_dtype = MAX(result->dsc_dtype, arg->dsc_dtype);
+						result->dsc_length = MAX(result->dsc_length, arg->dsc_length);
+					}
+
 					result->dsc_scale = MIN(result->dsc_scale, arg->dsc_scale);	// scale is negative
 					result->dsc_sub_type = MAX(result->dsc_sub_type, arg->dsc_sub_type);
 				}

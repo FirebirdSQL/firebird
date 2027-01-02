@@ -74,6 +74,7 @@
 #include "../common/classes/Synchronize.h"
 #include "../jrd/replication/Manager.h"
 #include "../jrd/SharedReadVector.h"
+#include "../jrd/Tablespace.h"
 #include "../dsql/Keywords.h"
 #include "fb_types.h"
 
@@ -142,6 +143,7 @@ inline constexpr ULONG DBB_assert_locks	= 0x4L;		// Locks are to be asserted
 inline constexpr ULONG DBB_shut_attach	= 0x8L;		// No new attachments accepted
 inline constexpr ULONG DBB_shut_tran	= 0x10L;	// No new transactions accepted
 inline constexpr ULONG DBB_shut_force	= 0x20L;	// Forced shutdown in progress
+inline constexpr ULONG DBB_repl_reset	= 0x40L;	// Replication set has been reset
 
 class Database : public pool_alloc<type_dbb>
 {
@@ -213,6 +215,7 @@ class Database : public pool_alloc<type_dbb>
 		}
 
 		bool incTempCacheUsage(FB_SIZE_T size);
+		void reserveTempCache(FB_SIZE_T size);
 		void decTempCacheUsage(FB_SIZE_T size);
 
 	private:
@@ -295,8 +298,8 @@ public:
 
 	struct DelPagesMarker
 	{
-		TraNumber			tran;
-		RelationPermanent*	relation;
+		TraNumber tran;
+		RelationPermanent* relation;
 
 		static TraNumber generate(const DelPagesMarker& item)
 		{
@@ -367,6 +370,8 @@ public:
 
 	MonitoringData*			dbb_monitoring_data;	// monitoring data
 
+	Tablespace::Cache dbb_tablespaces;		// Tablespaces cache
+
 private:
 	Firebird::string dbb_file_id;		// system-wide unique file ID
 	Firebird::RefPtr<GlobalObjectHolder> dbb_gblobj_holder;
@@ -397,6 +402,7 @@ public:
 	USHORT dbb_dp_per_pp;				// data pages per pointer page
 	USHORT dbb_max_records;				// max record per data page
 	USHORT dbb_max_idx;					// max number of indexes on a root page
+	ULONG dbb_rdb_pages;				// cached number of first PP of RDB$PAGES relation, see hdr_PAGES
 
 #ifdef SUPERSERVER_V2
 	USHORT dbb_prefetch_sequence;		// sequence to pace frequency of prefetch requests
@@ -456,7 +462,8 @@ public:
 	Firebird::RefPtr<Firebird::IPluginConfig> dbb_plugin_config;
 
 	Firebird::TriState dbb_repl_state;	// replication state
-	Lock* dbb_repl_lock;				// replication state lock
+	Lock* dbb_repl_state_lock;			// replication state lock
+	Lock* dbb_repl_set_lock;			// replication set lock
 	Firebird::SyncObject dbb_repl_sync;
 	FB_UINT64 dbb_repl_sequence;		// replication sequence
 	std::atomic<ReplicaMode> dbb_replica_mode;		// replica access mode
@@ -473,7 +480,7 @@ private:
 
 	Firebird::SortedArray<DelPagesMarker, Firebird::EmptyStorage<DelPagesMarker>,
 		TraNumber, DelPagesMarker> dbb_del_pages;
-	Firebird::Mutex  dbb_del_pages_mutex;
+	Firebird::Mutex dbb_del_pages_mutex;
 
 public:
 	// returns true if primary file is located on raw device
@@ -542,6 +549,7 @@ public:
 	AttNumber generateAttachmentId();
 	TraNumber generateTransactionId();
 	StmtNumber generateStatementId();
+	FB_UINT64 generateLocalTableId();
 	// void assignLatestTransactionId(TraNumber number);
 	void assignLatestAttachmentId(AttNumber number);
 	AttNumber getLatestAttachmentId() const;
@@ -577,6 +585,9 @@ public:
 	bool isReplicating(thread_db* tdbb);
 	void invalidateReplState(thread_db* tdbb, bool broadcast);
 	static int replStateAst(void*);
+	void checkReplSetLock(thread_db* tdbb);
+	void invalidateReplSet(thread_db* tdbb, bool broadcast);
+	static int blockingAstReplSet(void*);
 
 	const CoercionArray *getBindings() const;
 
@@ -606,6 +617,12 @@ public:
 	bool incTempCacheUsage(FB_SIZE_T size)
 	{
 		return dbb_gblobj_holder->incTempCacheUsage(size);
+	}
+
+	// Counts the usage even when it exceeds the limit.
+	void reserveTempCache(FB_SIZE_T size)
+	{
+		dbb_gblobj_holder->reserveTempCache(size);
 	}
 
 	void decTempCacheUsage(FB_SIZE_T size)

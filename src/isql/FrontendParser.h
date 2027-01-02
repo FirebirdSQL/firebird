@@ -114,11 +114,13 @@ public:
 	struct ShowSqlDialectNode {};
 	struct ShowSystemNode { std::optional<ObjectType> objType; };
 	struct ShowTablesNode { std::optional<Firebird::QualifiedMetaString> name; };
+	struct ShowTablespacesNode { std::optional<Firebird::MetaString> name; };
 	struct ShowTriggersNode { std::optional<Firebird::QualifiedMetaString> name; };
 	struct ShowUsersNode {};
 	struct ShowVersionNode {};
 	struct ShowViewsNode { std::optional<Firebird::QualifiedMetaString> name; };
 	struct ShowWireStatsNode {};
+	struct ShowConstantsNode { std::optional<Firebird::QualifiedMetaString> name; };
 
 	using AnySetNode = std::variant<
 		SetNode,
@@ -179,11 +181,13 @@ public:
 		ShowSqlDialectNode,
 		ShowSystemNode,
 		ShowTablesNode,
+		ShowTablespacesNode,
 		ShowTriggersNode,
 		ShowUsersNode,
 		ShowVersionNode,
 		ShowViewsNode,
 		ShowWireStatsNode,
+		ShowConstantsNode,
 
 		InvalidNode
 	>;
@@ -254,7 +258,7 @@ private:
 
 	template <typename Node>
 	std::optional<AnyShowNode> parseShowOptQualifiedName(std::string_view showCommand,
-		std::string_view testCommand, unsigned testCommandMinLen = 0);
+		std::string_view testCommand, unsigned testCommandMinLen, bool allowPackage);
 
 	bool parseEof()
 	{

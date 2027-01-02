@@ -46,23 +46,50 @@ namespace Jrd
 class SysFunction
 {
 public:
+	enum Flags : UCHAR
+	{
+		DETERMINISTIC = 1,
+		CONSTANT = 2
+	};
+
 	typedef void (*SetParamsFunc)(DataTypeUtilBase* dataTypeUtil, const SysFunction* function, int, dsc**);
 	typedef void (*MakeFunc)(DataTypeUtilBase* dataTypeUtil, const SysFunction* function, dsc*, int, const dsc**);
 	typedef dsc* (*EvlFunc)(Jrd::thread_db*, const SysFunction* function,
 		const Jrd::NestValueArray&, Jrd::impure_value*);
 
+	// What a NULL argument does to the result. The optimizer needs the rule for a condition
+	// above an outer join (SysFuncCallNode::ignoreNulls and possiblyUnknown).
+	// An argument where NULL raises an error counts as an argument where NULL gives NULL.
+	enum NullRule
+	{
+		NULL_RULE_ALL,		// NULL in any argument gives NULL
+		NULL_RULE_FIRST,	// NULL in the first argument gives NULL, NULL in another can give a value
+		NULL_RULE_NONE		// NULL in any argument can give a value
+	};
+
 	const char* name;
 	int minArgCount;
 	int maxArgCount;	// -1 for no limit
-	bool deterministic;
+	UCHAR flags;
 	SetParamsFunc setParamsFunc;
 	MakeFunc makeFunc;
 	EvlFunc evlFunc;
 	void* misc;
+	NullRule nullRule = NULL_RULE_ALL;
 
 	static const SysFunction* lookup(const Jrd::MetaName& name);
 
 	void checkArgsMismatch(int count) const;
+
+	inline bool isDeterministic() const
+	{
+		return flags & DETERMINISTIC;
+	}
+
+	inline bool isConstant() const
+	{
+		return flags & CONSTANT;
+	}
 
 private:
 	const static SysFunction functions[];

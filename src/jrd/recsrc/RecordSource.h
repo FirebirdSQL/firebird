@@ -175,12 +175,14 @@ namespace Jrd
 		static const ULONG irsb_joined = 4;
 		static const ULONG irsb_mustread = 8;
 		static const ULONG irsb_singular_processed = 16;
+		static const ULONG irsb_inner_empty = 32;
 
 		RecordSource(CompilerScratch* csb);
 
 		static Firebird::string printName(thread_db* tdbb, const Firebird::string& name,
 										  const Firebird::string& alias = {});
 
+		static bool isInversionDependent(const InversionNode* node, const StreamList& streams);
 		static void printInversion(thread_db* tdbb, const InversionNode* inversion,
 								   Firebird::ObjectsArray<PlanEntry::Line>& planLines,
 								   bool detailed, unsigned level, bool navigation);
@@ -229,6 +231,125 @@ namespace Jrd
 
 	// Primary (table scan) access methods
 
+	class LocalTableContext final
+	{
+	public:
+		LocalTableContext(thread_db* tdbb, Request* request,
+			const DeclareLocalTableNode* table, bool outerDecl);
+		~LocalTableContext();
+
+		LocalTableContext(const LocalTableContext&) = delete;
+		LocalTableContext& operator= (const LocalTableContext&) = delete;
+
+	public:
+		jrd_tra* getTransaction() const noexcept
+		{
+			return m_transaction;
+		}
+
+		Request* getLocalTableRequest() const noexcept
+		{
+			return m_localTableRequest;
+		}
+
+		Request* getRequest() const noexcept
+		{
+			return m_request;
+		}
+
+		FB_UINT64 getFrameId() const noexcept
+		{
+			return m_frameId;
+		}
+
+	private:
+		thread_db* m_tdbb;
+		Request* m_request;
+		Request* m_localTableRequest;
+		jrd_tra* m_oldTransaction;
+		jrd_tra* m_transaction;
+		FB_UINT64 m_oldFrameId;
+		FB_UINT64 m_frameId;
+		Request::SnapshotData m_oldSnapshot;
+		bool m_restoreSnapshot = false;
+		bool m_switched = false;
+	};
+
+	class LocalTableScan : public RecordStream
+	{
+	protected:
+		struct LocalImpure : public RecordSource::Impure
+		{
+			Request* localTableRequest = nullptr;
+			jrd_tra* cursorTransaction = nullptr;
+			SavNumber cursorSavepoint;
+		};
+
+	protected:
+		LocalTableScan(CompilerScratch* csb, StreamType stream,
+			const DeclareLocalTableNode* table = nullptr, bool outerDecl = false,
+			const Format* format = nullptr);
+
+	protected:
+		void setupLocalTable(thread_db* tdbb, const LocalTableContext& context) const;
+		void initializeLocalTable(const LocalTableContext& context) const;
+		void closeLocalTable(thread_db* tdbb) const;
+
+		bool refetchRecord(thread_db* tdbb) const override;
+		WriteLockResult lockRecord(thread_db* tdbb) const override;
+		void nullRecords(thread_db* tdbb) const override;
+
+	protected:
+		const DeclareLocalTableNode* m_localTable;
+		const bool m_outerDecl;
+		const ULONG m_localImpure;
+	};
+
+	class LocalTableRecordSource final : public RecordSource
+	{
+		struct Impure : public RecordSource::Impure
+		{
+			Request* localTableRequest = nullptr;
+			jrd_tra* cursorTransaction = nullptr;
+			SavNumber cursorSavepoint;
+		};
+
+	public:
+		LocalTableRecordSource(CompilerScratch* csb, StreamType stream, RecordSource* next,
+			const DeclareLocalTableNode* table, bool outerDecl);
+
+	public:
+		void close(thread_db* tdbb) const override;
+
+		bool refetchRecord(thread_db* tdbb) const override;
+		WriteLockResult lockRecord(thread_db* tdbb) const override;
+
+		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+
+		void markRecursive() override;
+		void invalidateRecords(Request* request) const override;
+
+		void findUsedStreams(StreamList& streams, bool expandAll = false) const override;
+		bool isDependent(const StreamList& streams) const override;
+		void nullRecords(thread_db* tdbb) const override;
+
+		void setAnyBoolean(BoolExprNode* anyBoolean, bool ansiAny, bool ansiNot) override
+		{
+			m_next->setAnyBoolean(anyBoolean, ansiAny, ansiNot);
+		}
+
+	protected:
+		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
+		void internalOpen(thread_db* tdbb) const override;
+		bool internalGetRecord(thread_db* tdbb) const override;
+
+	private:
+		const StreamType m_stream;
+		NestConst<RecordSource> m_next;
+		const DeclareLocalTableNode* m_localTable;
+		const bool m_outerDecl;
+	};
+
 	class FullTableScan final : public RecordStream
 	{
 		struct Impure : public RecordSource::Impure
@@ -245,6 +366,8 @@ namespace Jrd
 		void close(thread_db* tdbb) const override;
 
 		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
@@ -272,6 +395,8 @@ namespace Jrd
 		void close(thread_db* tdbb) const override;
 
 		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
@@ -321,6 +446,8 @@ namespace Jrd
 			m_inversion = inversion;
 			m_condition = condition;
 		}
+
+		bool isDependent(const StreamList& streams) const override;
 
 	protected:
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
@@ -770,41 +897,43 @@ namespace Jrd
 	{
 	public:
 		SlidingWindow(thread_db* aTdbb, const BaseBufferedStream* aStream, Request* request,
-			FB_UINT64 aPartitionStart, FB_UINT64 aPartitionEnd,
-			FB_UINT64 aFrameStart, FB_UINT64 aFrameEnd);
+			SINT64 aPartitionStart, SINT64 aPartitionEnd,
+			SINT64 aFrameStart, SINT64 aFrameEnd,
+			SINT64 aExclusionStart1, SINT64 aExclusionEnd1,
+			SINT64 aExclusionStart2, SINT64 aExclusionEnd2);
 		~SlidingWindow();
 
-		FB_UINT64 getPartitionStart() const
+		SINT64 getPartitionStart() const
 		{
 			return partitionStart;
 		}
 
-		FB_UINT64 getPartitionEnd() const
+		SINT64 getPartitionEnd() const
 		{
 			return partitionEnd;
 		}
 
-		FB_UINT64 getPartitionSize() const
+		SINT64 getPartitionSize() const
 		{
 			return partitionEnd - partitionStart + 1;
 		}
 
-		FB_UINT64 getFrameStart() const
+		SINT64 getFrameStart() const
 		{
 			return frameStart;
 		}
 
-		FB_UINT64 getFrameEnd() const
+		SINT64 getFrameEnd() const
 		{
 			return frameEnd;
 		}
 
-		FB_UINT64 getFrameSize() const
+		SINT64 getFrameSize() const
 		{
-			return frameEnd - frameStart + 1;
+			return getEffectiveFrameSize();
 		}
 
-		FB_UINT64 getRecordPosition() const
+		SINT64 getRecordPosition() const
 		{
 			return savedPosition;
 		}
@@ -825,15 +954,37 @@ namespace Jrd
 
 		bool moveWithinPartition(SINT64 delta);
 		bool moveWithinFrame(SINT64 delta);
+		bool moveToFrameStart();
+		bool moveToFrameEnd();
+		bool moveToFrameOffset(SINT64 offset);
+		SINT64 getEffectiveFrameSize() const;
+
+	private:
+		bool hasFrame() const
+		{
+			return frameStart <= frameEnd && frameStart >= partitionStart && frameEnd <= partitionEnd;
+		}
+
+		bool isExcluded(SINT64 position) const
+		{
+			return (position >= exclusionStart1 && position <= exclusionEnd1) ||
+				(position >= exclusionStart2 && position <= exclusionEnd2);
+		}
+
+		bool moveToFramePosition(SINT64 position);
 
 	private:
 		thread_db* tdbb;
 		const BaseBufferedStream* const stream;
-		FB_UINT64 partitionStart;
-		FB_UINT64 partitionEnd;
-		FB_UINT64 frameStart;
-		FB_UINT64 frameEnd;
-		FB_UINT64 savedPosition;
+		SINT64 partitionStart;
+		SINT64 partitionEnd;
+		SINT64 frameStart;
+		SINT64 frameEnd;
+		SINT64 exclusionStart1;
+		SINT64 exclusionEnd1;
+		SINT64 exclusionStart2;
+		SINT64 exclusionEnd2;
+		SINT64 savedPosition;
 		bool moved = false;
 	};
 
@@ -947,6 +1098,12 @@ namespace Jrd
 	protected:
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
 		bool internalGetRecord(thread_db* tdbb) const override;
+
+	public:
+		// Called by evaluateGroup for each record that belongs to the group being evaluated.
+		void groupRecord(thread_db* /*tdbb*/, Request* /*request*/, bool /*first*/) const
+		{
+		}
 	};
 
 	class WindowedStream : public RecordSource
@@ -1000,6 +1157,30 @@ namespace Jrd
 				SINT64 partitionPending, rangePending;
 				Block partitionBlock, windowBlock;
 				impure_value_ex startOffset, endOffset;
+
+				// Positions where the scans for RANGE frame bounds with invariant offsets stopped in the
+				// partition, for the frame start and end.
+				SINT64 rangeScan[2];
+				bool rangeScanCurrent[2];	// the last search found the bound at the current record
+
+				// Peer group of the current record, for RANGE frames located per record and GROUPS frames.
+				SINT64 peerGroupStart, peerGroupEnd;
+				SINT64 groupIndex;		// index of the peer group of the current record in the partition
+
+				// Peer groups where the searches for GROUPS frame bounds stopped, for the frame start and end.
+				SINT64 groupScanIndex[2];
+				SINT64 groupScanStart[2];
+
+				// Exclusion blocks of the last window, for frames with exclusion.
+				Block lastExclusion1, lastExclusion2;
+
+				// Last positions of the peer groups of the partition, found when it is evaluated.
+				// Bit n is set when the record at position peerBase + n ends its peer group.
+				FB_UINT64* peerBits;
+				ULONG peerCapacity;		// allocated words
+				ULONG peerUsed;			// words that may have bits set
+				SINT64 peerBase;
+				bool peerOverflow;		// the partition is too big for the bitmap
 			};
 
 		public:
@@ -1018,6 +1199,8 @@ namespace Jrd
 			bool isDependent(const StreamList& streams) const override;
 			void nullRecords(thread_db* tdbb) const override;
 
+			void groupRecord(thread_db* tdbb, Request* request, bool first) const;
+
 		protected:
 			void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
 			void internalOpen(thread_db* tdbb) const override;
@@ -1030,10 +1213,28 @@ namespace Jrd
 
 		private:
 			void getFrameValue(thread_db* tdbb, Request* request,
-				const Frame* frame, impure_value_ex* impureValue) const;
+				const Frame* frame, impure_value_ex* impureValue, bool* changed = nullptr) const;
 
+			Block getPeerBlock(thread_db* tdbb, Request* request, Impure* impure,
+				SINT64 position) const;
+			void getExclusionBlocks(thread_db* tdbb, Request* request, Impure* impure,
+				SINT64 position, Block* exclusion1, Block* exclusion2) const;
+			bool isExcluded(SINT64 position, const Block& exclusion1, const Block& exclusion2) const;
+			unsigned getIncludedBlocks(const Block& window, const Block& exclusion1, const Block& exclusion2,
+				Block* included) const;
+
+			bool reusesPeerFrame() const;
 			SINT64 locateFrameRange(thread_db* tdbb, Request* request, Impure* impure,
 				const Frame* frame, const dsc* offsetDesc, SINT64 position) const;
+			SINT64 locateFrameGroups(thread_db* tdbb, Request* request, Impure* impure,
+				const Frame* frame, const impure_value_ex* offsetValue, SINT64 position,
+				bool startFrame) const;
+			SINT64 locatePeerGroupEnd(thread_db* tdbb, Request* request, Impure* impure,
+				SINT64 position) const;
+			bool hasPeerBits(const Impure* impure) const;
+			SINT64 getPeerBitsStart(const Impure* impure, SINT64 position) const;
+			SINT64 getPeerBitsEnd(const Impure* impure, SINT64 position) const;
+			void aggRemove(thread_db* tdbb, Request* request) const;
 
 		private:
 			NestConst<SortNode> m_order;
@@ -1044,6 +1245,10 @@ namespace Jrd
 			NestValueArray m_winPassSources, m_winPassTargets;
 			Exclusion m_exclusion;
 			UCHAR m_invariantOffsets;	// 0x1 | 0x2 bitmask
+			bool m_needsFrame = false;	// some function depends on the frame
+			bool m_usesPeerGroupEnd = false;	// peer group ends are found when evaluating the partition
+			bool m_supportsAggRemove = false;	// all aggregate functions support aggRemove
+			bool m_supportsExclusionRemove = false;	// excluded records may be removed from the aggregation
 		};
 
 	public:
@@ -1416,10 +1621,11 @@ namespace Jrd
 		Firebird::Array<const NestValueArray*> m_keys;
 	};
 
-	class LocalTableStream final : public RecordStream
+	class LocalTableStream final : public LocalTableScan
 	{
 	public:
-		LocalTableStream(CompilerScratch* csb, StreamType stream, const DeclareLocalTableNode* table);
+		LocalTableStream(CompilerScratch* csb, StreamType stream, const DeclareLocalTableNode* table,
+			bool outerDecl);
 
 		void close(thread_db* tdbb) const override;
 
@@ -1429,12 +1635,11 @@ namespace Jrd
 		void getLegacyPlan(thread_db* tdbb, Firebird::string& plan, unsigned level) const override;
 
 	protected:
+		using Impure = LocalTableScan::LocalImpure;
+
 		void internalGetPlan(thread_db* tdbb, PlanEntry& planEntry, unsigned level, bool recurse) const override;
 		void internalOpen(thread_db* tdbb) const override;
 		bool internalGetRecord(thread_db* tdbb) const override;
-
-	private:
-		const DeclareLocalTableNode* m_table;
 	};
 
 	class Union final : public RecordStream

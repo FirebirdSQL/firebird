@@ -445,6 +445,7 @@
 #define isc_spb_bkp_no_triggers			 0x8000
 #define isc_spb_bkp_zip					 0x010000
 #define isc_spb_bkp_direct_io			 0x020000
+#define isc_spb_bkp_fast_path			 0x040000
 
 /********************************************
  * Parameters for isc_action_svc_properties *
@@ -575,8 +576,12 @@
 #define isc_spb_res_replace				0x1000
 #define isc_spb_res_create				0x2000
 #define isc_spb_res_use_all_space		0x4000
+#define isc_spb_res_fast_path			isc_spb_bkp_fast_path
 #define isc_spb_res_direct_io			isc_spb_bkp_direct_io
 #define isc_spb_res_replica_mode		20
+#define isc_spb_res_ts_mapping_file		24
+#define isc_spb_res_ts_path				25
+#define isc_spb_res_ts_org_paths		0x080000
 
 /*****************************************
  * Parameters for isc_action_svc_validate *
@@ -618,6 +623,7 @@
 
 #define isc_spb_sts_table			64
 #define isc_spb_sts_schema			65
+#define isc_spb_sts_tablespace		66
 
 #define isc_spb_sts_data_pages		0x01
 #define isc_spb_sts_db_log			0x02
@@ -628,6 +634,7 @@
 //#define isc_spb_sts_table			0x40
 #define isc_spb_sts_nocreation		0x80
 #define isc_spb_sts_encryption	   0x100
+#define isc_spb_sts_user_tablespaces	0x200
 
 /***********************************/
 /* Server configuration key values */

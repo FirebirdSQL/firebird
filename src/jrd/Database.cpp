@@ -97,27 +97,34 @@ namespace Jrd
 
 	void Database::assignLatestAttachmentId(AttNumber number)
 	{
-		if (dbb_tip_cache)
+		if (dbb_tip_cache && dbb_tip_cache->isInitialized())
 			dbb_tip_cache->assignLatestAttachmentId(number);
 	}
 
 	StmtNumber Database::generateStatementId()
 	{
-		if (!dbb_tip_cache)
+		if (!dbb_tip_cache || !dbb_tip_cache->isInitialized())
 			return 0;
 		return dbb_tip_cache->generateStatementId();
 	}
 
-	AttNumber Database::getLatestAttachmentId() const
+	FB_UINT64 Database::generateLocalTableId()
 	{
 		if (!dbb_tip_cache)
+			return 0;
+		return dbb_tip_cache->generateLocalTableId();
+	}
+
+	AttNumber Database::getLatestAttachmentId() const
+	{
+		if (!dbb_tip_cache || !dbb_tip_cache->isInitialized())
 			return 0;
 		return dbb_tip_cache->getLatestAttachmentId();
 	}
 
 	StmtNumber Database::getLatestStatementId() const
 	{
-		if (!dbb_tip_cache)
+		if (!dbb_tip_cache || !dbb_tip_cache->isInitialized())
 			return 0;
 		return dbb_tip_cache->getLatestStatementId();
 	}
@@ -424,7 +431,9 @@ namespace Jrd
 
 	bool Database::isReplicating(thread_db* tdbb)
 	{
-		if (!replConfig())
+		const auto config = replConfig();
+
+		if (!config || (!config->isMaster() && config->pluginName.isEmpty()))
 			return false;
 
 		Sync sync(&dbb_repl_sync, FB_FUNCTION);
@@ -437,16 +446,16 @@ namespace Jrd
 
 			if (dbb_repl_state.isUnknown())
 			{
-				if (!dbb_repl_lock)
+				if (!dbb_repl_state_lock)
 				{
-					dbb_repl_lock = FB_NEW_RPT(*dbb_permanent, 0)
+					dbb_repl_state_lock = FB_NEW_RPT(*dbb_permanent, 0)
 						Lock(tdbb, 0, LCK_repl_state, this, replStateAst);
 				}
 
 				dbb_repl_state = MET_get_repl_state(tdbb, {});
 
-				fb_assert(dbb_repl_lock->lck_logical == LCK_none);
-				LCK_lock(tdbb, dbb_repl_lock, LCK_SR, LCK_WAIT);
+				fb_assert(dbb_repl_state_lock->lck_logical == LCK_none);
+				LCK_lock(tdbb, dbb_repl_state_lock, LCK_SR, LCK_WAIT);
 			}
 		}
 
@@ -459,22 +468,23 @@ namespace Jrd
 
 		dbb_repl_state.reset();
 
-		if (broadcast)
+		if (!dbb_repl_state_lock)
 		{
-			if (!dbb_repl_lock)
-			{
-				dbb_repl_lock = FB_NEW_RPT(*dbb_permanent, 0)
-					Lock(tdbb, 0, LCK_repl_state, this, replStateAst);
-			}
-
-			// Signal other processes about the changed state
-			if (dbb_repl_lock->lck_logical == LCK_none)
-				LCK_lock(tdbb, dbb_repl_lock, LCK_EX, LCK_WAIT);
-			else
-				LCK_convert(tdbb, dbb_repl_lock, LCK_EX, LCK_WAIT);
+			dbb_repl_state_lock = FB_NEW_RPT(*dbb_permanent, 0)
+				Lock(tdbb, 0, LCK_repl_state, this, replStateAst);
 		}
 
-		LCK_release(tdbb, dbb_repl_lock);
+		LCK_release(tdbb, dbb_repl_state_lock);
+
+		if (broadcast)
+		{
+			// Signal other processes about the changed state
+			ThreadStatusGuard temp_status(tdbb);
+
+			Lock tempLock(tdbb, 0, LCK_repl_state);
+			LCK_lock(tdbb, &tempLock, LCK_EX, LCK_WAIT);
+			LCK_release(tdbb, &tempLock);
+		}
 	}
 
 	int Database::replStateAst(void* ast_object)
@@ -486,6 +496,102 @@ namespace Jrd
 			AsyncContextHolder tdbb(dbb, FB_FUNCTION);
 
 			dbb->invalidateReplState(tdbb, false);
+		}
+		catch (const Exception&)
+		{} // no-op
+
+		return 0;
+	}
+
+	void Database::checkReplSetLock(thread_db* tdbb)
+	{
+		while (dbb_ast_flags & DBB_repl_reset)
+		{
+			{	// scope
+				SyncLockGuard guard(&dbb_repl_sync, SYNC_EXCLUSIVE, FB_FUNCTION);
+
+				if (!(dbb_ast_flags & DBB_repl_reset))
+					break;
+
+				if (!dbb_repl_set_lock)
+				{
+					dbb_repl_set_lock = FB_NEW_RPT(*dbb_permanent, 0)
+						Lock(tdbb, 0, LCK_repl_tables, this, blockingAstReplSet);
+				}
+
+				fb_assert(dbb_repl_set_lock->lck_logical == LCK_none);
+
+				// Never wait with dbb_repl_set_lock itself. If its request is granted while
+				// this thread sleeps inside the lock manager, the lock ID is not stored yet
+				// and DBB_repl_reset is still set. A blocking AST that comes at that time
+				// cannot release the lock, and the lock manager does not send it again.
+				// This process then keeps LCK_SR and blocks every invalidateReplSet(broadcast).
+				// So take the lock without a wait. The lock ID and the flag are changed
+				// under dbb_repl_sync, and the blocking AST waits for dbb_repl_sync.
+
+				ThreadStatusGuard temp_status(tdbb);
+
+				if (LCK_lock(tdbb, dbb_repl_set_lock, LCK_SR, LCK_NO_WAIT))
+				{
+					dbb_ast_flags &= ~DBB_repl_reset;
+					break;
+				}
+			}
+
+			// Wait with a temporary lock that has no AST, then try again.
+			// dbb_repl_sync is free during the wait, so the ASTs of this process are not delayed.
+
+			Lock tempLock(tdbb, 0, LCK_repl_tables);
+
+			if (!LCK_lock(tdbb, &tempLock, LCK_SR, LCK_WAIT))
+				status_exception::raise(tdbb->tdbb_status_vector);
+
+			LCK_release(tdbb, &tempLock);
+		}
+	}
+
+	void Database::invalidateReplSet(thread_db* tdbb, bool broadcast)
+	{
+		SyncLockGuard guard(&dbb_repl_sync, SYNC_EXCLUSIVE, FB_FUNCTION);
+
+		if (!dbb_repl_set_lock)
+		{
+			dbb_repl_set_lock = FB_NEW_RPT(*dbb_permanent, 0)
+				Lock(tdbb, 0, LCK_repl_tables, this, blockingAstReplSet);
+		}
+
+		if (!(dbb_ast_flags & DBB_repl_reset))
+		{
+			dbb_ast_flags |= DBB_repl_reset;
+			dbb_mdc->invalidateReplSet(tdbb);
+			LCK_release(tdbb, dbb_repl_set_lock);
+		}
+
+		if (broadcast)
+		{
+			fb_assert(dbb_repl_set_lock->lck_logical == LCK_none);
+
+			// Signal others about the changed state
+			ThreadStatusGuard temp_status(tdbb);
+
+			Lock tempLock(tdbb, 0, LCK_repl_tables);
+			LCK_lock(tdbb, &tempLock, LCK_EX, LCK_WAIT);
+			LCK_release(tdbb, &tempLock);
+		}
+	}
+
+	int Database::blockingAstReplSet(void* ast_object)
+	{
+		Database* const dbb = static_cast<Database*>(ast_object);
+
+		try
+		{
+			// The lock is not passed here: a check of its ID without dbb_repl_sync
+			// can skip the AST of a lock that is already granted.
+			// invalidateReplSet() checks the state of the lock under dbb_repl_sync.
+			AsyncContextHolder tdbb(dbb, FB_FUNCTION);
+
+			dbb->invalidateReplSet(tdbb, false);
 		}
 		catch (const Exception&)
 		{} // no-op
@@ -795,6 +901,7 @@ namespace Jrd
 	:	dbb_permanent(p),
 		dbb_guid(Firebird::Guid::empty()),
 		dbb_page_manager(this, *p),
+		dbb_tablespaces(*p),
 		dbb_file_id(*p),
 		dbb_modules(*p),
 		dbb_internal(*p),
@@ -832,6 +939,12 @@ namespace Jrd
 
 		dbb_internal.grow(irq_MAX);
 		dbb_dyn_req.grow(drq_MAX);
+
+		// The replication set lock is not taken yet, so the first call of
+		// checkReplSetLock() must take it. Otherwise this process caches
+		// the replication state of relations without the lock and never gets
+		// the AST when another process changes the replication set.
+		dbb_ast_flags |= DBB_repl_reset;
 	}
 
 	bool Database::GlobalObjectHolder::incTempCacheUsage(FB_SIZE_T size)
@@ -847,6 +960,11 @@ namespace Jrd
 		}
 
 		return true;
+	}
+
+	void Database::GlobalObjectHolder::reserveTempCache(FB_SIZE_T size)
+	{
+		m_tempCacheUsage.fetch_add(size);
 	}
 
 	void Database::GlobalObjectHolder::decTempCacheUsage(FB_SIZE_T size)
@@ -906,7 +1024,7 @@ namespace Jrd
 		bool rc = dbb_del_pages.findEx(
 			[relation](const DelPagesMarker& item) -> int
 			{
-				return std::greater{}(item.relation, relation);
+				return item.relation == relation ? 0 : 1;
 			},
 			dummy);
 		fb_assert(!rc);
@@ -923,10 +1041,9 @@ namespace Jrd
 		bool found = dbb_del_pages.findEx(
 			[relation](const DelPagesMarker& item) -> int
 			{
-				return std::greater{}(item.relation, relation);
+				return item.relation == relation ? 0 : 1;
 			},
 			pos);
-		fb_assert(found);
 
 		if (found)
 			dbb_del_pages.remove(pos);

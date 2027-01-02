@@ -49,7 +49,8 @@
 #include "../common/status.h"
 #include "../common/sha.h"
 #include "../common/classes/ImplementHelper.h"
-#include "../jrd/intl.h"
+#include "../common/classes/GenericMap.h"
+//#include "../jrd/intl.h"
 
 #ifdef HAVE_UNISTD_H
 #include <unistd.h>
@@ -124,7 +125,9 @@ enum rec_type {
 	rec_db_creator,			// Database creator
 	rec_publication,		// Publication
 	rec_pub_table,			// Publication table
-	rec_schema				// Schema
+	rec_schema,				// Schema
+	rec_constants,			// Constants
+	rec_tablespace			// Tablespace
 };
 
 
@@ -211,7 +214,21 @@ Version 11: FB4.0.
 			SQL SECURITY feature, tables RDB$PUBLICATIONS/RDB$PUBLICATION_TABLES.
 
 Version 12: FB6.0.
-			Schemas.
+			Schemas and tablespaces.
+
+			Packaged constants.
+
+			Packaged tables:
+			RDB$RELATIONS.RDB$PACKAGE_NAME,
+			RDB$RELATIONS.RDB$PRIVATE_FLAG,
+			RDB$RELATION_FIELDSS.RDB$PACKAGE_NAME,
+			RDB$INDICES.RDB$PACKAGE_NAME and
+			RDB$INDEX_SEGMENTS.RDB$PACKAGE_NAME.
+
+			Optional length for index segments:
+			RDB$INDEX_SEGMENTS.RDB$CHARACTER_LENGTH
+
+			Custom aggregate function.
 */
 
 inline constexpr int ATT_BACKUP_FORMAT = 12;
@@ -291,6 +308,9 @@ enum att_type {
 	att_relation_sql_security_deprecated,	// can be removed later
 	att_relation_sql_security,
 	att_relation_schema_name,
+	att_relation_package_name,
+	att_relation_private_flag,
+	att_relation_tablespace_name,
 
 	// Field attributes (used for both global and local fields)
 
@@ -351,6 +371,7 @@ enum att_type {
 	att_field_generator_name,
 	att_field_identity_type,
 	att_field_schema_name,
+	att_field_tablespace_name,
 
 	// Index attributes
 
@@ -368,6 +389,8 @@ enum att_type {
 	att_index_condition_source,
 	att_index_condition_blr,
 	att_index_foreign_key_schema_name,
+	att_index_tablespace_name,
+	att_index_field_char_length,	// length of segment in characters, optional
 
 	// Data record
 
@@ -459,6 +482,7 @@ enum att_type {
 	att_function_sql_security_deprecated,	// can be removed later
 	att_function_sql_security,
 	att_function_schema_name,
+	att_function_aggregate_flag,
 
 	// Function argument attributes
 
@@ -701,6 +725,26 @@ enum att_type {
 	att_schema_security_class,
 	att_schema_owner_name,
 	att_schema_description,
+
+	// Constants
+	att_constant_name = SERIES,
+	att_constant_package,
+	att_constant_field_source,
+	att_constant_field_source_schema,
+	att_constant_private_flag,
+	att_constant_blr,
+	att_constant_source,
+	att_constant_schema_name,
+	att_constant_description,
+
+	// Tablespace attributes
+	att_ts_name = SERIES,
+	att_ts_security_class,
+	att_ts_description,
+	att_ts_owner_name,
+	att_ts_file,
+	att_ts_offline,
+	att_ts_readonly
 };
 
 
@@ -772,6 +816,7 @@ struct burp_fld
 	CollId		fld_collation_id;
 	RCRD_OFFSET	fld_sql;
 	RCRD_OFFSET	fld_null;
+	TEXT		fld_tablespace[GDS_NAME_LEN];
 };
 
 enum fld_flags_vals {
@@ -791,7 +836,9 @@ struct burp_rel
 	burp_rel*	rel_next;
 	burp_fld*	rel_fields;
 	SSHORT		rel_flags;
+	bool		rel_system;		// set on restore; backup relies on BURP_alloc_zero (false = user table)
 	SSHORT		rel_id;
+	SSHORT		rel_type;		// RDB$RELATION_TYPE (rel_persistent, rel_view, ...); zero == persistent
 	Firebird::QualifiedMetaString rel_name;
 	GDS_NAME	rel_owner;		// relation owner, if not us
 	ULONG		rel_max_pp;		// max pointer page sequence number
@@ -799,7 +846,8 @@ struct burp_rel
 
 enum burp_rel_flags_vals {
 	REL_view		= 1,
-	REL_external	= 2
+	REL_external	= 2,
+	REL_has_tablespace_name = 4
 };
 
 // package definition
@@ -913,10 +961,12 @@ public:
 	DESC		fil_fd;
 	USHORT		fil_seq;
 	SIZE_CODE	fil_size_code;
+	bool		fil_remove;		// volume already closed, but to be removed if backup fails
 
 burp_fil(Firebird::MemoryPool& p)
 	: fil_next(0), fil_name(p), fil_length(0),
-	  fil_fd(INVALID_HANDLE_VALUE), fil_seq(0), fil_size_code(size_n) { }
+	  fil_fd(INVALID_HANDLE_VALUE), fil_seq(0), fil_size_code(size_n),
+	  fil_remove(false) { }
 };
 
 // Split & Join stuff
@@ -1018,7 +1068,9 @@ public:
 		  flag_on_line(true),
 		  firstMap(true),
 		  firstDbc(true),
-		  stdIoMode(false)
+		  stdIoMode(false),
+		  tablespaceFileMap(*getDefaultMemoryPool()),
+		  metaDictionary(*getDefaultMemoryPool())
 	{
 		// this is VERY dirty hack to keep current (pre-FB2) behaviour
 		memset (&gbl_database_file_name, 0,
@@ -1083,6 +1135,7 @@ public:
 	redirect_vals	sw_redirect;
 	bool		burp_throw;
 	std::optional<ReplicaMode>	gbl_sw_replica;
+	bool		gbl_sw_ts_orig_paths;
 
 	UCHAR*		blk_io_ptr;
 	int			blk_io_cnt;
@@ -1200,8 +1253,11 @@ public:
 	Firebird::IRequest*	handles_get_trigger_req_handle1;
 	Firebird::IRequest*	handles_get_trigger_req_handle2;
 	Firebird::IRequest*	handles_get_type_req_handle1;
+	Firebird::IRequest*	handles_get_constant_req_handle1;
 	Firebird::IRequest*	handles_get_user_privilege_req_handle1;
 	Firebird::IRequest*	handles_get_view_req_handle1;
+	Firebird::IRequest*	handles_get_ts_req_handle1;
+	Firebird::IRequest* handles_get_ts_req_handle2;
 	Firebird::IRequest* handles_activateIndex_req_handle1;
 
 	// The handles_put.. are for backup.
@@ -1225,6 +1281,9 @@ public:
 	TEXT			database_security_class[GDS_NAME_LEN]; // To save database security class for deferred update
 	unsigned		batchInlineBlobLimit;
 
+	typedef Firebird::GenericMap<Firebird::Pair<
+		Firebird::Full<Firebird::string, Firebird::string> > > StringMap;
+
 	static inline BurpGlobals* getSpecific()
 	{
 		return (BurpGlobals*) ThreadData::getSpecific();
@@ -1237,6 +1296,10 @@ public:
 	{
 		ThreadData::restoreSpecific();
 	}
+
+	bool isMappedToPrimary(const char* tablespaceName) const;
+	void loadMapping(const char* mapping_file, StringMap& map, bool clearMap = true, bool caseSensitive = true);
+
 	void setupSkipIncludePattern(const Firebird::string& regexp, USHORT alreadySetErrorCode,
 		Firebird::AutoPtr<Firebird::SimilarToRegex>& matcher);
 	bool skipRelation(const Firebird::QualifiedMetaString& name);
@@ -1262,8 +1325,43 @@ public:
 	Firebird::AutoPtr<Firebird::SimilarToRegex> skipDataMatcher;
 	Firebird::AutoPtr<Firebird::SimilarToRegex> includeSchemaDataMatcher;
 	Firebird::AutoPtr<Firebird::SimilarToRegex> includeDataMatcher;
+	StringMap tablespaceFileMap;	// Will be used to overwrite filename of tablespace with given name
 
-public:
+	union MetaObjectValue
+	{
+		burp_pkg* package;
+		burp_rel* relation;
+		burp_prc* procedure;
+		burp_meta_obj* object;
+
+		MetaObjectValue(burp_pkg* value) : package(value) {}
+		MetaObjectValue(burp_rel* value) : relation(value) {}
+		MetaObjectValue(burp_prc* value) : procedure(value) {}
+		MetaObjectValue(burp_meta_obj* value) : object(value) {}
+	};
+
+	typedef Firebird::RightPooledPair<SSHORT, Firebird::QualifiedMetaString> MetaObjectKey;
+	typedef Firebird::LeftPooledMap<MetaObjectKey, MetaObjectValue> MetaDictionary;
+
+	MetaDictionary metaDictionary;
+
+	template <typename T>
+	void putToDictionary(SSHORT type, const Firebird::QualifiedMetaString& name, T* value)
+	{
+		fb_assert(name.hasData() && value != nullptr);
+		metaDictionary.put({type, name}, value);
+	}
+
+	burp_meta_obj* getMetaObject(SSHORT type, const Firebird::QualifiedMetaString& name) const
+	{
+		const auto result = metaDictionary.get({type, name});
+		return result ? result->object : nullptr;
+	}
+
+	burp_pkg* getPackage(const Firebird::QualifiedMetaString& name) const;
+	burp_rel* getRelation(const Firebird::QualifiedMetaString& name) const;
+	burp_prc* getProcedure(const Firebird::QualifiedMetaString& name) const;
+
 	Firebird::string toSystem(const Firebird::PathName& from);
 
 	enum StatCounter { TIME_TOTAL = 0, TIME_DELTA, READS, WRITES, LAST_COUNTER};
@@ -1279,6 +1377,7 @@ public:
 
 	bool gbl_use_no_auto_undo = true;
 	bool gbl_use_auto_release_temp_blobid = true;
+	bool gbl_fast_path = false;
 };
 
 // CVC: This aux routine declared here to not force inclusion of burp.h with burp_proto.h
@@ -1344,7 +1443,6 @@ public:
 		if (stmt)
 		{
 			stmt->free(&tdgbl->status_vector);
-			stmt->release();
 		}
 	}
 

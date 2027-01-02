@@ -87,10 +87,12 @@ using namespace Firebird;
 
 static ULONG	get_request_info(thread_db*, DsqlRequest*, ULONG, UCHAR*);
 static dsql_dbb*	init(Jrd::thread_db*, Jrd::Attachment*);
-static DsqlRequest* prepareRequest(thread_db*, dsql_dbb*, jrd_tra*, ULONG, const TEXT*, USHORT, unsigned, bool);
-static DsqlRequest* safePrepareRequest(thread_db*, dsql_dbb*, jrd_tra*, ULONG, const TEXT*, USHORT, unsigned, bool);
+static DsqlRequest* prepareRequest(thread_db*, dsql_dbb*, jrd_tra*, ULONG, const TEXT*, USHORT, unsigned, bool,
+	unsigned scratchFlags = 0);
+static DsqlRequest* safePrepareRequest(thread_db*, dsql_dbb*, jrd_tra*, ULONG, const TEXT*, USHORT, unsigned, bool,
+	unsigned scratchFlags = 0);
 static RefPtr<DsqlStatement> prepareStatement(thread_db*, dsql_dbb*, jrd_tra*, ULONG, const TEXT*, USHORT,
-	unsigned, bool, ntrace_result_t* traceResult);
+	unsigned, bool, ntrace_result_t* traceResult, unsigned scratchFlags = 0);
 static UCHAR*	put_item(UCHAR, const USHORT, const UCHAR*, UCHAR*, const UCHAR* const);
 static void		sql_info(thread_db*, DsqlRequest*, ULONG, const UCHAR*, ULONG, UCHAR*);
 static UCHAR*	var_info(const dsql_msg*, const UCHAR*, const UCHAR* const, UCHAR*,
@@ -339,7 +341,7 @@ void DSQL_execute_immediate(thread_db* tdbb, Jrd::Attachment* attachment, jrd_tr
 	ULONG length, const TEXT* string, USHORT dialect,
 	IMessageMetadata* in_meta, const UCHAR* in_msg,
 	IMessageMetadata* out_meta, UCHAR* out_msg,
-	bool isInternalRequest)
+	bool isInternalRequest, unsigned scratchFlags)
 {
 	SET_TDBB(tdbb);
 
@@ -349,7 +351,7 @@ void DSQL_execute_immediate(thread_db* tdbb, Jrd::Attachment* attachment, jrd_tr
 	try
 	{
 		dsqlRequest = safePrepareRequest(tdbb, database, *tra_handle, length, string, dialect,
-			0, isInternalRequest);
+			0, isInternalRequest, scratchFlags);
 
 		const auto dsqlStatement = dsqlRequest->getDsqlStatement();
 
@@ -454,10 +456,14 @@ static dsql_dbb* init(thread_db* tdbb, Jrd::Attachment* attachment)
 
 // Use SEH frame when preparing user requests to catch possible stack overflows
 static DsqlRequest* safePrepareRequest(thread_db* tdbb, dsql_dbb* database, jrd_tra* transaction,
-	ULONG textLength, const TEXT* text, USHORT clientDialect, unsigned prepareFlags, bool isInternalRequest)
+	ULONG textLength, const TEXT* text, USHORT clientDialect, unsigned prepareFlags, bool isInternalRequest,
+	unsigned scratchFlags)
 {
 	if (isInternalRequest)
-		return prepareRequest(tdbb, database, transaction, textLength, text, clientDialect, prepareFlags, true);
+	{
+		return prepareRequest(tdbb, database, transaction, textLength, text, clientDialect, prepareFlags, true,
+			scratchFlags);
+	}
 
 //#define SQL_LOG_PRINT
 #ifdef SQL_LOG_PRINT		// for debugging
@@ -467,7 +473,8 @@ static DsqlRequest* safePrepareRequest(thread_db* tdbb, dsql_dbb* database, jrd_
 #ifdef WIN_NT
 	START_CHECK_FOR_EXCEPTIONS(NULL);
 #endif
-	return prepareRequest(tdbb, database, transaction, textLength, text, clientDialect, prepareFlags, false);
+	return prepareRequest(tdbb, database, transaction, textLength, text, clientDialect, prepareFlags, false,
+		scratchFlags);
 
 #ifdef WIN_NT
 	END_CHECK_FOR_EXCEPTIONS(NULL);
@@ -478,7 +485,8 @@ static DsqlRequest* safePrepareRequest(thread_db* tdbb, dsql_dbb* database, jrd_
 // Prepare a request for execution.
 // Note: caller is responsible for pool handling.
 static DsqlRequest* prepareRequest(thread_db* tdbb, dsql_dbb* database, jrd_tra* transaction,
-	ULONG textLength, const TEXT* text, USHORT clientDialect, unsigned prepareFlags, bool isInternalRequest)
+	ULONG textLength, const TEXT* text, USHORT clientDialect, unsigned prepareFlags, bool isInternalRequest,
+	unsigned scratchFlags)
 {
 	TraceDSQLPrepare trace(database->dbb_attachment, transaction, textLength, text, isInternalRequest);
 
@@ -486,7 +494,7 @@ static DsqlRequest* prepareRequest(thread_db* tdbb, dsql_dbb* database, jrd_tra*
 	try
 	{
 		auto statement = prepareStatement(tdbb, database, transaction, textLength, text,
-			clientDialect, prepareFlags, isInternalRequest, &traceResult);
+			clientDialect, prepareFlags, isInternalRequest, &traceResult, scratchFlags);
 
 		auto dsqlRequest = statement->createRequest(tdbb, database);
 
@@ -518,7 +526,7 @@ static DsqlRequest* prepareRequest(thread_db* tdbb, dsql_dbb* database, jrd_tra*
 // Note: caller is responsible for pool handling.
 static RefPtr<DsqlStatement> prepareStatement(thread_db* tdbb, dsql_dbb* database, jrd_tra* transaction,
 	ULONG textLength, const TEXT* text, USHORT clientDialect, unsigned prepareFlags, bool isInternalRequest,
-	ntrace_result_t* traceResult)
+	ntrace_result_t* traceResult, unsigned scratchFlags)
 {
 	Database* const dbb = tdbb->getDatabase();
 
@@ -562,7 +570,7 @@ static RefPtr<DsqlStatement> prepareStatement(thread_db* tdbb, dsql_dbb* databas
 	}
 
 	string textStr(text, textLength);
-	const bool isStatementCacheActive = database->dbb_statement_cache->isActive() &&
+	const bool isStatementCacheActive = database->dbb_statement_cache->isActive() && !scratchFlags &&
 		(transaction ? (!transaction->isDdl()) : true);
 
 	RefPtr<DsqlStatement> dsqlStatement;
@@ -604,6 +612,8 @@ static RefPtr<DsqlStatement> prepareStatement(thread_db* tdbb, dsql_dbb* databas
 
 			if (isInternalRequest)
 				scratch->flags |= DsqlCompilerScratch::FLAG_INTERNAL_REQUEST;
+
+			scratch->flags |= scratchFlags;
 
 			Parser parser(tdbb, *scratchPool, statementPool, scratch, clientDialect,
 				dbDialect,
@@ -1357,13 +1367,14 @@ dsql_rel::dsql_rel(MemoryPool& p, jrd_rel* jrel)
 	  rel_owner(p, jrel->getOwnerName()),
 	  rel_id(jrel->getId()),
 	  rel_dbkey_length(jrel->rel_dbkey_length),
-	  rel_flags((jrel->getExtFile() ? REL_external : 0) | (jrel->isView() ? REL_view : 0))
+	  rel_flags((jrel->getExtFile() ? REL_external : 0) | (jrel->isView() ? REL_view : 0)),
+	  rel_private(jrel->isPrivate())
 {
 	if (!(jrel->rel_fields))
 		return;
 
 	auto* format = jrel->currentFormat(nullptr);
-	fb_assert(format->fmt_count == jrel->rel_fields->count());
+	fb_assert(format && (format->fmt_count == jrel->rel_fields->count()));
 
 	for (MetaId id = 0; id < format->fmt_count; ++id)
 	{
@@ -1385,8 +1396,9 @@ dsql_rel::dsql_rel(MemoryPool& p, jrd_rel* jrel)
 		fld->charLength = jfld->fld_character_length;
 		fld->fieldSource = jfld->fld_source_name;
 		fld->setExactPrecision();
+		fb_assert(jfld->fld_not_null ? jfld->fld_flags & FLD_not_null : true);
 		fld->flags |= (jfld->fld_computation ? FLD_computed : 0) |
-					  (jfld->fld_not_null ? 0 : FLD_nullable);
+					  (jfld->fld_flags & FLD_not_null ? 0 : FLD_nullable);
 		if (rel_flags & REL_view)
 			fld->flags |= FLD_nullable;
 
@@ -1395,6 +1407,11 @@ dsql_rel::dsql_rel(MemoryPool& p, jrd_rel* jrel)
 			fld->elementDtype = array->arr_desc.iad_rpt[0].iad_desc.dsc_dtype;
 			fld->elementLength = array->arr_desc.iad_element_length;
 			fld->dimensions = array->arr_desc.iad_dimensions;
+
+			dsc tmp(array->arr_desc.iad_rpt[0].iad_desc);
+			fld->collationId = tmp.getCollation();
+			fld->textType = tmp.getTextType();
+			fld->charSetId = tmp.getCharSet();
 		}
 
 		auto** iter = &rel_fields;
@@ -1411,7 +1428,9 @@ dsql_rel::dsql_rel(MemoryPool& p, const dsql_rel* rel)
 	  rel_owner(p, rel->rel_owner),
 	  rel_id(rel->rel_id),
 	  rel_dbkey_length(rel->rel_dbkey_length),
-	  rel_flags(rel->rel_flags)
+	  rel_flags(rel->rel_flags),
+	  rel_local_table_number(rel->rel_local_table_number),
+	  rel_private(rel->rel_private)
 {
 	auto* from = rel->rel_fields;
 	auto** to = &rel_fields;
@@ -1438,7 +1457,8 @@ dsql_prc::dsql_prc(MemoryPool& p, const jrd_prc* jproc)
 	  prc_in_count(jproc->getInputFields().getCount()),
 	  prc_def_count(jproc->getDefaultCount()),
 	  prc_out_count(jproc->getOutputFields().getCount()),
-	  prc_id(jproc->getId())
+	  prc_id(jproc->getId()),
+	  prc_private(jproc->flPrivate)
 { }
 
 dsql_fld* dsql_prc::cpFields(MemoryPool& p, const Array<NestConst<Parameter>>& fields)
@@ -1488,8 +1508,12 @@ dsql_fld::dsql_fld(MemoryPool& p, const dsc& desc, dsql_fld*** prev)
 
 dsql_udf::dsql_udf(MemoryPool& p, const class Function* jfun)
 	: udf_name(p, jfun->getName()),
-	  udf_arguments(p)
+	  udf_arguments(p),
+	  udf_private(jfun->flPrivate)
 {
+	udf_aggregate = jfun->fun_aggregate;
+	udf_private = jfun->fun_private;
+
 	// return value
 	fb_assert(jfun->getOutputFields().getCount() == 1);
 	const dsc& desc = jfun->getOutputFields()[0]->prm_desc;

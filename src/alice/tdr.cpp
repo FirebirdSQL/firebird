@@ -44,12 +44,17 @@
 #include "../alice/tdr_proto.h"
 #include "../yvalve/gds_proto.h"
 #include "../common/isc_proto.h"
+#include "../common/isc_f_proto.h"
+#include "../common/utils_proto.h"
 #include "../jrd/constants.h"
+#include "../common/classes/auto.h"
 #include "../common/classes/ClumpletWriter.h"
 
 using MsgFormat::SafeArg;
 
+constexpr SINT64 NO_RESPONSE = ~SINT64(0);
 
+static bool all_prepared(const tdr*);
 static SINT64 ask();
 static void print_description(const tdr*);
 static void reattach_database(tdr*);
@@ -189,16 +194,41 @@ bool TDR_attach_database(ISC_STATUS* status_vector, tdr* trans, const TEXT* path
 	dpb.insertTag(isc_dpb_no_garbage_collect);
 	dpb.insertTag(isc_dpb_gfix_attach);
 	tdgbl->uSvc->fillDpb(dpb);
-	if (tdgbl->ALICE_data.ua_user) {
-		dpb.insertString(isc_dpb_user_name, tdgbl->ALICE_data.ua_user, fb_strlen(tdgbl->ALICE_data.ua_user));
+
+	const unsigned char* authBlock;
+	const unsigned int authBlockSize = tdgbl->uSvc->getAuthBlock(&authBlock);
+
+	if (authBlockSize)
+	{
+		// Only services have an authentication block, and then there is no user name/password to pass.
+		// The pathname comes from the transaction description, i.e. from data stored in the database.
+		// The block is valid only in this server, never pass it with a remote pathname. Such attachment
+		// fails anyway, as services use only the embedded provider.
+		if (!ISC_check_if_remote(pathname, true))
+			dpb.insertBytes(isc_dpb_auth_block, authBlock, authBlockSize);
 	}
+	else
+	{
+		if (tdgbl->ALICE_data.ua_user) {
+			dpb.insertString(isc_dpb_user_name, tdgbl->ALICE_data.ua_user, fb_strlen(tdgbl->ALICE_data.ua_user));
+		}
+		if (tdgbl->ALICE_data.ua_password)
+		{
+			dpb.insertString(tdgbl->uSvc->isService() ? isc_dpb_password_enc : isc_dpb_password,
+							tdgbl->ALICE_data.ua_password, fb_strlen(tdgbl->ALICE_data.ua_password));
+		}
+
+#ifdef TRUSTED_AUTH
+		if (tdgbl->ALICE_data.ua_trusted)
+		{
+			if (!dpb.find(isc_dpb_trusted_auth))
+				dpb.insertTag(isc_dpb_trusted_auth);
+		}
+#endif
+	}
+
 	if (tdgbl->ALICE_data.ua_role) {
 		dpb.insertString(isc_dpb_sql_role_name, tdgbl->ALICE_data.ua_role, fb_strlen(tdgbl->ALICE_data.ua_role));
-	}
-	if (tdgbl->ALICE_data.ua_password)
-	{
-		dpb.insertString(tdgbl->uSvc->isService() ? isc_dpb_password_enc : isc_dpb_password,
-						tdgbl->ALICE_data.ua_password, fb_strlen(tdgbl->ALICE_data.ua_password));
 	}
 
 	trans->tdr_db_handle = 0;
@@ -312,13 +342,14 @@ void TDR_list_limbo(FB_API_HANDLE handle, const TEXT* name, const SINT64 switche
 			}
 			if ((trans = MET_get_transaction(status_vector, handle, id)))
 			{
+				Firebird::Cleanup shutdownDatabases([trans] { TDR_shutdown_databases(trans); });
+
 				if (id > TraNumber(MAX_SLONG))
 					tdgbl->uSvc->putSInt64(isc_spb_multi_tra_id_64, id);
 				else
 					tdgbl->uSvc->putSLong(isc_spb_multi_tra_id, (SLONG) id);
 				reattach_databases(trans);
 				TDR_get_states(trans);
-				TDR_shutdown_databases(trans);
 				print_description(trans);
 			}
 			else if (id > TraNumber(MAX_SLONG))
@@ -363,12 +394,17 @@ void TDR_list_limbo(FB_API_HANDLE handle, const TEXT* name, const SINT64 switche
 bool TDR_reconnect_multiple(FB_API_HANDLE handle, TraNumber id, const TEXT* name, SINT64 switches)
 {
 	ISC_STATUS_ARRAY status_vector;
+	AliceGlobals* tdgbl = AliceGlobals::getSpecific();
 
 	// get the state of all the associated transactions
 
 	tdr* trans = MET_get_transaction(status_vector, handle, id);
 	if (!trans)
 		return reconnect(handle, id, name, switches);
+
+	// shutdown all the databases when leaving, also in case of error
+
+	Firebird::Cleanup shutdownDatabases([trans] { TDR_shutdown_databases(trans); });
 
 	reattach_databases(trans);
 	TDR_get_states(trans);
@@ -380,8 +416,14 @@ bool TDR_reconnect_multiple(FB_API_HANDLE handle, TraNumber id, const TEXT* name
 
 	if (!advice)
 	{
-		print_description(trans);
-		switches = ask();
+		// When all the subtransactions are prepared, both commit and rollback preserve two-phase commit.
+		// A service cannot ask for confirmation, so in this case do what was explicitly requested.
+
+		if (!tdgbl->uSvc->isService() || !(switches & (sw_commit | sw_rollback)) || !all_prepared(trans))
+		{
+			print_description(trans);
+			switches = ask();
+		}
 	}
 	else
 	{
@@ -456,7 +498,7 @@ bool TDR_reconnect_multiple(FB_API_HANDLE handle, TraNumber id, const TEXT* name
 	}
 
     bool error = false;
-	if (switches != ULONG(~0))
+	if (switches != NO_RESPONSE)
 	{
 		// now do the required operation with all the subtransactions
 
@@ -477,11 +519,26 @@ bool TDR_reconnect_multiple(FB_API_HANDLE handle, TraNumber id, const TEXT* name
 		error = true;
 	}
 
-	// shutdown all the databases for cleanliness' sake
-
-	TDR_shutdown_databases(trans);
-
 	return error;
+}
+
+
+
+//____________________________________________________________
+//
+//		Check if all the subtransactions of a
+//		multidatabase transaction are in limbo.
+//
+
+static bool all_prepared(const tdr* trans)
+{
+	for (const tdr* ptr = trans; ptr; ptr = ptr->tdr_next)
+	{
+		if (ptr->tdr_state != TRA_limbo)
+			return false;
+	}
+
+	return true;
 }
 
 
@@ -638,7 +695,7 @@ static SINT64 ask()
 	AliceGlobals* tdgbl = AliceGlobals::getSpecific();
 
 	if (tdgbl->uSvc->isService())
-		return ~SINT64(0);
+		return NO_RESPONSE;
 
 	char response[32];
 	SINT64 switches = 0;
@@ -653,7 +710,7 @@ static SINT64 ask()
 		while ((c = getchar()) != '\n' && !feof(stdin) && !ferror(stdin) && p < end)
 			*p++ = c;
 		if (p == response)
-			return ~SINT64(0);
+			return NO_RESPONSE;
 		*p = 0;
 		ALICE_upper_case(response, response, sizeof(response));
 		if (!strcmp(response, "N") || !strcmp(response, "C") || !strcmp(response, "R"))
@@ -684,6 +741,8 @@ static void reattach_database(tdr* trans)
 	// sizeof(buffer) - 1 => leave space for the terminator.
 	const char* const end = buffer + sizeof(buffer) - 1;
 	AliceGlobals* tdgbl = AliceGlobals::getSpecific();
+
+	fb_utils::init_status(status_vector);
 
 	if (trans->tdr_fullpath.hasData())
 	{
@@ -723,13 +782,26 @@ static void reattach_database(tdr* trans)
 	// we have failed to reattach; notify the user
 	// and let them try to succeed where we have failed
 
-	ALICE_print(86, SafeArg() << trans->tdr_id);
-	// msg 86: Could not reattach to database for transaction %ld.
-	ALICE_print(87, SafeArg() << (trans->tdr_fullpath.hasData() ? trans->tdr_fullpath.c_str() : "unknown"));
-	// msg 87: Original path: %s
+	const char* const originalPath = trans->tdr_fullpath.hasData() ? trans->tdr_fullpath.c_str() : "unknown";
 
 	if (tdgbl->uSvc->isService())
+	{
+		// ALICE_print() would let the client read the status before it's complete
+
+		tdgbl->uSvc->getStatusAccessor().setServiceStatus(FB_IMPL_MSG_FACILITY_GFIX, 86,
+			SafeArg() << trans->tdr_id);
+		tdgbl->uSvc->getStatusAccessor().setServiceStatus(FB_IMPL_MSG_FACILITY_GFIX, 87,
+			SafeArg() << originalPath);
+		ALICE_print_status(true, status_vector);
+
 		ALICE_exit(FINI_ERROR, tdgbl);
+	}
+
+	ALICE_print(86, SafeArg() << trans->tdr_id);
+	// msg 86: Could not reattach to database for transaction %ld.
+	ALICE_print(87, SafeArg() << originalPath);
+	// msg 87: Original path: %s
+	ALICE_print_status(false, status_vector);
 
 	for (;;)
 	{
@@ -750,6 +822,7 @@ static void reattach_database(tdr* trans)
 			return;
 		}
 		ALICE_print(89);	// msg 89: Attach unsuccessful.
+		ALICE_print_status(false, status_vector);
 	}
 }
 
@@ -807,7 +880,7 @@ static bool reconnect(FB_API_HANDLE handle, TraNumber number, const TEXT* name, 
 		ALICE_print(91, SafeArg() << number);
 		// msg 91: Transaction %ld:
 		switches = ask();
-		if (switches == ~SINT64(0))
+		if (switches == NO_RESPONSE)
 		{
 			ALICE_print(84);
 			// msg 84: unexpected end of input

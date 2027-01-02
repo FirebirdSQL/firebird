@@ -41,6 +41,7 @@
 #include "ibase.h"
 #include "../jrd/ods.h"
 #include "../jrd/btn.h"
+#include "../jrd/pag.h"
 #include "../jrd/license.h"
 #include "../common/msg_encode.h"
 #include "../common/gdsassert.h"
@@ -100,6 +101,7 @@ struct dba_idx
 {
 	dba_idx* idx_next;
 	SSHORT idx_id;
+	ULONG idx_pagespace_id;
 	ULONG idx_root;
 	SSHORT idx_depth;
 	ULONG idx_leaf_buckets;
@@ -151,6 +153,7 @@ struct dba_rel
 	dba_rel* rel_next;
 	dba_idx* rel_indexes;
 	dba_fmt* rel_formats;
+	ULONG rel_pagespace_id;
 	ULONG rel_index_root;
 	ULONG rel_pointer_page;
 	ULONG rel_slots;
@@ -202,6 +205,7 @@ static ULONG analyze_fragments(dba_rel*, const rhdf*);
 static ULONG analyze_versions(dba_rel*, const rhdf*);
 static void analyze_index(const dba_rel*, dba_idx*);
 static ULONG lastUsedPage(ULONG);
+static bool getAllocatedPages(ULONG, ULONG, ULONG&);
 
 #if (defined WIN_NT)
 [[noreturn]] static void db_error(SLONG);
@@ -211,13 +215,9 @@ static ULONG lastUsedPage(ULONG);
 
 static USHORT get_format_length(ISC_STATUS*, isc_db_handle, isc_tr_handle, ISC_QUAD&);
 
-static dba_fil* db_open(const char*, USHORT);
-static const pag* db_read(ULONG page_number, bool ok_enc = false);
-#ifdef WIN_NT
-static void db_close(void* file_desc);
-#else
-static void db_close(int);
-#endif
+static void db_open(ULONG pageSpaceId, const MetaString& name, const PathName& fileName);
+static const pag* db_read(const PageNumber& page_number, bool ok_enc = false);
+static void db_close(dba_fil* file);
 [[noreturn]] static void dba_error(USHORT, const SafeArg& arg = SafeArg());
 static void dba_print(bool, USHORT, const SafeArg& arg = SafeArg());
 static void print_distribution(const SCHAR*, const ULONG*);
@@ -233,10 +233,49 @@ static void print_help();
 
 #include "../utilities/gstat/dba_proto.h"
 
+namespace
+{
+
+	// Check the length of a name specified for the -t, -sch or -ts switch.
+	// Names longer than the metadata can store are reported truncated.
+
+	void checkNameLength(const char* name, USHORT msg)
+	{
+		if (strlen(name) <= MAX_SQL_IDENTIFIER_LEN)
+			return;
+
+		char shortName[MAX_SQL_IDENTIFIER_LEN + 5];
+		fb_utils::copy_terminate(shortName, name, MAX_SQL_IDENTIFIER_SIZE);
+		memcpy(shortName + MAX_SQL_IDENTIFIER_LEN, "...\0", 4);
+		dba_error(msg, SafeArg() << shortName);
+	}
+
+} // namespace
+
+
 struct dba_mem
 {
 	char* memory;
 	dba_mem* mem_next;
+};
+
+struct Tablespace
+{
+	ULONG id = INVALID_PAGE_SPACE;
+	MetaString name;
+	dba_fil* file = nullptr;
+	SINT64 file_size = 0;		// Size of the tablespace file in bytes
+
+	// Used for SortedArray::find
+	static ULONG generate(const Tablespace* tablespace) { return tablespace->id; }
+};
+
+// Tablespace explicitly specified by the user with the -ts switch
+
+struct SpecifiedTablespace
+{
+	ULONG id = INVALID_PAGE_SPACE;
+	MetaString name;
 };
 
 // threading declarations for thread data
@@ -245,19 +284,22 @@ class tdba final : public ThreadData
 {
 public:
 	explicit tdba(Firebird::UtilSvc* us)
-		: ThreadData(tddDBA), uSvc(us)
+		: ThreadData(tddDBA), uSvc(us), tablespaces(us->getPool()),
+		  specifiedTablespaces(us->getPool())
 	{
 		dba_status = dba_status_vector;
 	}
 
 	Firebird::UtilSvc* uSvc;
-	dba_fil* file = nullptr;
+	Firebird::Array<Tablespace> tablespaces;
+	Firebird::Array<SpecifiedTablespace> specifiedTablespaces;
+	bool sw_tablespace = false;	// the -ts switch is in effect
 	dba_rel* relations = nullptr;
 	dba_schema* schemas = nullptr;
 	USHORT page_size = 0;
 	USHORT dp_per_pp = 0;
 	USHORT max_records = 0;
-	ULONG page_number = 0;
+	PageNumber page_number;		// Page cached in global_buffer, if any
 	pag* buffer1 = nullptr;
 	pag* buffer2 = nullptr;
 	pag* global_buffer = nullptr;
@@ -270,16 +312,228 @@ public:
 	{
 		return (tdba*) ThreadData::getSpecific();
 	}
+
 	static inline void putSpecific(tdba* &tddba, tdba* thd_context)
 	{
 		tddba = thd_context;
 		tddba->ThreadData::putSpecific();
 	}
+
 	static inline void restoreSpecific()
 	{
 		ThreadData::restoreSpecific();
 	}
+
+	// Tablespace support: handling of the -ts switch, id lookup, filtering of
+	// the objects it selects and the "Tablespaces:" report
+
+	void specifyTablespace(const char* name);
+	ULONG findTablespaceId(const char* name) const;
+	bool checkTablespaceFilter(ULONG pageSpaceId) const;
+	void printRelationHeader(const dba_rel* relation) const;
+	void printTablespacesInfo() const;
+
+private:
+	bool printTablespaceTables(ULONG tablespaceId) const;
+	bool printTablespaceIndices(ULONG tablespaceId) const;
+	void printTablespaceInfo(const Tablespace& tablespace) const;
 };
+
+
+// Remember a tablespace specified with the -ts switch. Its id is resolved later,
+// when RDB$TABLESPACES is read.
+
+void tdba::specifyTablespace(const char* name)
+{
+	checkNameLength(name, 71);
+	// msg 71: option -ts got a too long tablespace name @1
+
+	const MetaString tsName(name);
+
+	for (const auto& tablespace : specifiedTablespaces)
+	{
+		if (tablespace.name == tsName)
+			return; // the same tablespace may be specified more than once
+	}
+
+	specifiedTablespaces.add({INVALID_PAGE_SPACE, tsName});
+}
+
+
+// Find the id of a tablespace by its name. Objects that have no tablespace
+// assigned are always located in the primary tablespace.
+
+ULONG tdba::findTablespaceId(const char* name) const
+{
+	if (!name)
+		return DB_PAGE_SPACE;
+
+	for (const auto& tablespace : tablespaces)
+	{
+		if (tablespace.name == name)
+			return tablespace.id;
+	}
+
+	// The metadata refers to a tablespace that doesn't exist. Better report the
+	// object as located in an unknown tablespace than attribute it to a real one.
+
+	fb_assert(false);
+	return INVALID_PAGE_SPACE;
+}
+
+
+// Check if the objects located in the given tablespace should be analyzed and
+// printed when the -ts switch is in effect. When no tablespace names are given,
+// everything but the primary tablespace is included.
+
+bool tdba::checkTablespaceFilter(ULONG pageSpaceId) const
+{
+	if (!sw_tablespace)
+		return true;
+
+	if (specifiedTablespaces.isEmpty())
+		return (pageSpaceId != DB_PAGE_SPACE);
+
+	for (const auto& tablespace : specifiedTablespaces)
+	{
+		if (tablespace.id == pageSpaceId)
+			return true;
+	}
+
+	return false;
+}
+
+
+// Print the header of a relation
+
+void tdba::printRelationHeader(const dba_rel* relation) const
+{
+	uSvc->printf(false, "%s (%d)\n",
+		QualifiedMetaString(relation->rel_name, relation->rel_schema).toQuotedString().c_str(),
+		relation->rel_id);
+}
+
+
+// Print the tables located in the given tablespace. Relations named with -t but
+// missing in the database are skipped, only the ones read from the metadata have
+// a tablespace assigned.
+
+bool tdba::printTablespaceTables(ULONG tablespaceId) const
+{
+	bool printed = false;
+
+	for (const dba_rel* relation = relations; relation; relation = relation->rel_next)
+	{
+		if (relation->rel_id == -1 || relation->rel_pagespace_id != tablespaceId)
+			continue;
+
+		if (!printed)
+		{
+			uSvc->printf(false, "    Tables:\n");
+			printed = true;
+		}
+
+		uSvc->printf(false, "\t%s\n",
+			QualifiedMetaString(relation->rel_name, relation->rel_schema)
+				.toQuotedString().c_str());
+	}
+
+	return printed;
+}
+
+
+// Print the indices located in the given tablespace
+
+bool tdba::printTablespaceIndices(ULONG tablespaceId) const
+{
+	bool printed = false;
+
+	for (const dba_rel* relation = relations; relation; relation = relation->rel_next)
+	{
+		for (const dba_idx* index = relation->rel_indexes; index; index = index->idx_next)
+		{
+			if (index->idx_pagespace_id != tablespaceId)
+				continue;
+
+			if (!printed)
+			{
+				uSvc->printf(false, "    Indices:\n");
+				printed = true;
+			}
+
+			uSvc->printf(false, "\t%s (%s)\n",
+				QualifiedMetaString(index->idx_name, relation->rel_schema)
+					.toQuotedString().c_str(),
+				QualifiedMetaString(relation->rel_name, relation->rel_schema)
+					.toQuotedString().c_str());
+		}
+	}
+
+	return printed;
+}
+
+
+// Print a tablespace along with the objects it contains
+
+void tdba::printTablespaceInfo(const Tablespace& tablespace) const
+{
+	uSvc->printf(false, "%s (%u)\n", tablespace.name.c_str(), tablespace.id);
+	uSvc->printf(false, "    Full path: %s\n", tablespace.file->fil_string);
+
+	// The total number of the pages is taken from the size of the file, the number
+	// of the allocated ones - from the page inventory pages of the tablespace. The
+	// allocated pages include the system pages and the pages of all the objects,
+	// not only the ones selected with the -t, -sch or -ts switches
+
+	const ULONG totalPages =
+		(tablespace.file_size > 0) ? (ULONG) (tablespace.file_size / page_size) : 0;
+
+	ULONG allocatedPages = 0;
+	if (getAllocatedPages(tablespace.id, page_size, allocatedPages))
+	{
+		uSvc->printf(false, "    Total pages: %u, allocated pages: %u\n",
+					 totalPages, allocatedPages);
+	}
+	else
+	{
+		uSvc->printf(false, "    Total pages: %u\n", totalPages);
+	}
+
+	// The tablespace of a table is known from its metadata, therefore the tables
+	// are reported even when their data pages are not analyzed
+
+	const bool printedTables = printTablespaceTables(tablespace.id);
+	const bool printedIndices = printTablespaceIndices(tablespace.id);
+
+	if (!printedTables && !printedIndices)
+		uSvc->printf(false, "    Tablespace is empty\n");
+
+	uSvc->printf(false, "\n");
+}
+
+
+// Print the tablespaces selected with the -ts switch or all of them
+
+void tdba::printTablespacesInfo() const
+{
+	// Keep the tablespaces sorted by their ids to make the output predictable
+	SortedArray<const Tablespace*, InlineStorage<const Tablespace*, 8>, ULONG, Tablespace>
+		selectedTablespaces(uSvc->getPool());
+
+	for (const auto& tablespace : tablespaces)
+	{
+		if (checkTablespaceFilter(tablespace.id))
+			selectedTablespaces.add(&tablespace);
+	}
+
+	if (!selectedTablespaces.hasData())
+		return;
+
+	uSvc->printf(false, "\nTablespaces:\n");
+
+	for (const auto& tablespace : selectedTablespaces)
+		printTablespaceInfo(*tablespace);
+}
 
 
 [[noreturn]] void inline dba_exit(int code, tdba* tddba)
@@ -315,6 +569,54 @@ namespace
 		}
 	}
 
+	void attachDatabase(ISC_STATUS* statusVector, const Firebird::PathName& connName,
+		isc_db_handle* dbHandle, Firebird::UtilSvc* uSvc, const TEXT* username,
+		const TEXT* password, const TEXT* role
+#ifdef TRUSTED_AUTH
+		, bool trustedAuth
+#endif
+		)
+	{
+		// Check to make sure that the user accessing the database is either
+		// SYSDBA or owner of the database.
+
+		Firebird::ClumpletWriter dpb(Firebird::ClumpletReader::dpbList, MAX_DPB_SIZE);
+		uSvc->fillDpb(dpb);
+		dpb.insertTag(isc_dpb_gstat_attach);
+		dpb.insertTag(isc_dpb_no_garbage_collect);
+
+		const unsigned char* authBlock;
+		unsigned int authBlockSize = uSvc->getAuthBlock(&authBlock);
+		if (authBlockSize)
+		{
+			dpb.insertBytes(isc_dpb_auth_block, authBlock, authBlockSize);
+		}
+		else
+		{
+			if (*username)
+				dpb.insertString(isc_dpb_user_name, username, fb_strlen(username));
+
+			if (*password)
+			{
+				dpb.insertString(uSvc->isService() ? isc_dpb_password_enc : isc_dpb_password,
+								password, fb_strlen(password));
+			}
+
+#ifdef TRUSTED_AUTH
+			if (trustedAuth)
+				dpb.insertTag(isc_dpb_trusted_auth);
+#endif
+		}
+
+		if (*role)
+			dpb.insertString(isc_dpb_sql_role_name, role, fb_strlen(role));
+
+		dpb.insertString(isc_dpb_search_path, SYSTEM_SCHEMA);
+
+		isc_attach_database(statusVector, 0, connName.c_str(), dbHandle, dpb.getBufferLength(),
+							reinterpret_cast<const char*>(dpb.getBuffer()));
+	}
+
 	void getDateTime(char* datetime, FB_SIZE_T sizeof_datetime) noexcept
 	{
 		time_t t;
@@ -327,6 +629,7 @@ namespace
 		error: missing thread-safe version of ctime()
 #endif
 	}
+
 } // namespace
 
 constexpr USHORT GSTAT_MSG_FAC = FB_IMPL_MSG_FACILITY_GSTAT;
@@ -429,6 +732,12 @@ int gstat(Firebird::UtilSvc* uSvc)
 	const Switches switches(dba_in_sw_table, FB_NELEM(dba_in_sw_table), false, true);
 	const char* name = NULL;
 
+	// The switch that took a word as a name while the database name wasn't given yet.
+	// Only -ts can be ambiguous here, because -t and -sch require an object name, so
+	// the word can't be a database name. The ambiguity becomes an error only if the
+	// database name is not found by the end of the command line.
+	const char* ambiguousSwitch = nullptr;
+
 	const TEXT* const* const end = argv + argc;
 	++argv;
 	while (argv < end)
@@ -528,14 +837,7 @@ int gstat(Firebird::UtilSvc* uSvc)
 			sw_relation = true;
 			while (argv < end && **argv != '-')
 			{
-				if (strlen(*argv) > MAX_SQL_IDENTIFIER_LEN)
-				{
-					char tbname[MAX_SQL_IDENTIFIER_LEN + 5];
-					fb_utils::copy_terminate(tbname, *argv, MAX_SQL_IDENTIFIER_SIZE);
-					memcpy(tbname + MAX_SQL_IDENTIFIER_LEN, "...\0", 4);
-					dba_error(42, SafeArg() << tbname);	// option -t got a too long table name @1
-					break;
-				}
+				checkNameLength(*argv, 42);	// option -t got a too long table name @1
 
 				dba_rel* relation = (dba_rel*) alloc(sizeof(struct dba_rel));
 				strcpy(relation->rel_name, *argv++);
@@ -548,7 +850,7 @@ int gstat(Firebird::UtilSvc* uSvc)
 				*next = relation;
 
 				// CVC: If the db name wasn't given yet, only one table name can be specified
-				// after -t to avoid ambiguity.
+				// after -t to avoid ambiguity
 				if (!name)
 					break;
 			}
@@ -558,14 +860,7 @@ int gstat(Firebird::UtilSvc* uSvc)
 			sw_schema = true;
 			while (argv < end && **argv != '-')
 			{
-				if (strlen(*argv) > MAX_SQL_IDENTIFIER_LEN)
-				{
-					char schname[MAX_SQL_IDENTIFIER_LEN + 5];
-					fb_utils::copy_terminate(schname, *argv, MAX_SQL_IDENTIFIER_SIZE);
-					memcpy(schname + MAX_SQL_IDENTIFIER_LEN, "...\0", 4);
-					dba_error(67, SafeArg() << schname);	// option -sch got a too long schema name @1
-					break;
-				}
+				checkNameLength(*argv, 67);	// option -sch got a too long schema name @1
 
 				dba_schema* schema = (dba_schema*) alloc(sizeof(struct dba_schema));
 				strcpy(schema->name, *argv++);
@@ -577,9 +872,25 @@ int gstat(Firebird::UtilSvc* uSvc)
 				*next = schema;
 
 				// If the db name wasn't given yet, only one schema name can be specified
-				// after -s to avoid ambiguity.
+				// after -sch to avoid ambiguity
 				if (!name)
 					break;
+			}
+			break;
+
+		case IN_SW_DBA_TABLESPACE:
+			tddba->sw_tablespace = true;
+			while (argv < end && **argv != '-')
+			{
+				tddba->specifyTablespace(*argv++);
+
+				// If the db name wasn't given yet, only one tablespace name can be specified
+				// after -ts to avoid ambiguity
+				if (!name)
+				{
+					ambiguousSwitch = str + 1;
+					break;
+				}
 			}
 			break;
 
@@ -604,14 +915,20 @@ int gstat(Firebird::UtilSvc* uSvc)
 
 	if (!name)
 	{
+		if (ambiguousSwitch)
+		{
+			// msg 72: found ambiguity between the object name and the database name
+			dba_error(72, SafeArg() << ambiguousSwitch);
+		}
+
 		dba_error(2);	// msg 2: please retry, giving a database name
 	}
 
 	if (sw_relation && !tddba->relations)
-		dba_error(41);	// option -t needs a table name.
+		dba_error(41);	// option -t needs a table name
 
 	if (sw_schema && !tddba->schemas)
-		dba_error(66);	// option -sch needs a schema name.
+		dba_error(66);	// option -sch needs a schema name
 
 	if (!sw_data && !sw_index)
 		sw_data = sw_index = true;
@@ -623,6 +940,22 @@ int gstat(Firebird::UtilSvc* uSvc)
 
 	Firebird::PathName fileName = name;
 	const Firebird::PathName connName = fileName;
+
+	if (uSvc->hasAuthBlock())
+	{
+		attachDatabase(status_vector, connName, &DB, uSvc, username, password, role
+#ifdef TRUSTED_AUTH
+			, trusted_auth
+#endif
+			);
+
+		if (status_vector[1])
+			dba_exit(FINI_ERROR, tddba);
+
+		if (sw_version)
+			isc_version(&DB, NULL, NULL);
+	}
+
 	Firebird::PathName tempStr;
 
 	if (!ISC_analyze_tcp(fileName, tempStr))
@@ -641,13 +974,13 @@ int gstat(Firebird::UtilSvc* uSvc)
 	expandDatabaseName(fileName, tempStr, NULL);
 	fileName = tempStr;
 
-	db_open(fileName.c_str(), fileName.length());
+	db_open(DB_PAGE_SPACE, PRIMARY_TABLESPACE_NAME, fileName);
 
 	alignas(DIRECT_IO_BLOCK_SIZE) SCHAR temp[MAX(RAW_HEADER_SIZE, DIRECT_IO_BLOCK_SIZE)];
 	tddba->page_size = MAX(RAW_HEADER_SIZE, DIRECT_IO_BLOCK_SIZE);
 	tddba->global_buffer = (pag*) temp;
-	tddba->page_number = -1;
-	const header_page* header = (const header_page*) db_read(HEADER_PAGE);
+	tddba->page_number.clear();
+	const header_page* header = (const header_page*) db_read(HEADER_PAGE_NUMBER);
 
 	if (!Ods::isSupported(header))
 	{
@@ -678,12 +1011,11 @@ int gstat(Firebird::UtilSvc* uSvc)
 		tddba->buffer2 = (pag*) (buff + tddba->page_size);
 		tddba->global_buffer = (pag*) (buff + tddba->page_size * 2);
 	}
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 
 	// Print header page
 
-	ULONG page = HEADER_PAGE;
-	header = (const header_page*) db_read(page);
+	header = (const header_page*) db_read(HEADER_PAGE_NUMBER);
 	PPG_print_header(header, sw_nocreation, uSvc);
 
 	if (sw_header)
@@ -724,9 +1056,9 @@ int gstat(Firebird::UtilSvc* uSvc)
 		Statist data, index, blob, generator, other;
 
 		const ULONG last = lastUsedPage(header->hdr_page_size);
-		for (page = 0; page <= last; ++page)
+		for (ULONG page = 0; page <= last; ++page)
 		{
-			const pag* p = db_read(page, true);
+			const pag* p = db_read(PageNumber(DB_PAGE_SPACE, page), true);
 			if (!p)
 			{
 				break;
@@ -763,48 +1095,20 @@ int gstat(Firebird::UtilSvc* uSvc)
 		dba_exit(FINI_OK, tddba);
 	}
 
-	// Check to make sure that the user accessing the database is either
-	// SYSDBA or owner of the database
-
-	Firebird::ClumpletWriter dpb(Firebird::ClumpletReader::dpbList, MAX_DPB_SIZE);
-	uSvc->fillDpb(dpb);
-	dpb.insertTag(isc_dpb_gstat_attach);
-	dpb.insertTag(isc_dpb_no_garbage_collect);
-
-	const unsigned char* authBlock;
-	const unsigned int authBlockSize = uSvc->getAuthBlock(&authBlock);
-	if (authBlockSize)
+	if (!uSvc->hasAuthBlock())
 	{
-		dpb.insertBytes(isc_dpb_auth_block, authBlock, authBlockSize);
-	}
-	else
-	{
-		if (*username)
-			dpb.insertString(isc_dpb_user_name, username, fb_strlen(username));
-
-		if (*password)
-		{
-			dpb.insertString(uSvc->isService() ? isc_dpb_password_enc : isc_dpb_password,
-							password, fb_strlen(password));
-		}
-
+		attachDatabase(status_vector, connName, &DB, uSvc, username, password, role
 #ifdef TRUSTED_AUTH
-		if (trusted_auth)
-			dpb.insertTag(isc_dpb_trusted_auth);
+			, trusted_auth
 #endif
+			);
+
+		if (status_vector[1])
+			dba_exit(FINI_ERROR, tddba);
+
+		if (sw_version)
+			isc_version(&DB, NULL, NULL);
 	}
-	if (*role)
-		dpb.insertString(isc_dpb_sql_role_name, role, fb_strlen(role));
-
-	dpb.insertString(isc_dpb_search_path, SYSTEM_SCHEMA);
-
-	isc_attach_database(status_vector, 0, connName.c_str(), &DB, dpb.getBufferLength(),
-						reinterpret_cast<const char*>(dpb.getBuffer()));
-	if (status_vector[1])
-		dba_exit(FINI_ERROR, tddba);
-
-	if (sw_version)
-		isc_version(&DB, NULL, NULL);
 
 	isc_tr_handle transact1 = 0;
 	START_TRANSACTION transact1 READ_ONLY;
@@ -816,6 +1120,39 @@ int gstat(Firebird::UtilSvc* uSvc)
 	isc_req_handle request2 = 0;
 	isc_req_handle request3 = 0;
 	isc_req_handle request4 = 0;
+	isc_req_handle request5 = 0;
+
+	// Open the tablespace files and resolve the tablespaces specified with -ts
+
+	FOR(TRANSACTION_HANDLE transact1 REQUEST_HANDLE request5)
+		TS IN RDB$TABLESPACES
+	{
+		const char* const tsName = fb_utils::exact_name(TS.RDB$TABLESPACE_NAME);
+		const char* const tsFileName = fb_utils::exact_name(TS.RDB$FILE_NAME);
+		db_open(TS.RDB$TABLESPACE_ID, tsName, tsFileName);
+
+		for (auto& tablespace : tddba->specifiedTablespaces)
+		{
+			if (tablespace.name == tsName)
+				tablespace.id = TS.RDB$TABLESPACE_ID;
+		}
+	}
+	END_FOR
+	ON_ERROR
+		dba_exit(FINI_ERROR, tddba);
+	END_ERROR
+
+	if (tddba->sw_tablespace)
+	{
+		for (const auto& tablespace : tddba->specifiedTablespaces)
+		{
+			if (tablespace.id == INVALID_PAGE_SPACE)
+			{
+				dba_error(70, SafeArg() << tablespace.name.c_str());
+				// msg 70: tablespace @1 not found
+			}
+		}
+	}
 
 	FOR(TRANSACTION_HANDLE transact1 REQUEST_HANDLE request1)
 		X IN RDB$RELATIONS
@@ -891,17 +1228,20 @@ int gstat(Firebird::UtilSvc* uSvc)
 			Y IN RDB$PAGES WITH Y.RDB$RELATION_ID EQ relation->rel_id AND
 				Y.RDB$PAGE_SEQUENCE EQ 0
 		{
-			if (Y.RDB$PAGE_TYPE == pag_pointer) {
+			if (Y.RDB$PAGE_TYPE == pag_pointer)
 				relation->rel_pointer_page = Y.RDB$PAGE_NUMBER;
-			}
-			if (Y.RDB$PAGE_TYPE == pag_root) {
+
+			if (Y.RDB$PAGE_TYPE == pag_root)
 				relation->rel_index_root = Y.RDB$PAGE_NUMBER;
-			}
 		}
 		END_FOR
 		ON_ERROR
 			dba_exit(FINI_ERROR, tddba);
 		END_ERROR
+
+		const char* const relationTsName = X.RDB$TABLESPACE_NAME.NULL ?
+			nullptr : fb_utils::exact_name(X.RDB$TABLESPACE_NAME);
+		relation->rel_pagespace_id = tddba->findTablespaceId(relationTsName);
 
 		if (sw_index)
 		{
@@ -913,12 +1253,21 @@ int gstat(Firebird::UtilSvc* uSvc)
 			{
 				if (Y.RDB$INDEX_INACTIVE)
 					  continue;
+
+				const char* const indexTsName = Y.RDB$TABLESPACE_NAME.NULL ?
+					nullptr : fb_utils::exact_name(Y.RDB$TABLESPACE_NAME);
+				const ULONG indexPagespaceId = tddba->findTablespaceId(indexTsName);
+
+				if (!tddba->checkTablespaceFilter(indexPagespaceId))
+					continue;
+
 				dba_idx* index = (dba_idx*) alloc(sizeof(struct dba_idx));
 				index->idx_next = relation->rel_indexes;
 				relation->rel_indexes = index;
 				strcpy(index->idx_name, Y.RDB$INDEX_NAME);
 				fb_utils::exact_name(index->idx_name);
 				index->idx_id = Y.RDB$INDEX_ID - 1;
+				index->idx_pagespace_id = indexPagespaceId;
 			}
 			END_FOR
 			ON_ERROR
@@ -955,18 +1304,32 @@ int gstat(Firebird::UtilSvc* uSvc)
 		dba_exit(FINI_ERROR, tddba);
 	END_ERROR
 
-	if (request1) {
+	auto getTablespaceName = [&tddba](ULONG id) -> const char*
+	{
+		for (const auto& tablespace : tddba->tablespaces)
+		{
+			if (tablespace.id == id)
+				return tablespace.name.c_str();
+		}
+
+		fb_assert(false);
+		return "<unknown>";
+	};
+
+	if (request1)
 		isc_release_request(status_vector, &request1);
-	}
-	if (request2) {
+
+	if (request2)
 		isc_release_request(status_vector, &request2);
-	}
-	if (request3) {
+
+	if (request3)
 		isc_release_request(status_vector, &request3);
-	}
-	if (request4) {
+
+	if (request4)
 		isc_release_request(status_vector, &request4);
-	}
+
+	if (request5)
+		isc_release_request(status_vector, &request5);
 
 	COMMIT transact1;
 	ON_ERROR
@@ -1002,6 +1365,8 @@ int gstat(Firebird::UtilSvc* uSvc)
 		}
 	}
 
+	tddba->printTablespacesInfo();
+
 	dba_print(false, 10);
 	// msg 10: \nAnalyzing database pages ...\n
 
@@ -1016,9 +1381,9 @@ int gstat(Firebird::UtilSvc* uSvc)
 			continue;
 		}
 
-		if (sw_data) {
+		if (sw_data && tddba->checkTablespaceFilter(relation->rel_pagespace_id))
 			analyze_data(relation, sw_record);
-		}
+
 		for (dba_idx* index = relation->rel_indexes; index; index = index->idx_next)
 		{
 			checkForShutdown(tddba);
@@ -1030,16 +1395,15 @@ int gstat(Firebird::UtilSvc* uSvc)
 
 	for (const dba_rel* relation = tddba->relations; relation; relation = relation->rel_next)
 	{
-		if (relation->rel_id == -1) {
+		if (relation->rel_id == -1)
 			continue;
-		}
 
-		uSvc->printf(false, "%s (%d)\n",
-			QualifiedMetaString(relation->rel_name, relation->rel_schema).toQuotedString().c_str(),
-			relation->rel_id);
-
-		if (sw_data)
+		if (sw_data && tddba->checkTablespaceFilter(relation->rel_pagespace_id))
 		{
+			tddba->printRelationHeader(relation);
+
+			uSvc->printf(false, "    Tablespace: %s\n", getTablespaceName(relation->rel_pagespace_id));
+
 			dba_print(false, 11, SafeArg() << relation->rel_pointer_page << relation->rel_index_root);
 			// msg 11: "    Primary pointer page: %ld, Index root page: %ld"
 
@@ -1139,8 +1503,20 @@ int gstat(Firebird::UtilSvc* uSvc)
 
 			dba_print(false, 13);	// msg 13: "    Fill distribution:"
 			print_distribution("\t", relation->rel_fill_distribution);
+			uSvc->printf(false, "\n");
 		}
-		uSvc->printf(false, "\n");
+		else if (!tddba->sw_tablespace)
+		{
+			// Without -ts the table name is printed even when its data is not analyzed
+			tddba->printRelationHeader(relation);
+			uSvc->printf(false, "\n");
+		}
+		else if (relation->rel_indexes)
+		{
+			// With -ts a table is reported even when only its indexes, already filtered
+			// when they were collected, are located in the selected tablespaces
+			tddba->printRelationHeader(relation);
+		}
 
 		for (const dba_idx* index = relation->rel_indexes; index; index = index->idx_next)
 		{
@@ -1148,6 +1524,7 @@ int gstat(Firebird::UtilSvc* uSvc)
 				QualifiedMetaString(index->idx_name, relation->rel_schema).toQuotedString().c_str() <<
 				index->idx_id);
 			// msg 14: "    Index %s (%d)"
+			uSvc->printf(false, "\tTablespace: %s\n", getTablespaceName(index->idx_pagespace_id));
 
 			uSvc->printf(false, "\tRoot page: %d, depth: %d, leaf buckets: %ld, nodes: %" UQUADFORMAT "\n",
 						 index->idx_root, index->idx_depth, index->idx_leaf_buckets, index->idx_nodes);
@@ -1227,16 +1604,19 @@ int gstat(Firebird::UtilSvc* uSvc)
 	}
 
 	uSvc->started();
+	// close file
+	while (tddba->tablespaces.hasData())
+	{
+		const auto tablespace = tddba->tablespaces.pop();
+		db_close(tablespace.file);
+	}
+
 	dba_mem* alloced = tddba->head_of_mem_list;
 	while (alloced != 0)
 	{
 		delete[] alloced->memory;
 		alloced = alloced->mem_next;
 	}
-
-	// close file
-	if (tddba->file)
-		db_close(tddba->file->fil_desc);
 
 	// free linked lists
 	while (tddba->head_of_mem_list != 0)
@@ -1252,8 +1632,8 @@ int gstat(Firebird::UtilSvc* uSvc)
 	if ((exit_code != FINI_OK) && uSvc->isService() && tddba->dba_status[1])
 	{
 		Firebird::UtilSvc::StatusAccessor sa = uSvc->getStatusAccessor();
-		sa.init();
-		sa.setServiceStatus(tddba->dba_status);
+		if (!(sa->getState() & IStatus::STATE_ERRORS))
+			sa.setServiceStatus(tddba->dba_status);
 	}
 
 	return exit_code;
@@ -1270,8 +1650,11 @@ static ULONG lastUsedPage(ULONG pageSize)
 
 	while (true)
 	{
-		const pag* page = db_read(pipLast, true);
-		if (page->pag_type != pag_pages)
+		const pag* page = db_read(PageNumber(DB_PAGE_SPACE, pipLast), true);
+
+		// The last argument of db_read() allows it to return NULL instead of
+		// reporting an error when the page is beyond the end of the file
+		if (!page || page->pag_type != pag_pages)
 		{
 			dba_print(true, 61, SafeArg() << pipLast);
 			// msg 61: "    Expected page inventory page @1"
@@ -1310,6 +1693,63 @@ static ULONG lastUsedPage(ULONG pageSize)
 	}
 
 	return last_bit + (pipLast == pipFirst ? 0 : pipLast);
+}
+
+
+// Get the number of the pages allocated in the given page space, walking its PIP chain
+
+static bool getAllocatedPages(ULONG pageSpaceId, ULONG pageSize, ULONG& allocatedPages)
+{
+	const ULONG pagesPerPIP = Ods::pagesPerPIP(pageSize);
+	const ULONG bytesBitPIP = Ods::bytesBitPIP(pageSize);
+
+	allocatedPages = 0;
+	ULONG pipNumber = FIRST_PIP_PAGE;
+
+	while (true)
+	{
+		const pag* const page = db_read(PageNumber(pageSpaceId, pipNumber), true);
+
+		// The inventory of an encrypted database can't be read, only the total
+		// number of the pages is reported in this case
+		if (page && (page->pag_flags & Ods::crypted_page))
+			return false;
+
+		if (!page || page->pag_type != pag_pages)
+		{
+			dba_print(true, 61, SafeArg() << pipNumber);
+			// msg 61: "    Expected page inventory page @1"
+			return false;
+		}
+
+		const page_inv_page* const pip = (const page_inv_page*) page;
+
+		// A cleared bit of the inventory means an allocated page, a set one means
+		// a free page. The pages beyond the high-water mark of the inventory have
+		// never been allocated, therefore their bits are not checked.
+
+		const ULONG usedPages = MIN(pip->pip_used, pagesPerPIP);
+
+		for (ULONG bit = 0; bit < usedPages; bit++)
+		{
+			if (!(pip->pip_bits[bit / 8] & (1 << (bit % 8))))
+				allocatedPages++;
+		}
+
+		// The next inventory page is the last page of the range of the current one,
+		// hence the chain ends when that page is free or when the range of the current
+		// inventory page is not fully allocated
+
+		if (pip->pip_used != pagesPerPIP || (pip->pip_bits[bytesBitPIP - 1] & 0x80))
+			break;
+
+		if (pipNumber == FIRST_PIP_PAGE)
+			pipNumber = pagesPerPIP - 1;
+		else
+			pipNumber += pagesPerPIP;
+	}
+
+	return true;
 }
 
 
@@ -1375,15 +1815,18 @@ static void analyze_data( dba_rel* relation, bool sw_record)
 
 	for (ULONG next_pp = relation->rel_pointer_page; next_pp; next_pp = ptr_page->ppg_next)
 	{
+		PageNumber pageNum(relation->rel_pagespace_id, next_pp);
+
 		++relation->rel_pointer_pages;
-		memcpy(ptr_page, (const SCHAR*) db_read(next_pp), tddba->page_size);
+		memcpy(ptr_page, (const SCHAR*) db_read(pageNum), tddba->page_size);
 		const ULONG* ptr = ptr_page->ppg_page;
 		for (const ULONG* const end = ptr + ptr_page->ppg_count; ptr < end; ptr++)
 		{
 			++relation->rel_slots;
 			if (*ptr)
 			{
-				if (!analyze_data_page(relation, (const data_page*) db_read(*ptr), sw_record))
+				pageNum = *ptr;
+				if (!analyze_data_page(relation, (const data_page*) db_read(pageNum), sw_record))
 				{
 					dba_print(false, 18, SafeArg() << *ptr);
 					// msg 18: "    Expected data on page %ld"
@@ -1462,6 +1905,10 @@ static bool analyze_data_page( dba_rel* relation, const data_page* page, bool sw
 						relation->rel_record_space -= RHDF_SIZE;
 						relation->rel_record_space += analyze_fragments(relation, header);
 					}
+					else if (header->rhdf_flags & rhd_long_tranum)
+					{
+						relation->rel_record_space -= RHDE_SIZE;
+					}
 					else
 					{
 						relation->rel_record_space -= RHD_SIZE;
@@ -1521,7 +1968,8 @@ static void analyze_blob(dba_rel* relation, const blh* blob, int length)
 
 			for (unsigned i = 0; i < slots; i++)
 			{
-				const auto bpage = (const blob_page*) db_read(pages[i]);
+				const PageNumber pageNum(relation->rel_pagespace_id, pages[i]);
+				const auto bpage = (const blob_page*) db_read(pageNum);
 				blobPages += bpage->blp_length / sizeof(ULONG);
 			}
 		}
@@ -1551,7 +1999,8 @@ static ULONG analyze_fragments(dba_rel* relation, const rhdf* header)
 	{
 		const ULONG f_page = header->rhdf_f_page;
 		const USHORT f_line = header->rhdf_f_line;
-		const data_page* page = (const data_page*) db_read(f_page);
+		const PageNumber pageNum(relation->rel_pagespace_id, f_page);
+		const data_page* page = (const data_page*) db_read(pageNum);
 		if (page->dpg_header.pag_type != pag_data || page->dpg_relation != relation->rel_id ||
 			page->dpg_count <= f_line)
 		{
@@ -1566,8 +2015,14 @@ static ULONG analyze_fragments(dba_rel* relation, const rhdf* header)
 		if (!index->dpg_offset)
 			break;
 		space += index->dpg_length;
-		space -= RHDF_SIZE;
+
 		header = (const rhdf*) ((SCHAR *) page + index->dpg_offset);
+		if (header->rhdf_flags & rhd_incomplete)
+			space -= RHDF_SIZE;
+		else if (header->rhdf_flags & rhd_long_tranum)
+			space -= RHDE_SIZE;
+		else
+			space -= RHD_SIZE;
 
 		fragments++;
 	}
@@ -1595,19 +2050,23 @@ static void analyze_index( const dba_rel* relation, dba_idx* index)
  **************************************/
 	const tdba* tddba = tdba::getSpecific();
 
-	const index_root_page* index_root = (const index_root_page*) db_read(relation->rel_index_root);
+	PageNumber pageNum(relation->rel_pagespace_id, relation->rel_index_root);
+	const index_root_page* index_root = (const index_root_page*) db_read(pageNum);
 
 	if (index_root->irt_count <= index->idx_id)
 		return;
 
-	ULONG page = index_root->irt_rpt[index->idx_id].getRoot();
-	if (!page)
+	const auto rootPageNumber = index_root->irt_rpt[index->idx_id].getRootPage();
+	if (!rootPageNumber)
 		return;
+
+	pageNum = rootPageNumber.value();
 
 	// CVC: The two const_cast's for bucket can go away if BTreeNode's functions
 	// are overloaded for constness. They don't modify bucket and pointer's contents.
-	const btree_page* bucket = (const btree_page*) db_read(page);
-	index->idx_root = page;
+	const btree_page* bucket = (const btree_page*) db_read(pageNum);
+	index->idx_pagespace_id = pageNum.getPageSpaceID();
+	index->idx_root = pageNum.getPageNum();
 	index->idx_depth = bucket->btr_level + 1;
 
 	UCHAR* pointer;
@@ -1616,7 +2075,8 @@ static void analyze_index( const dba_rel* relation, dba_idx* index)
 	{
 		pointer = const_cast<UCHAR*>(bucket->btr_nodes) + bucket->btr_jump_size;
 		node.readNode(pointer, false);
-		bucket = (const btree_page*) db_read(node.pageNumber);
+		pageNum = node.pageNumber;
+		bucket = (const btree_page*) db_read(pageNum);
 	}
 
 	bool firstLeafNode = true;
@@ -1638,9 +2098,8 @@ static void analyze_index( const dba_rel* relation, dba_idx* index)
 		{
 			pointer = node.readNode(pointer, true);
 
-			if (node.isEndBucket || node.isEndLevel) {
+			if (node.isEndBucket || node.isEndLevel)
 				break;
-			}
 
 			++index->idx_nodes;
 			index->idx_total_length += pointer - node.nodePointer;
@@ -1689,39 +2148,37 @@ static void analyze_index( const dba_rel* relation, dba_idx* index)
 			}
 			else
 			{
-				if (duplicates > index->idx_max_duplicates) {
+				if (duplicates > index->idx_max_duplicates)
 					index->idx_max_duplicates = duplicates;
-				}
+
 				duplicates = 0;
 			}
 
 			key_length = l;
-			if (node.length) {
+			if (node.length)
 				memcpy(key + node.prefix, node.data, node.length);
-			}
 		}
 
-		if (duplicates > index->idx_max_duplicates) {
+		if (duplicates > index->idx_max_duplicates)
 			index->idx_max_duplicates = duplicates;
-		}
 
 		const USHORT header = (USHORT)(firstNode - (UCHAR*) bucket);
 		const USHORT space = bucket->btr_length - header;
 		USHORT n = (space * BUCKETS) / (tddba->page_size - header);
-		if (n == BUCKETS) {
+		if (n == BUCKETS)
 			--n;
-		}
+
 		++index->idx_fill_distribution[n];
 
-		if (node.isEndLevel) {
+		if (node.isEndLevel)
 			break;
-		}
-		number = page;
-		page = bucket->btr_sibling;
-		bucket = (const btree_page*) db_read(page);
+
+		number = pageNum.getPageNum();
+		pageNum = bucket->btr_sibling;
+		bucket = (const btree_page*) db_read(pageNum);
 		if (bucket->btr_header.pag_type != pag_index)
 		{
-			dba_print(false, 19, SafeArg() << page << number);
+			dba_print(false, 19, SafeArg() << pageNum.getPageNum() << number);
 			// mag 19: "    Expected b-tree bucket on page %ld from %ld"
 			break;
 		}
@@ -1748,7 +2205,8 @@ static ULONG analyze_versions( dba_rel* relation, const rhdf* header)
 
 	while (b_page)
 	{
-		const data_page* page = (const data_page*) db_read(b_page);
+		const PageNumber pageNum(relation->rel_pagespace_id, b_page);
+		const data_page* page = (const data_page*) db_read(pageNum);
 		if (page->dpg_header.pag_type != pag_data || page->dpg_relation != relation->rel_id ||
 			page->dpg_count <= b_line)
 		{
@@ -1768,6 +2226,8 @@ static ULONG analyze_versions( dba_rel* relation, const rhdf* header)
 			space -= RHDF_SIZE;
 			space += analyze_fragments(relation, header);
 		}
+		else if (header->rhdf_flags & rhd_long_tranum)
+			space -= RHDE_SIZE;
 		else
 			space -= RHD_SIZE;
 	}
@@ -1817,7 +2277,7 @@ static USHORT get_format_length(ISC_STATUS* status_vector, isc_db_handle databas
 
 
 #ifdef WIN_NT
-static void db_close(void* file_desc)
+static void db_close(dba_fil* file)
 {
 /**************************************
  *
@@ -1829,7 +2289,7 @@ static void db_close(void* file_desc)
  *    Close an open file
  *
  **************************************/
-	CloseHandle(file_desc);
+	CloseHandle(file->fil_desc);
 }
 
 [[noreturn]] static void db_error( SLONG status)
@@ -1846,7 +2306,7 @@ static void db_close(void* file_desc)
 	TEXT s[128];
 
 	tdba* tddba = tdba::getSpecific();
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 
 	if (!FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_MAX_WIDTH_MASK,
 						NULL,
@@ -1874,10 +2334,7 @@ static void db_close(void* file_desc)
 }
 
 
-// CVC: This function was using cast to char* for the first param always
-// and the callers had to cast their char*'s to UCHAR*, too. Since the
-// real parameter is char* and always the usage is char*, I changed signature.
-static dba_fil* db_open(const char* file_name, USHORT file_length)
+static void db_open(ULONG pageSpaceId, const MetaString& name, const PathName& fileName)
 {
 /**************************************
  *
@@ -1891,12 +2348,22 @@ static dba_fil* db_open(const char* file_name, USHORT file_length)
  **************************************/
 	tdba* tddba = tdba::getSpecific();
 
+	for (const auto& tablespace : tddba->tablespaces)
+	{
+		if (tablespace.id == pageSpaceId)
+		{
+			fb_assert(tablespace.file);
+			return;
+		}
+	}
+
+	const auto file_length = fileName.length();
 	const auto file = (dba_fil*) alloc(sizeof(dba_fil) + file_length + 1);
 
-	strcpy(file->fil_string, file_name);
+	strcpy(file->fil_string, fileName.c_str());
 	file->fil_length = file_length;
 
-	file->fil_desc = CreateFile(file_name,
+	file->fil_desc = CreateFile(fileName.c_str(),
 								GENERIC_READ,
 								FILE_SHARE_READ | FILE_SHARE_WRITE,
 								NULL,
@@ -1906,17 +2373,20 @@ static dba_fil* db_open(const char* file_name, USHORT file_length)
 
 	if (file->fil_desc == INVALID_HANDLE_VALUE)
 	{
-		tddba->uSvc->getStatusAccessor().setServiceStatus(GSTAT_MSG_FAC, 29, SafeArg() << file_name);
+		tddba->uSvc->getStatusAccessor().setServiceStatus(GSTAT_MSG_FAC, 29, SafeArg() << fileName.c_str());
 		// msg 29: Can't open database file %s
 		db_error(GetLastError());
 	}
 
-	tddba->file = file;
-	return file;
+	// Remember the size of the file to report the size of the tablespace
+	LARGE_INTEGER fileSize;
+	const SINT64 size = GetFileSizeEx(file->fil_desc, &fileSize) ? fileSize.QuadPart : 0;
+
+	tddba->tablespaces.add({pageSpaceId, name, file, size});
 }
 
 
-static const pag* db_read( ULONG page_number, bool ok_enc)
+static const pag* db_read(const PageNumber& page_number, bool ok_enc)
 {
 /**************************************
  *
@@ -1937,10 +2407,23 @@ static const pag* db_read( ULONG page_number, bool ok_enc)
 		return tddba->global_buffer;
 
 	tddba->page_number = page_number;
+	ULONG pageNum = page_number.getPageNum();
+	dba_fil* file = nullptr;
+
+	for (const auto& tablespace : tddba->tablespaces)
+	{
+		if (tablespace.id == page_number.getPageSpaceID())
+		{
+			file = tablespace.file;
+			break;
+		}
+	}
+
+	fb_assert(file);
 
 	LARGE_INTEGER liOffset;
-	liOffset.QuadPart = UInt32x32To64((DWORD) page_number, (DWORD) tddba->page_size);
-	if (SetFilePointer(tddba->file->fil_desc, (LONG) liOffset.LowPart, &liOffset.HighPart, FILE_BEGIN) ==
+	liOffset.QuadPart = UInt32x32To64((DWORD) pageNum, (DWORD) tddba->page_size);
+	if (SetFilePointer(file->fil_desc, (LONG) liOffset.LowPart, &liOffset.HighPart, FILE_BEGIN) ==
 		(DWORD) -1)
 	{
 		const int lastError = GetLastError();
@@ -1953,7 +2436,7 @@ static const pag* db_read( ULONG page_number, bool ok_enc)
 	}
 
 	SLONG actual_length;
-	if (!ReadFile(	tddba->file->fil_desc,
+	if (!ReadFile(	file->fil_desc,
 					tddba->global_buffer,
 					tddba->page_size,
 					reinterpret_cast<LPDWORD>(&actual_length),
@@ -1984,7 +2467,7 @@ static const pag* db_read( ULONG page_number, bool ok_enc)
 
 
 #ifndef WIN_NT
-static void db_close( int file_desc)
+static void db_close(dba_fil* file)
 {
 /**************************************
  *
@@ -1996,7 +2479,7 @@ static void db_close( int file_desc)
  *    Close an open file
  *
  **************************************/
-	close(file_desc);
+	close(file->fil_desc);
 }
 
 [[noreturn]] static void db_error( int status)
@@ -2011,7 +2494,7 @@ static void db_close( int file_desc)
  *
  **************************************/
 	tdba* tddba = tdba::getSpecific();
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 
 	// FIXME: The strerror() function returns the appropriate description
 	// string, or an unknown error message if the error code is unknown.
@@ -2024,10 +2507,7 @@ static void db_close( int file_desc)
 }
 
 
-// CVC: This function was using cast to char* for the first param always
-// and the callers had to cast their char*'s to UCHAR*, too. Since the
-// real parameter is char* and always the usage is char*, I changed signature.
-static dba_fil* db_open(const char* file_name, USHORT file_length)
+static void db_open(ULONG pageSpaceId, const MetaString& name, const PathName& fileName)
 {
 /**************************************
  *
@@ -2042,24 +2522,38 @@ static dba_fil* db_open(const char* file_name, USHORT file_length)
  **************************************/
 	tdba* tddba = tdba::getSpecific();
 
+	for (const auto& tablespace : tddba->tablespaces)
+	{
+		if (tablespace.id == pageSpaceId)
+		{
+			fb_assert(tablespace.file);
+			return;
+		}
+	}
+
+	const auto file_length = fileName.length();
 	const auto file = (dba_fil*) alloc(sizeof(dba_fil) + file_length + 1);
 
-	strcpy(file->fil_string, file_name);
+	strcpy(file->fil_string, fileName.c_str());
 	file->fil_length = file_length;
 
-	if ((file->fil_desc = os_utils::open(file_name, O_RDONLY)) == -1)
+	if ((file->fil_desc = os_utils::open(fileName.c_str(), O_RDONLY)) == -1)
 	{
-		tddba->uSvc->getStatusAccessor().setServiceStatus(GSTAT_MSG_FAC, 29, SafeArg() << file_name);
+		tddba->uSvc->getStatusAccessor().setServiceStatus(GSTAT_MSG_FAC, 29, SafeArg() << fileName.c_str());
 		// msg 29: Can't open database file %s
 		db_error(errno);
 	}
 
-	tddba->file = file;
-	return file;
+	// Remember the size of the file to report the size of the tablespace
+	SINT64 size = os_utils::lseek(file->fil_desc, 0, SEEK_END);
+	if (size < 0)
+		size = 0;
+
+	tddba->tablespaces.add({pageSpaceId, name, file, size});
 }
 
 
-static const pag* db_read( ULONG page_number, bool ok_enc)
+static const pag* db_read(const PageNumber& page_number, bool ok_enc)
 {
 /**************************************
  *
@@ -2077,9 +2571,22 @@ static const pag* db_read( ULONG page_number, bool ok_enc)
 		return tddba->global_buffer;
 
 	tddba->page_number = page_number;
+	ULONG pageNum = page_number.getPageNum();
+	dba_fil* file = nullptr;
 
-	const FB_UINT64 offset = ((FB_UINT64) page_number) * ((FB_UINT64) tddba->page_size);
-	if (os_utils::lseek (tddba->file->fil_desc, offset, 0) == -1)
+	for (const auto& tablespace : tddba->tablespaces)
+	{
+		if (tablespace.id == page_number.getPageSpaceID())
+		{
+			file = tablespace.file;
+			break;
+		}
+	}
+
+	fb_assert(file);
+
+	const FB_UINT64 offset = ((FB_UINT64) pageNum) * ((FB_UINT64) tddba->page_size);
+	if (os_utils::lseek(file->fil_desc, offset, 0) == -1)
 	{
 		tddba->uSvc->getStatusAccessor().setServiceStatus(GSTAT_MSG_FAC, 30, SafeArg());
 		// msg 30: Can't read a database page
@@ -2089,7 +2596,7 @@ static const pag* db_read( ULONG page_number, bool ok_enc)
 	USHORT length = tddba->page_size;
 	for (SCHAR* p = (SCHAR *) tddba->global_buffer; length > 0;)
 	{
-		const int l = read(tddba->file->fil_desc, p, length);
+		const int l = read(file->fil_desc, p, length);
 		if (l < 0)
 		{
 			tddba->uSvc->getStatusAccessor().setServiceStatus(GSTAT_MSG_FAC, 30, SafeArg());
@@ -2132,7 +2639,7 @@ static const pag* db_read( ULONG page_number, bool ok_enc)
  *
  **************************************/
 	tdba* tddba = tdba::getSpecific();
-	tddba->page_number = -1;
+	tddba->page_number.clear();
 
 	tddba->uSvc->getStatusAccessor().setServiceStatus(GSTAT_MSG_FAC, errcode, arg);
 	if (!tddba->uSvc->isService())
@@ -2196,4 +2703,5 @@ static void print_help()
 			dba_print(true, in_sw_tab->in_sw_msg);
 	}
 	dba_print(true, 43);	// option -t accepts...
+	dba_print(true, 69);	// option -ts accepts...
 }

@@ -29,6 +29,7 @@
 #include "../common/classes/array.h"
 #include "../common/classes/NestConst.h"
 #include "../common/classes/TriState.h"
+#include "../common/utils_proto.h"
 #include <functional>
 #include <initializer_list>
 #include <type_traits>
@@ -129,6 +130,8 @@ public:
 		if (!node)
 			return NULL;
 
+		fb_utils::checkThreadStackDepth();
+
 		return node->dsqlPass(dsqlScratch);
 	}
 
@@ -202,11 +205,17 @@ public:
 	static void deletePrivilegesByRelName(thread_db* tdbb, jrd_tra* transaction,
 		const QualifiedName& name, int type);
 
+	static inline bool applyTablespacesDdl(thread_db* tdbb)
+	{
+		return !(tdbb->tdbb_flags & TDBB_replicator) ||
+			tdbb->getDatabase()->replConfig()->applyTablespacesDdl;
+	}
+
 public:
 	// Check permission on DDL operation. Return true if everything is OK.
 	// Raise an exception for bad permission.
 	// If returns false permissions will be check in old style at vio level as well as while direct RDB$ tables modify.
-	virtual void checkPermission(thread_db* tdbb, jrd_tra* transaction) = 0;
+	virtual void checkPermission(thread_db* tdbb) = 0;
 
 	// Set the scratch's transaction when executing a node. Fact of accessing the scratch during
 	// execution is a hack.
@@ -217,7 +226,7 @@ public:
 			dsqlScratch->setTransaction(transaction);
 
 		if (!trusted)
-			checkPermission(tdbb, transaction);
+			checkPermission(tdbb);
 		execute(tdbb, dsqlScratch, transaction);
 	}
 
@@ -232,7 +241,23 @@ public:
 
 	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
 		DdlTriggerWhen when, int action, const QualifiedName& objectName,
+		const QualifiedName& oldNewObjectName, const Firebird::string* sqlText);
+
+	static void executeDdlTrigger(thread_db* tdbb, jrd_tra* transaction,
+		DdlTriggerWhen when, int action, const QualifiedName& objectName,
 		const QualifiedName& oldNewObjectName, const Firebird::string& sqlText);
+
+	// Update RDB$FIELDS received by reference.
+	static void updateRdbFields(const Jrd::TypeClause* type,
+		SSHORT& fieldType,
+		SSHORT& fieldLength,
+		SSHORT& fieldSubTypeNull, SSHORT& fieldSubType,
+		SSHORT& fieldScaleNull, SSHORT& fieldScale,
+		SSHORT& characterSetIdNull, SSHORT& characterSetId,
+		SSHORT& characterLengthNull, SSHORT& characterLength,
+		SSHORT& fieldPrecisionNull, SSHORT& fieldPrecision,
+		SSHORT& collationIdNull, SSHORT& collationId,
+		SSHORT& segmentLengthNull, SSHORT& segmentLength);
 
 protected:
 	typedef Firebird::Pair<Firebird::Left<MetaName, bid> > MetaNameBidPair;
@@ -347,6 +372,8 @@ public:
 	{
 		if (!*node)
 			return;
+
+		fb_utils::checkThreadStackDepth();
 
 		*node = (*node)->pass1(tdbb, csb);
 	}
@@ -485,6 +512,7 @@ public:
 		TYPE_CURRENT_ROLE,
 		TYPE_CURRENT_SCHEMA,
 		TYPE_CURRENT_USER,
+		TYPE_OUTER_CURSOR_FIELD,
 		TYPE_DERIVED_EXPR,
 		TYPE_DECODE,
 		TYPE_DEFAULT,
@@ -519,6 +547,7 @@ public:
 		TYPE_WINDOW_CLAUSE,
 		TYPE_WINDOW_CLAUSE_FRAME,
 		TYPE_WINDOW_CLAUSE_FRAME_EXTENT,
+		TYPE_PACKAGE_REFERENCE,
 
 		// Bool types
 		TYPE_BINARY_BOOL,
@@ -577,6 +606,8 @@ public:
 		if (!*node)
 			return;
 
+		fb_utils::checkThreadStackDepth();
+
 		*node = (*node)->pass2(tdbb, csb);
 	}
 
@@ -586,6 +617,8 @@ public:
 
 	virtual bool dsqlAggregateFinder(AggregateFinder& visitor)
 	{
+		fb_utils::checkThreadStackDepth();
+
 		bool ret = false;
 
 		NodeRefsHolder holder(visitor.getPool());
@@ -677,6 +710,9 @@ public:
 	}
 
 	// Check if expression returns deterministic result
+	// Determinate whether the node is volatile (or not) in the current execution context.
+	// For example, a DBKEY is deterministic (it cannot change for an already fetched row)
+	// but it's not constant (and thus cannot be used as an initializer expression).
 	virtual bool deterministic(thread_db* tdbb) const;
 
 	// Check if expression could return NULL or expression can turn NULL into a true/false.
@@ -688,8 +724,45 @@ public:
 	// Verify if this node is allowed in an unmapped boolean.
 	virtual bool unmappable(const MapNode* mapNode, StreamType shellStream) const;
 
+	// Check if expression returns constant result
+	// Check if expression returns a constant result (the one which does not change after recompilation)
+	//
+	// Current list of consent nodes
+	// -- Always:
+	// LiteralNode
+	// NullNode
+	//
+	// -- Only if all child nodes are marked as constant expression
+	// ArithmeticNode
+	// AtNode
+	// BoolAsValueNode
+	// CastNode
+	// CoalesceNode
+	// ConcatenateNode
+	// DecodeNode
+	// ExtractNode
+	// NegateNode
+	// ScalarNode
+	// StrCaseNode
+	// StrLenNode
+	// SubstringNode
+	// SubstringSimilarNode
+	// TrimNode
+	// ValueIfNode
+	// BoolExprNode
+	//
+	// Special:
+	// SysFuncCallNode - see SysFunction::functions
+	// PackageReferenceNode - when referencing a constant.
+	virtual bool constant() const
+	{
+		return false;
+	}
+
 	// Return all streams referenced by the expression.
 	virtual void collectStreams(SortedStreamList& streamList) const;
+
+	bool isChildrenConstant() const;
 
 	bool containsStream(StreamType stream, bool only = false) const
 	{
@@ -764,6 +837,11 @@ public:
 	Kind getKind() override
 	{
 		return KIND_BOOLEAN;
+	}
+
+	virtual bool constant() const override
+	{
+		return isChildrenConstant();
 	}
 
 	BoolExprNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override
@@ -948,6 +1026,8 @@ public:
 	static constexpr unsigned CAP_WANTS_AGG_CALLS		= 0x04;
 	// wants winPass call in a window
 	static constexpr unsigned CAP_WANTS_WIN_PASS_CALL	= 0x08;
+	// depends on the window frame boundaries, even when not respecting a user-defined frame
+	static constexpr unsigned CAP_USES_WINDOW_FRAME		= 0x10;
 
 protected:
 	struct AggInfo
@@ -1099,14 +1179,48 @@ public:
 
 	virtual void makeSortDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc);
 
+	virtual bool isVariadicArgs() const
+	{
+		return false;
+	}
+
 	virtual void aggInit(thread_db* tdbb, Request* request) const = 0;	// pure, but defined
 	virtual void aggFinish(thread_db* tdbb, Request* request) const;
 	virtual bool aggPass(thread_db* tdbb, Request* request) const;
+	void aggRemove(thread_db* tdbb, Request* request) const;
 	dsc* execute(thread_db* tdbb, Request* request) const override;
 
 	virtual unsigned getCapabilities() const = 0;
 	virtual void aggPass(thread_db* tdbb, Request* request, dsc* desc) const = 0;
 	virtual dsc* aggExecute(thread_db* tdbb, Request* request) const = 0;
+
+	// Inverse of aggPass, removing a value from the aggregation. Used for sliding window frames.
+	// The result must be the same as aggregating again without the removed values, except that
+	// partial results may raise arithmetic overflow errors that the aggregation of the whole frame
+	// would not. The caller handles these errors by aggregating the whole frame again.
+	// With ignoreOrder, values may be removed in any order, not only in the order they were passed.
+	virtual bool supportsAggRemove(bool /*ignoreOrder*/) const
+	{
+		return false;
+	}
+
+	// Called during compilation when aggRemove may be used, so the node can allocate what it needs.
+	virtual void prepareAggRemove(CompilerScratch* /*csb*/)
+	{
+	}
+
+	virtual void aggRemove(thread_db* /*tdbb*/, Request* /*request*/, dsc* /*desc*/) const
+	{
+		fb_assert(false);
+	}
+
+	// aggRemove may become unavailable while aggregating (for example, by a memory limit). The result
+	// stays correct for the values passed and not removed yet, but the caller must not call aggRemove
+	// anymore until aggFinish.
+	virtual bool isAggRemoveAvailable(Request* /*request*/) const
+	{
+		return true;
+	}
 
 	AggNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override;
 
@@ -1342,6 +1456,17 @@ public:
 
 	virtual void getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc);
 
+	virtual bool constant() const override
+	{
+		for (auto& child : items)
+		{
+			if (!child->constant())
+				return false;
+		}
+
+		return true;
+	}
+
 	ValueListNode* dsqlPass(DsqlCompilerScratch* dsqlScratch) override
 	{
 		ValueListNode* node = FB_NEW_POOL(dsqlScratch->getPool()) ValueListNode(dsqlScratch->getPool(),
@@ -1454,6 +1579,7 @@ public:
 	{
 		TYPE_ASSIGNMENT,
 		TYPE_BLOCK,
+		TYPE_BULK_INSERT,
 		TYPE_COMPOUND_STMT,
 		TYPE_CONTINUE_LEAVE,
 		TYPE_CURSOR_STMT,
@@ -1551,11 +1677,14 @@ public:
 	};
 
 public:
+	static constexpr UCHAR FLAG_LINE_COLUMN			= 0x01;	// line/column are set
+	static constexpr UCHAR FLAG_NOT_PROFILED		= 0x02;	// not profiled (wrapper and declaration nodes)
+	static constexpr UCHAR FLAG_PROFILE_ON_RETURN	= 0x04;	// also profiled on req_return/req_sync (loops that fetch there)
+
+	static constexpr ULONG MAX_PROFILE_SLOT = (1 << 24) - 1;
+
 	explicit StmtNode(Type aType, MemoryPool& pool)
-		: DmlNode(pool),
-		  parentStmt(NULL),
-		  impureOffset(0),
-		  hasLineColumn(false)
+		: DmlNode(pool)
 	{
 	}
 
@@ -1567,6 +1696,8 @@ public:
 	{
 		if (!*node)
 			return;
+
+		fb_utils::checkThreadStackDepth();
 
 		if (parentStmt)
 			(*node)->parentStmt = parentStmt;
@@ -1600,17 +1731,13 @@ public:
 		return NULL;
 	}
 
-	virtual bool isProfileAware() const
-	{
-		return true;
-	}
-
 	virtual const StmtNode* execute(thread_db* tdbb, Request* request, ExeState* exeState) const = 0;
 
 public:
 	NestConst<StmtNode> parentStmt;
-	ULONG impureOffset;	// Inpure offset from request block.
-	bool hasLineColumn;
+	ULONG impureOffset = 0;	// Inpure offset from request block.
+	ULONG flags : 8 = 0;
+	ULONG profileSlot : 24 = 0;	// Dense index of line/column in the statement, used by the sampling profiler
 };
 
 

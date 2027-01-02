@@ -701,31 +701,39 @@ using namespace Firebird;
 
 // tokens added for Firebird 6.0
 
+%token <metaNamePtr> ACCUMULATE
+%token <metaNamePtr> AGGREGATE
 %token <metaNamePtr> ANY_VALUE
 %token <metaNamePtr> BIN_AND_AGG
 %token <metaNamePtr> BIN_OR_AGG
 %token <metaNamePtr> BIN_XOR_AGG
 %token <metaNamePtr> BTRIM
 %token <metaNamePtr> CALL
+%token <metaNamePtr> CONCURRENTLY
+%token <metaNamePtr> CONSTANT
 %token <metaNamePtr> CURRENT_SCHEMA
 %token <metaNamePtr> DOWNTO
 %token <metaNamePtr> ERROR
+%token <metaNamePtr> FINISH
 %token <metaNamePtr> FORMAT
 %token <metaNamePtr> GENERATE_SERIES
 %token <metaNamePtr> GREATEST
+%token <metaNamePtr> GROUPS
 %token <metaNamePtr> LEAST
 %token <metaNamePtr> LISTAGG
 %token <metaNamePtr> LTRIM
 %token <metaNamePtr> NAMED_ARG_ASSIGN
 %token <metaNamePtr> PERCENTILE_CONT
 %token <metaNamePtr> PERCENTILE_DISC
+%token <metaNamePtr> RDB_RESET_CONTEXT
 %token <metaNamePtr> RTRIM
 %token <metaNamePtr> SCHEMA
 %token <metaNamePtr> SEARCH_PATH
+%token <metaNamePtr> TABLESPACE
 %token <metaNamePtr> TRUNCATE
 %token <metaNamePtr> UNLIST
+%token <metaNamePtr> VALIDATE
 %token <metaNamePtr> WITHIN
-%token <metaNamePtr> RDB_RESET_CONTEXT
 
 // precedence declarations for expression evaluation
 
@@ -764,6 +772,13 @@ using namespace Firebird;
 	Firebird::PodOptional<Jrd::SqlSecurity> nullableSqlSecurityVal;
 	Firebird::PodOptional<Jrd::OverrideClause> nullableOverrideClause;
 	struct { bool first; bool second; } boolPair;
+	struct
+	{
+		Jrd::StmtNode* onStart;
+		Jrd::StmtNode* onAccumulate;
+		Jrd::StmtNode* onGroup;
+		Jrd::StmtNode* onFinish;
+	} aggregateBodies;
 	bool boolVal;
 	int intVal;
 	unsigned uintVal;
@@ -851,6 +866,7 @@ using namespace Firebird;
 	Jrd::CreateRelationNode* createRelationNode;
 	Jrd::CreateAlterViewNode* createAlterViewNode;
 	Jrd::CreateIndexNode* createIndexNode;
+	Jrd::AlterIndexNode* alterIndexNode;
 	Jrd::AlterDatabaseNode* alterDatabaseNode;
 	Jrd::ExecBlockNode* execBlockNode;
 	Jrd::StoreNode* storeNode;
@@ -886,6 +902,11 @@ using namespace Firebird;
 	Jrd::SetBindNode* setBindNode;
 	Jrd::SessionResetNode* sessionResetNode;
 	Jrd::ForRangeNode::Direction forRangeDirection;
+	Jrd::CreatePackageConstantNode* createPackageConstantNode;
+	Jrd::CreateAlterTablespaceNode* createAlterTablespaceNode;
+	Jrd::DropTablespaceNode* dropTablespaceNode;
+	Jrd::CreateIndexNode::Segments* indexSegments;
+	Jrd::CreateIndexNode::Segment* indexSegment;
 }
 
 %include types.y
@@ -1012,6 +1033,13 @@ grant0($node)
 			$node->grantAdminOption = $7;
 			$node->grantor = $8;
 		}
+	| privileges(NOTRIAL(&$node->privileges)) ON PACKAGE symbol_package_name
+			TO non_role_grantee_list(NOTRIAL(&$node->users)) grant_option granted_by
+		{
+			$node->object = newNode<GranteeClause>(obj_package_header, *$4);
+			$node->grantAdminOption = $7;
+			$node->grantor = $8;
+		}
 	| usage_privilege(NOTRIAL(&$node->privileges)) ON EXCEPTION symbol_exception_name
 			TO non_role_grantee_list(NOTRIAL(&$node->users)) grant_option granted_by
 		{
@@ -1037,6 +1065,13 @@ grant0($node)
 			TO non_role_grantee_list(NOTRIAL(&$node->users)) grant_option granted_by
 		{
 			$node->object = newNode<GranteeClause>(obj_schema, QualifiedName(*$4));
+			$node->grantAdminOption = $7;
+			$node->grantor = $8;
+		}
+	| usage_privilege(NOTRIAL(&$node->privileges)) ON PACKAGE symbol_package_name
+			TO non_role_grantee_list(NOTRIAL(&$node->users)) grant_option granted_by
+		{
+			$node->object = newNode<GranteeClause>(obj_package_header, *$4);
 			$node->grantAdminOption = $7;
 			$node->grantor = $8;
 		}
@@ -1124,6 +1159,8 @@ schemaless_object
 		{ $$ = newNode<GranteeClause>(obj_filters, QualifiedName(getDdlSecurityName(obj_filters))); }
 	| SCHEMA
 		{ $$ = newNode<GranteeClause>(obj_schemas, QualifiedName(getDdlSecurityName(obj_schemas))); }
+	| TABLESPACE
+		{ $$ = newNode<GranteeClause>(obj_tablespaces, QualifiedName(getDdlSecurityName(obj_tablespaces))); }
 	;
 
 table_noise
@@ -1152,6 +1189,7 @@ execute_privilege($privilegeArray)
 %type usage_privilege(<privilegeArray>)
 usage_privilege($privilegeArray)
 	: USAGE							{ $privilegeArray->add(PrivilegeClause('G', NULL)); }
+	;
 
 %type privilege(<privilegeArray>)
 privilege($privilegeArray)
@@ -1306,6 +1344,13 @@ revoke0($node)
 			$node->grantAdminOption = $1;
 			$node->grantor = $8;
 		}
+	| rev_grant_option privileges(NOTRIAL(&$node->privileges)) ON PACKAGE symbol_package_name
+			FROM non_role_grantee_list(NOTRIAL(&$node->users)) granted_by
+		{
+			$node->object = newNode<GranteeClause>(obj_package_header, *$5);
+			$node->grantAdminOption = $1;
+			$node->grantor = $8;
+		}
 	| rev_grant_option usage_privilege(NOTRIAL(&$node->privileges)) ON EXCEPTION symbol_exception_name
 			FROM non_role_grantee_list(NOTRIAL(&$node->users)) granted_by
 		{
@@ -1331,6 +1376,13 @@ revoke0($node)
 			FROM non_role_grantee_list(NOTRIAL(&$node->users)) granted_by
 		{
 			$node->object = newNode<GranteeClause>(obj_schema, QualifiedName(*$5));
+			$node->grantAdminOption = $1;
+			$node->grantor = $8;
+		}
+	| rev_grant_option usage_privilege(NOTRIAL(&$node->privileges)) ON PACKAGE symbol_package_name
+			FROM non_role_grantee_list(NOTRIAL(&$node->users)) granted_by
+		{
+			$node->object = newNode<GranteeClause>(obj_package_header, QualifiedName(*$5));
 			$node->grantAdminOption = $1;
 			$node->grantor = $8;
 		}
@@ -1638,14 +1690,23 @@ create_clause
 				node->relation = $8;
 				$$ = node;
 			}
-		index_definition(static_cast<CreateIndexNode*>($9))
+		index_definition(static_cast<CreateIndexNode*>($9)) tablespace_name_clause_opt
 			{
+				if ($11)
+					static_cast<CreateIndexNode*>($9)->tableSpace = *$11;
+
 				$$ = $9;
 			}
 	| FUNCTION if_not_exists_opt function_clause
 		{
 			const auto node = $3;
 			node->createIfNotExistsOnly = $2;
+			$$ = node;
+		}
+	| AGGREGATE FUNCTION if_not_exists_opt aggregate_function_clause
+		{
+			const auto node = $4;
+			node->createIfNotExistsOnly = $3;
 			$$ = node;
 		}
 	| PROCEDURE if_not_exists_opt procedure_clause
@@ -1758,6 +1819,12 @@ create_clause
 			node->createIfNotExistsOnly = $2;
 			$$ = node;
 		}
+	| TABLESPACE if_not_exists_opt tablespace_clause
+		{
+			const auto node = $3;
+			node->createIfNotExistsOnly = $2;
+			$$ = node;
+		}
 	;
 
 
@@ -1772,6 +1839,8 @@ recreate_clause
 		{ $$ = newNode<RecreateProcedureNode>($2); }
 	| FUNCTION function_clause
 		{ $$ = newNode<RecreateFunctionNode>($2); }
+	| AGGREGATE FUNCTION aggregate_function_clause
+		{ $$ = newNode<RecreateFunctionNode>($3); }
 	| TABLE table_clause
 		{ $$ = newNode<RecreateTableNode>($2); }
 	| GLOBAL TEMPORARY TABLE gtt_table_clause
@@ -1792,6 +1861,8 @@ recreate_clause
 		{ $$ = newNode<RecreateSequenceNode>($2); }
 	| SEQUENCE generator_clause
 		{ $$ = newNode<RecreateSequenceNode>($2); }
+	| TABLESPACE tablespace_clause
+		{ $$ = newNode<RecreateTablespaceNode>($2); }
 	| USER create_user_clause
 		{ $$ = newNode<RecreateUserNode>($2); }
 	| SCHEMA schema_clause
@@ -1807,6 +1878,7 @@ create_or_alter
 replace_clause
 	: PROCEDURE replace_procedure_clause		{ $$ = $2; }
 	| FUNCTION replace_function_clause			{ $$ = $2; }
+	| AGGREGATE FUNCTION replace_aggregate_function_clause	{ $$ = $3; }
 	| TRIGGER replace_trigger_clause			{ $$ = $2; }
 	| PACKAGE replace_package_clause			{ $$ = $2; }
 	| PACKAGE BODY replace_package_body_clause	{ $$ = $3; }
@@ -1818,6 +1890,7 @@ replace_clause
 	| MAPPING replace_map_clause(false)			{ $$ = $2; }
 	| GLOBAL MAPPING replace_map_clause(true)	{ $$ = $3; }
 	| SCHEMA replace_schema_clause				{ $$ = $2; }
+	| TABLESPACE replace_tablespace_clause		{ $$ = $2; }
 	;
 
 
@@ -1868,18 +1941,19 @@ unique_opt
 
 %type index_definition(<createIndexNode>)
 index_definition($createIndexNode)
-	: index_column_expr($createIndexNode) index_condition_opt
+	: index_column_expr($createIndexNode) index_condition_opt concurrently_opt
 		{
 			$createIndexNode->partial = $2;
+			$createIndexNode->concurrently = $3;
 		}
 	;
 
 %type index_column_expr(<createIndexNode>)
 index_column_expr($createIndexNode)
-	: column_list
-		{ $createIndexNode->columns = $1; }
-	| column_parens
-		{ $createIndexNode->columns = $1; }
+	: segment_list
+		{ $createIndexNode->segments = $1; }
+	| segment_parens
+		{ $createIndexNode->segments = $1; }
 	| computed_by '(' value ')'
 		{
  			$createIndexNode->computed = newNode<ValueSourceClause>();
@@ -1887,6 +1961,45 @@ index_column_expr($createIndexNode)
 			$createIndexNode->computed->source = makeParseStr(YYPOSNARG(2), YYPOSNARG(4));
 		}
 	;
+
+
+%type <indexSegments> segment_parens
+segment_parens
+	: '(' segment_list ')'	{ $$ = $2; }
+	;
+
+%type <indexSegments> segment_list
+segment_list
+	: single_segment
+		{
+			$$ = newNode<CreateIndexNode::Segments>();
+			$$->add(*$1);
+		}
+	| segment_list ',' single_segment
+		{
+			$1->add(*$3);
+			$$ = $1;
+		}
+	;
+
+
+%type <indexSegment> single_segment
+single_segment
+	: symbol_column_name
+		{
+			auto* segment = newNode<CreateIndexNode::Segment>();
+			segment->name = *$1;
+			$$ = segment;
+		}
+	| symbol_column_name '(' pos_short_integer ')'
+		{
+			auto* segment = newNode<CreateIndexNode::Segment>();
+			segment->name = *$1;
+			segment->length = $3;
+			$$ = segment;
+		}
+	;
+
 
 %type <boolSourceClause> index_condition_opt
 index_condition_opt
@@ -1899,6 +2012,12 @@ index_condition_opt
 			clause->source = makeParseStr(YYPOSNARG(1), YYPOSNARG(2));
 			$$ = clause;
 		}
+	;
+
+%type <boolVal> concurrently_opt
+concurrently_opt
+	: /* nothing */		{ $$ = false; }
+	| CONCURRENTLY		{ $$ = true; }
 	;
 
 // CREATE SHADOW
@@ -2377,22 +2496,61 @@ db_rem_option($alterDatabaseNode)
 
 // CREATE TABLE
 
+// Helper rule to capture AS <query> for table creation with a regular trailing action.
+// A mid-rule action cannot use YYPOSNARG correctly.
+%type <createRelationNode> table_as_query_clause
+table_as_query_clause
+	: simple_table_name column_parens_opt AS select_expr with_data_opt
+		{
+			const auto node = newNode<CreateRelationNode>($1);
+			node->queryColumns = $2;
+			node->querySelectExpr = $4;
+			node->querySource = makeParseStr(YYPOSNARG(4), YYPOSNARG(4));
+			node->withData = $5;
+			$$ = node;
+		}
+	| simple_table_name column_parens_opt AS '(' select_expr ')' with_data_opt
+		{
+			const auto node = newNode<CreateRelationNode>($1);
+			node->queryColumns = $2;
+			node->querySelectExpr = $5;
+			node->querySource = makeParseStr(YYPOSNARG(5), YYPOSNARG(5));
+			node->withData = $7;
+			$$ = node;
+		}
+	;
+
 %type <createRelationNode> table_clause
 table_clause
 	: simple_table_name external_file
 			{
 				$<createRelationNode>$ = newNode<CreateRelationNode>($1, $2);
 			}
-		'(' table_elements($3) ')' table_attributes($3)
+		'(' table_elements($3) ')' table_attributes_opt($3)
 			{
 				$$ = $3;
 			}
+	| table_as_query_clause
+		{
+				$<createRelationNode>$ = $1;
+		}
+		table_attributes_opt($2)
+			{
+				$$ = $2;
+			}
 	;
 
-%type table_attributes(<relationNode>)
-table_attributes($relationNode)
+%type <boolVal> with_data_opt
+with_data_opt
+	: /* nothing */		{ $$ = true; }
+	| WITH DATA			{ $$ = true; }
+	| WITH NO DATA		{ $$ = false; }
+	;
+
+%type table_attributes_opt(<relationNode>)
+table_attributes_opt($relationNode)
 	: /* nothing */
-	| table_attribute($relationNode) table_attributes($relationNode)
+	| table_attribute($relationNode) table_attributes_opt($relationNode)
 	;
 
 %type table_attribute(<relationNode>)
@@ -2401,6 +2559,8 @@ table_attribute($relationNode)
 		{ setClause($relationNode->ssDefiner, "SQL SECURITY", $1); }
 	| publication_state
 		{ setClause($relationNode->replicationState, "PUBLICATION", $1); }
+	| tablespace_name_clause
+		{ setClause($relationNode->tableSpace, "TABLESPACE", *$1); }
 	;
 
 %type <boolVal> sql_security_clause
@@ -2426,6 +2586,15 @@ gtt_table_clause
 			{
 				$$ = $2;
 			}
+	| table_as_query_clause
+		{
+			$1->tempFlag = REL_temp_gtt;
+			$<createRelationNode>$ = $1;
+		}
+		gtt_subclauses_opt($2)
+		{
+			$$ = $2;
+		}
 	;
 
 %type gtt_subclauses_opt(<createRelationNode>)
@@ -2466,6 +2635,54 @@ ltt_table_clause
 			{
 				$$ = $2;
 			}
+	| table_as_query_clause
+		{
+			$1->tempFlag = REL_temp_ltt;
+			$<createRelationNode>$ = $1;
+		}
+		ltt_subclause_opt($2)
+		{
+			$$ = $2;
+		}
+	;
+
+%type <createRelationNode> packaged_table_clause
+packaged_table_clause
+	: simple_table_name
+			{
+				$<createRelationNode>$ = newNode<CreateRelationNode>($1);
+				$<createRelationNode>$->tempFlag = REL_temp_ltt;
+			}
+		'(' table_elements($2) ')' [YYVALID;] ltt_subclause_opt($2) inline_table_indexes_opt($2)
+			{
+				$$ = $2;
+			}
+	;
+
+%type inline_table_indexes_opt(<createRelationNode>)
+inline_table_indexes_opt($createRelationNode)
+	: /* nothing */
+	| inline_table_indexes($createRelationNode)
+	;
+
+%type inline_table_indexes(<createRelationNode>)
+inline_table_indexes($createRelationNode)
+	: inline_table_index($createRelationNode)
+	| inline_table_indexes inline_table_index($createRelationNode)
+	;
+
+%type inline_table_index(<createRelationNode>)
+inline_table_index($createRelationNode)
+	: unique_opt order_direction INDEX valid_symbol_name [YYVALID;] segment_parens
+		{
+			const auto node = newNode<CreateIndexNode>(QualifiedName(*$4));
+			node->unique = $1;
+			node->descending = $2;
+			node->segments = $6;
+
+			auto clause = newNode<RelationNode::AddInlineTableIndexClause>(node);
+			$createRelationNode->clauses.add(clause);
+		}
 	;
 
 %type ltt_subclause_opt(<createRelationNode>)
@@ -2678,7 +2895,7 @@ column_constraint($addColumnClause)
 			constraint.check = $1;
 		}
 	| REFERENCES symbol_table_name column_parens_opt
-			referential_trigger_action constraint_index_opt
+			referential_trigger_action constraint_index_opt tablespace_name_clause_opt
 		{
 			RelationNode::AddConstraintClause& constraint = $addColumnClause->constraints.add();
 			constraint.constraintType = RelationNode::AddConstraintClause::CTYPE_FK;
@@ -2697,18 +2914,27 @@ column_constraint($addColumnClause)
 			}
 
 			constraint.index = $5;
+
+			if ($6)
+				constraint.tableSpace = *$6;
 		}
-	| UNIQUE constraint_index_opt
+	| UNIQUE constraint_index_opt tablespace_name_clause_opt
 		{
 			RelationNode::AddConstraintClause& constraint = $addColumnClause->constraints.add();
 			constraint.constraintType = RelationNode::AddConstraintClause::CTYPE_UNIQUE;
 			constraint.index = $2;
+
+			if ($3)
+				constraint.tableSpace = *$3;
 		}
-	| PRIMARY KEY constraint_index_opt
+	| PRIMARY KEY constraint_index_opt tablespace_name_clause_opt
 		{
 			RelationNode::AddConstraintClause& constraint = $addColumnClause->constraints.add();
 			constraint.constraintType = RelationNode::AddConstraintClause::CTYPE_PK;
 			constraint.index = $3;
+
+			if ($4)
+				constraint.tableSpace = *$4;
 		}
 	;
 
@@ -2733,7 +2959,7 @@ constraint_name_opt
 
 %type <addConstraintClause> table_constraint(<relationNode>)
 table_constraint($relationNode)
-	: UNIQUE column_parens constraint_index_opt
+	: UNIQUE column_parens constraint_index_opt tablespace_name_clause_opt
 		{
 			RelationNode::AddConstraintClause& constraint = *newNode<RelationNode::AddConstraintClause>();
 			constraint.constraintType = RelationNode::AddConstraintClause::CTYPE_UNIQUE;
@@ -2746,10 +2972,13 @@ table_constraint($relationNode)
 
 			constraint.index = $3;
 
+			if ($4)
+				constraint.tableSpace = *$4;
+
 			$relationNode->clauses.add(&constraint);
 			$$ = &constraint;
 		}
-	| PRIMARY KEY column_parens constraint_index_opt
+	| PRIMARY KEY column_parens constraint_index_opt tablespace_name_clause_opt
 		{
 			RelationNode::AddConstraintClause& constraint = *newNode<RelationNode::AddConstraintClause>();
 			constraint.constraintType = RelationNode::AddConstraintClause::CTYPE_PK;
@@ -2762,11 +2991,14 @@ table_constraint($relationNode)
 
 			constraint.index = $4;
 
+			if ($5)
+				constraint.tableSpace = *$5;
+
 			$relationNode->clauses.add(&constraint);
 			$$ = &constraint;
 		}
 	| FOREIGN KEY column_parens REFERENCES symbol_table_name column_parens_opt
-		referential_trigger_action constraint_index_opt
+		referential_trigger_action constraint_index_opt tablespace_name_clause_opt
 		{
 			RelationNode::AddConstraintClause& constraint = *newNode<RelationNode::AddConstraintClause>();
 			constraint.constraintType = RelationNode::AddConstraintClause::CTYPE_FK;
@@ -2790,6 +3022,9 @@ table_constraint($relationNode)
 			}
 
 			constraint.index = $8;
+
+			if ($9)
+				constraint.tableSpace = *$9;
 
 			$relationNode->clauses.add(&constraint);
 			$$ = &constraint;
@@ -3018,6 +3253,75 @@ psql_function_clause
 		}
 	;
 
+%type <createAlterFunctionNode> aggregate_function_clause
+aggregate_function_clause
+	: psql_aggregate_function_clause
+	| external_aggregate_function_clause;
+
+%type <createAlterFunctionNode> psql_aggregate_function_clause
+psql_aggregate_function_clause
+	: function_clause_start
+		optional_sql_security_full_alter_clause
+		AS local_declarations_opt BEGIN aggregate_function_sections END
+		{
+			$$ = $1;
+			$$->aggregate = true;
+			$$->ssDefiner = $2.toOptional();
+			$$->localDeclList = $4;
+			$$->source = makeParseStr(YYPOSNARG(4), YYPOSNARG(7));
+			$$->aggregateOnStartBody = $6.onStart;
+			$$->aggregateOnAccumulateBody = $6.onAccumulate;
+			$$->aggregateOnGroupBody = $6.onGroup;
+			$$->aggregateOnFinishBody = $6.onFinish;
+		}
+	;
+
+%type <createAlterFunctionNode> external_aggregate_function_clause
+external_aggregate_function_clause
+	: function_clause_start external_clause external_body_clause_opt
+		{
+			$$ = $1;
+			$$->aggregate = true;
+			$$->external = $2;
+			if ($3)
+				$$->source = *$3;
+		}
+	;
+
+%type <aggregateBodies> aggregate_function_sections
+aggregate_function_sections
+	: aggregate_on_start_clause_opt aggregate_on_accumulate_clause aggregate_on_group_clause
+		aggregate_on_finish_clause_opt
+		{
+			$$.onStart = $1;
+			$$.onAccumulate = $2;
+			$$.onGroup = $3;
+			$$.onFinish = $4;
+		}
+	;
+
+%type <stmtNode> aggregate_on_start_clause_opt
+aggregate_on_start_clause_opt
+	: /* nothing */			{ $$ = nullptr; }
+	| ON START DO proc_block	{ $$ = $4; }
+	;
+
+%type <stmtNode> aggregate_on_accumulate_clause
+aggregate_on_accumulate_clause
+	: ON ACCUMULATE DO proc_block	{ $$ = $4; }
+	;
+
+%type <stmtNode> aggregate_on_group_clause
+aggregate_on_group_clause
+	: ON GROUP DO proc_block	{ $$ = $4; }
+	;
+
+%type <stmtNode> aggregate_on_finish_clause_opt
+aggregate_on_finish_clause_opt
+	: /* nothing */					{ $$ = nullptr; }
+	| ON FINISH DO proc_block		{ $$ = $4; }
+	;
+
 %type <createAlterFunctionNode> external_function_clause
 external_function_clause
 	: function_clause_start external_clause external_body_clause_opt
@@ -3114,9 +3418,35 @@ alter_function_clause
 		}
 	;
 
+%type <createAlterFunctionNode> alter_aggregate_function_clause
+alter_aggregate_function_clause
+	: aggregate_function_clause
+		{
+			$$ = $1;
+			$$->alter = true;
+			$$->create = false;
+		}
+	| partial_alter_function_clause
+		{
+			$$ = $1;
+			$$->aggregate = true;
+			$$->alter = true;
+			$$->create = false;
+		}
+	;
+
 %type <createAlterFunctionNode> replace_function_clause
 replace_function_clause
 	: function_clause
+		{
+			$$ = $1;
+			$$->alter = true;
+		}
+	;
+
+%type <createAlterFunctionNode> replace_aggregate_function_clause
+replace_aggregate_function_clause
+	: aggregate_function_clause
 		{
 			$$ = $1;
 			$$->alter = true;
@@ -3173,7 +3503,16 @@ package_items
 package_item
 	: FUNCTION function_clause_start ';'
 		{ $$ = CreateAlterPackageNode::Item::create($2); }
+	| AGGREGATE FUNCTION function_clause_start ';'
+		{
+			$$ = CreateAlterPackageNode::Item::create($3);
+			$$.function->aggregate = true;
+		}
 	| PROCEDURE procedure_clause_start ';'
+		{ $$ = CreateAlterPackageNode::Item::create($2); }
+	| TEMPORARY TABLE packaged_table_clause ';'
+		{ $$ = CreateAlterPackageNode::Item::create($3); }
+	| CONSTANT package_const_item ';'
 		{ $$ = CreateAlterPackageNode::Item::create($2); }
 	;
 
@@ -3248,6 +3587,10 @@ package_body_items
 package_body_item
 	: FUNCTION psql_function_clause
 		{ $$ = CreateAlterPackageNode::Item::create($2); }
+	| AGGREGATE FUNCTION aggregate_function_clause
+		{ $$ = CreateAlterPackageNode::Item::create($3); }
+	| AGGREGATE FUNCTION external_aggregate_function_clause ';'
+		{ $$ = CreateAlterPackageNode::Item::create($3); }
 	| FUNCTION external_function_clause ';'
 		{ $$ = CreateAlterPackageNode::Item::create($2); }
 	| PROCEDURE psql_procedure_clause
@@ -3262,6 +3605,15 @@ replace_package_body_clause
 		{ $$ = newNode<RecreatePackageBodyNode>($1); }
 	;
 
+%type <createPackageConstantNode> package_const_item
+package_const_item
+	: symbol_package_const_name data_type_descriptor collate_clause '=' value
+		{
+			setCollate($2, $3);
+			$$ = newNode<CreatePackageConstantNode>(*$1, $2, $5);
+			$$->source = makeParseStr(YYPOSNARG(4), YYPOSNARG(5));
+		}
+	;
 
 %type <createAlterSchemaNode> replace_schema_clause
 replace_schema_clause
@@ -3373,8 +3725,9 @@ local_forward_declarations
 
 %type <stmtNode> local_forward_declaration
 local_forward_declaration
-	: local_declaration_subproc_start ';'	{ $$ = $1; }
-	| local_declaration_subfunc_start ';'	{ $$ = $1; }
+	: local_declaration_subproc_start ';'		{ $$ = $1; }
+	| local_declaration_subfunc_start ';'		{ $$ = $1; }
+	| local_declaration_subaggfunc_start ';'	{ $$ = $1; }
 	;
 
 %type <localDeclarationsNode> local_nonforward_declarations_opt
@@ -3399,7 +3752,22 @@ local_nonforward_declarations
 
 %type <stmtNode> local_nonforward_declaration
 local_nonforward_declaration
-	: DECLARE var_decl_opt local_declaration_item ';'
+	: DECLARE local_opt TEMPORARY TABLE valid_symbol_name
+			{
+				RelationSourceNode* relationNode = newNode<RelationSourceNode>(QualifiedName(*$5));
+				$<createRelationNode>$ = newNode<CreateRelationNode>(relationNode);
+				$<createRelationNode>$->tempFlag = REL_temp_ltt;
+			}
+		'(' table_elements($<createRelationNode>6) ')' [YYVALID;] inline_table_indexes_opt($<createRelationNode>6) ';'
+		{
+			DeclareLocalTableNode* node = newNode<DeclareLocalTableNode>();
+			node->dsqlName = *$5;
+			node->dsqlTable = $<createRelationNode>6;
+			$$ = node;
+			$$->line = YYPOSNARG(1).firstLine;
+			$$->column = YYPOSNARG(1).firstColumn;
+		}
+	| DECLARE var_decl_opt local_declaration_item ';'
 		{
 			$$ = $3;
 			$$->line = YYPOSNARG(1).firstLine;
@@ -3421,6 +3789,20 @@ local_nonforward_declaration
 			DeclareSubFuncNode* node = $1;
 			node->dsqlBlock->localDeclList = $3;
 			node->dsqlBlock->body = $4;
+
+			for (FB_SIZE_T i = 0; i < node->dsqlBlock->parameters.getCount(); ++i)
+				node->dsqlBlock->parameters[i]->parameterExpr = make_parameter();
+
+			$$ = node;
+		}
+	| local_declaration_subaggfunc_start AS local_declarations_opt BEGIN aggregate_function_sections END
+		{
+			DeclareSubFuncNode* node = $1;
+			node->dsqlBlock->localDeclList = $3;
+			node->aggregateOnStartBody = $5.onStart;
+			node->aggregateOnAccumulateBody = $5.onAccumulate;
+			node->aggregateOnGroupBody = $5.onGroup;
+			node->aggregateOnFinishBody = $5.onFinish;
 
 			for (FB_SIZE_T i = 0; i < node->dsqlBlock->parameters.getCount(); ++i)
 				node->dsqlBlock->parameters[i]->parameterExpr = make_parameter();
@@ -3455,6 +3837,23 @@ local_declaration_subfunc_start
 				setCollate($7, $8);
 				$$->dsqlBlock->returns.add(newNode<ParameterClause>($<legacyField>7));
 				$$->dsqlDeterministic = $9;
+			}
+	;
+
+%type <declareSubFuncNode> local_declaration_subaggfunc_start
+local_declaration_subaggfunc_start
+	: DECLARE AGGREGATE FUNCTION valid_symbol_name
+			{
+				$$ = newNode<DeclareSubFuncNode>(NOTRIAL(*$4));
+				$$->aggregate = true;
+				$$->dsqlBlock = newNode<ExecBlockNode>();
+			}
+		input_parameters(NOTRIAL(&$5->dsqlBlock->parameters))
+		RETURNS domain_or_non_array_type collate_clause
+			{
+				$$ = $5;
+				setCollate($8, $9);
+				$$->dsqlBlock->returns.add(newNode<ParameterClause>($<legacyField>8));
 			}
 	;
 
@@ -3494,6 +3893,11 @@ var_declaration_initializer
 			clause->source = makeParseStr(YYPOSNARG(1), YYPOSNARG(2));
 			$$ = clause;
 		}
+	;
+
+local_opt
+	: // nothing
+	| LOCAL
 	;
 
 var_decl_opt
@@ -3906,6 +4310,7 @@ variable
 		{
 			VariableNode* node = newNode<VariableNode>();
 			node->dsqlName = *$2;
+			node->dsqlNamedParamIndex = getNamedParamIndex(*$2);
 			$$ = node;
 		}
 	;
@@ -4176,7 +4581,13 @@ block_parameter($parameters)
 	: column_domain_or_non_array_type collate_clause '=' parameter
 		{
 			setCollate($1, $2);
-			$parameters->add(newNode<ParameterClause>($1, (ValueSourceClause*) NULL, $4));
+			$parameters->add(newNode<ParameterClause>($1, (ValueSourceClause*) nullptr, $4));
+		}
+	| column_domain_or_non_array_type collate_clause '=' ':' symbol_variable_name
+		{
+			setCollate($1, $2);
+			$parameters->add(newNode<ParameterClause>($1, (ValueSourceClause*) nullptr,
+				makeNamedParameter(*$5)));
 		}
 	;
 
@@ -4414,6 +4825,9 @@ trigger_ddl_type_items
 	| CREATE MAPPING		{ $$ = TRIGGER_TYPE_DDL | (1LL << DDL_TRIGGER_CREATE_MAPPING); }
 	| ALTER MAPPING			{ $$ = TRIGGER_TYPE_DDL | (1LL << DDL_TRIGGER_ALTER_MAPPING); }
 	| DROP MAPPING			{ $$ = TRIGGER_TYPE_DDL | (1LL << DDL_TRIGGER_DROP_MAPPING); }
+	| CREATE TABLESPACE		{ $$ = TRIGGER_TYPE_DDL | (1LL << DDL_TRIGGER_CREATE_TABLESPACE); }
+	| ALTER TABLESPACE		{ $$ = TRIGGER_TYPE_DDL | (1LL << DDL_TRIGGER_ALTER_TABLESPACE); }
+	| DROP TABLESPACE		{ $$ = TRIGGER_TYPE_DDL | (1LL << DDL_TRIGGER_DROP_TABLESPACE); }
 	| trigger_ddl_type OR
 		trigger_ddl_type	{ $$ = $1 | $3; }
 	;
@@ -4477,6 +4891,7 @@ alter_clause
 	| INDEX alter_index_clause				{ $$ = $2; }
 	| EXTERNAL FUNCTION alter_udf_clause	{ $$ = $3; }
 	| FUNCTION alter_function_clause		{ $$ = $2; }
+	| AGGREGATE FUNCTION alter_aggregate_function_clause	{ $$ = $3; }
 	| ROLE alter_role_clause				{ $$ = $2; }
 	| USER alter_user_clause				{ $$ = $2; }
 	| CURRENT USER alter_cur_user_clause	{ $$ = $3; }
@@ -4487,6 +4902,7 @@ alter_clause
 	| GLOBAL MAPPING alter_map_clause(true)	{ $$ = $3; }
 	| EXTERNAL CONNECTIONS POOL alter_eds_conn_pool_clause	{ $$ = $4; }
 	| SCHEMA alter_schema_clause			{ $$ = $2; }
+	| TABLESPACE alter_tablespace_clause	{ $$ = $2; }
 	;
 
 %type <alterDomainNode> alter_domain
@@ -4693,6 +5109,13 @@ alter_op($relationNode)
 				newNode<RelationNode::Clause>(RelationNode::Clause::TYPE_ALTER_PUBLICATION);
 			$relationNode->clauses.add(clause);
 		}
+	| SET TABLESPACE to_opt symbol_tablespace_name
+		{
+			setClause($relationNode->tableSpace, "TABLESPACE", *$4);
+			RelationNode::Clause* clause =
+				newNode<RelationNode::Clause>(RelationNode::Clause::TYPE_SET_TABLESPACE);
+			$relationNode->clauses.add(clause);
+		}
 	;
 
 %type <metaNamePtr> alter_column_name
@@ -4803,6 +5226,7 @@ keyword_or_column
 	| CALL
 	| CURRENT_SCHEMA
 	| GREATEST
+	| GROUPS
 	| LEAST
 	| LISTAGG
 	| LTRIM
@@ -4870,11 +5294,21 @@ drop_behaviour
 	| CASCADE		{ $$ = true; }
 	;
 
-%type <ddlNode>	alter_index_clause
+%type <alterIndexNode>	alter_index_clause
 alter_index_clause
-	: symbol_index_name index_active
+	: symbol_index_name index_active concurrently_opt
 		{
-			$$ = newNode<AlterIndexNode>(*$1, $2);
+			const auto operation = ($2 == true) ? AlterIndexNode::OP_ACTIVE : AlterIndexNode::OP_INACTIVE;
+			$$ = newNode<AlterIndexNode>(*$1, operation, $3);
+		}
+	| symbol_index_name VALIDATE UNIQUE
+		{
+			$$ = newNode<AlterIndexNode>(*$1, AlterIndexNode::OP_VALIDATE_UNIQUE, false);
+		}
+	| symbol_index_name SET TABLESPACE to_opt symbol_tablespace_name
+		{
+			$$ = newNode<AlterIndexNode>(*$1, AlterIndexNode::OP_SET_TABLESPACE, false);
+			$$->tableSpace = *$5;
 		}
 	;
 
@@ -5215,9 +5649,16 @@ drop_clause
 			node->silentDrop = $3;
 			$$ = node;
 		}
-	| SCHEMA if_exists_opt symbol_schema_name
+	| SCHEMA if_exists_opt symbol_schema_name drop_behaviour
 		{
 			const auto node = newNode<DropSchemaNode>(*$3);
+			node->silent = $2;
+			node->cascade = $4;
+			$$ = node;
+		}
+	| TABLESPACE if_exists_opt drop_tablespace_clause
+		{
+			const auto node = $3;
 			node->silent = $2;
 			$$ = node;
 		}
@@ -5427,7 +5868,7 @@ without_time_zone_opt
 
 %type <legacyField> blob_type
 blob_type
-	: BLOB { $$ = newNode<dsql_fld>(); } blob_subtype(NOTRIAL($2)) blob_segsize charset_clause
+	: BLOB { $$ = newNode<dsql_fld>(); } blob_subtype(NOTRIAL($2)) blob_segsize charset_clause /*tablespace_name_clause_opt*/
 		{
 			$$ = $2;
 			$$->dtype = dtype_blob;
@@ -5438,16 +5879,22 @@ blob_type
 				$$->charSet = *$5;
 				$$->flags |= FLD_has_chset;
 			}
+
+			//if ($6)
+			//	$$->fld_ts_name = *$6;
 		}
-	| BLOB '(' unsigned_short_integer ')'
+	| BLOB '(' unsigned_short_integer ')' /*tablespace_name_clause_opt*/
 		{
 			$$ = newNode<dsql_fld>();
 			$$->dtype = dtype_blob;
 			$$->length = sizeof(ISC_QUAD);
 			$$->segLength = (USHORT) $3;
 			$$->subType = 0;
+
+			//if ($5)
+			//	$$->fld_ts_name = *$5;
 		}
-	| BLOB '(' unsigned_short_integer ',' signed_short_integer ')'
+	| BLOB '(' unsigned_short_integer ',' signed_short_integer ')' /*tablespace_name_clause_opt*/
 		{
 			$$ = newNode<dsql_fld>();
 			$$->dtype = dtype_blob;
@@ -5455,8 +5902,11 @@ blob_type
 			$$->segLength = (USHORT) $3;
 			$$->subType = (USHORT) $5;
 			$$->flags |= FLD_has_sub;
+
+			//if ($7)
+			//	$$->fld_ts_name = *$7;
 		}
-	| BLOB '(' ',' signed_short_integer ')'
+	| BLOB '(' ',' signed_short_integer ')' /*tablespace_name_clause_opt*/
 		{
 			$$ = newNode<dsql_fld>();
 			$$->dtype = dtype_blob;
@@ -5464,6 +5914,9 @@ blob_type
 			$$->segLength = 80;
 			$$->subType = (USHORT) $4;
 			$$->flags |= FLD_has_sub;
+
+			//if ($6)
+			//	$$->fld_ts_name = *$6;
 		}
 	;
 
@@ -6261,11 +6714,11 @@ set_statistics
 comment
 	: COMMENT ON ddl_type0 IS ddl_desc
 		{ $$ = newNode<CommentOnNode>($3, QualifiedName(), "", *$5); }
-	| COMMENT ON ddl_type1_schema symbol_ddl_name IS ddl_desc
+	| COMMENT ON ddl_type1_schema scoped_qualified_name IS ddl_desc
 		{ $$ = newNode<CommentOnNode>($3, *$4, "", *$6); }
 	| COMMENT ON ddl_type1_noschema valid_symbol_name IS ddl_desc
 		{ $$ = newNode<CommentOnNode>($3, QualifiedName(*$4), "", *$6); }
-	| COMMENT ON COLUMN symbol_ddl_name '.' valid_symbol_name IS ddl_desc
+	| COMMENT ON COLUMN scoped_qualified_name '.' valid_symbol_name IS ddl_desc
 		{ $$ = newNode<CommentOnNode>(obj_relation, *$4, *$6, *$8); }
 	| COMMENT ON ddl_type3 scoped_qualified_name '.' valid_symbol_name IS ddl_desc
 		{ $$ = newNode<CommentOnNode>($3, *$4, *$6, *$8); }
@@ -6315,6 +6768,7 @@ ddl_type1_schema
 	| CHARACTER SET			{ $$ = obj_charset; }
 	| COLLATION				{ $$ = obj_collation; }
 	| PACKAGE				{ $$ = obj_package_header; }
+	| TABLESPACE			{ $$ = obj_tablespace; }
 	;
 
 %type <intVal> ddl_type1_noschema
@@ -6329,6 +6783,7 @@ ddl_type3
 	: PARAMETER				{ $$ = obj_parameter; }
 	| PROCEDURE PARAMETER	{ $$ = obj_procedure; }
 	| FUNCTION PARAMETER	{ $$ = obj_udf; }
+	| CONSTANT				{ $$ = obj_package_constant; }
 	;
 
 %type <intVal> ddl_type4
@@ -6622,16 +7077,22 @@ limit_clause
 
 %type <valueExprNode> first_clause
 first_clause
-	: FIRST long_integer	{ $$ = MAKE_const_slong($2); }
-	| FIRST '(' value ')'	{ $$ = $3; }
-	| FIRST parameter		{ $$ = $2; }
+	: FIRST long_integer			{ $$ = MAKE_const_slong($2); }
+	| FIRST '(' value ')'			{ $$ = $3; }
+	| FIRST parameter_or_variable	{ $$ = $2; }
 	;
 
 %type <valueExprNode> skip_clause
 skip_clause
-	: SKIP long_integer		{ $$ = MAKE_const_slong($2); }
-	| SKIP '(' value ')'	{ $$ = $3; }
-	| SKIP parameter		{ $$ = $2; }
+	: SKIP long_integer				{ $$ = MAKE_const_slong($2); }
+	| SKIP '(' value ')'			{ $$ = $3; }
+	| SKIP parameter_or_variable	{ $$ = $2; }
+	;
+
+%type <valueExprNode> parameter_or_variable
+parameter_or_variable
+	: parameter	{ $$ = $1; }
+	| variable	{ $$ = $1; }
 	;
 
 %type <valueListNode> distinct_clause
@@ -6845,7 +7306,7 @@ table_proc_inputs
 
 %type <relSourceNode> table_name
 table_name
-	: symbol_table_name correlation_name_opt
+	: scoped_qualified_name correlation_name_opt
 		{
 			RelationSourceNode* node = newNode<RelationSourceNode>(*$1);
 			if ($2)
@@ -6857,6 +7318,12 @@ table_name
 %type <relSourceNode> simple_table_name
 simple_table_name
 	: symbol_table_name
+		{ $$ = newNode<RelationSourceNode>(*$1); }
+	;
+
+%type <relSourceNode> scoped_qualified_relation
+scoped_qualified_relation
+	: scoped_qualified_name
 		{ $$ = newNode<RelationSourceNode>(*$1); }
 	;
 
@@ -7069,13 +7536,13 @@ plan_item
 
 %type <qualifiedNameArray> table_or_alias_list
 table_or_alias_list
-	: symbol_table_name
+	: scoped_qualified_name
 		{
 			const auto node = newNode<ObjectsArray<QualifiedName>>();
 			node->add(*$1);
 			$$ = node;
 		}
-	| table_or_alias_list symbol_table_name
+	| table_or_alias_list scoped_qualified_name
 		{
 			const auto node = $1;
 			node->add(*$2);
@@ -7091,7 +7558,7 @@ access_type
 			'(' index_list($2) ')'
 		{ $$ = $2; }
 	| ORDER { $$ = newNode<PlanNode::AccessType>(PlanNode::AccessType::TYPE_NAVIGATIONAL); }
-			symbol_index_name extra_indices_opt($2)
+			scoped_qualified_name extra_indices_opt($2)
 		{
 			$$ = $2;
 			$$->items.insert(0).indexName = *$3;
@@ -7100,12 +7567,12 @@ access_type
 
 %type index_list(<accessType>)
 index_list($accessType)
-	: symbol_index_name
+	: scoped_qualified_name
 		{
 			PlanNode::AccessItem& item = $accessType->items.add();
 			item.indexName = *$1;
 		}
-	| index_list ',' symbol_index_name
+	| index_list ',' scoped_qualified_name
 		{
 			PlanNode::AccessItem& item = $accessType->items.add();
 			item.indexName = *$3;
@@ -7252,7 +7719,7 @@ insert
 
 %type <storeNode> insert_start
 insert_start
-	: INSERT INTO simple_table_name
+	: INSERT INTO scoped_qualified_relation
 		{
 			StoreNode* node = newNode<StoreNode>();
 			node->target = $3;
@@ -7455,7 +7922,7 @@ update_positioned
 
 %type <updInsNode> update_or_insert
 update_or_insert
-	: UPDATE OR INSERT INTO simple_table_name
+	: UPDATE OR INSERT INTO scoped_qualified_relation
 			{
 				UpdateOrInsertNode* node = $$ = newNode<UpdateOrInsertNode>();
 				node->relation = $5;
@@ -8206,6 +8673,96 @@ map_role
 	| USER		{ $$ = false; }
 	;
 
+// TABLESPACE
+%type <createAlterTablespaceNode> tablespace_clause
+tablespace_clause
+	: symbol_tablespace_name FILE utf_string /*tablespace_offline_clause tablespace_readonly_clause*/
+		{
+			$$ = newNode<CreateAlterTablespaceNode>(*$1);
+			$$->fileName = $3->c_str();
+			//$$->offline = $4;
+			//$$->readonly = $5;
+		}
+	;
+
+to_opt
+	: // nothing
+	| TO
+	;
+
+in_opt
+	: // nothing
+	| IN
+	;
+
+%type <metaNamePtr> symbol_tablespace_name
+symbol_tablespace_name
+	: valid_symbol_name
+	;
+
+//%type <boolVal> tablespace_offline_clause
+//tablespace_offline_clause
+//	: { $$ = false; }
+//	| OFFLINE	{ $$ = true; }
+//	| ONLINE	{ $$ = false; }
+//	;
+
+//%type <boolVal> tablespace_readonly_clause
+//tablespace_readonly_clause
+//	:				{ $$ = false; }
+//	| READ ONLY		{ $$ = true; }
+//	| READ WRITE	{ $$ = false; }
+//	;
+
+%type <createAlterTablespaceNode> alter_tablespace_clause
+alter_tablespace_clause
+	: symbol_tablespace_name SET FILE to_opt utf_string /*tablespace_offline_clause tablespace_readonly_clause*/
+		{
+			$$ = newNode<CreateAlterTablespaceNode>(*$1);
+			$$->create = false;
+			$$->alter = true;
+			$$->fileName = $5->c_str();
+			//$$->offline = $6;
+			//$$->readonly = $7;
+		}
+	| symbol_tablespace_name /*tablespace_offline_clause tablespace_readonly_clause*/
+		{
+			$$ = newNode<CreateAlterTablespaceNode>(*$1);
+			$$->create = false;
+			$$->alter = true;
+			//$$->offline = $2;
+			//$$->readonly = $3;
+		}
+	;
+
+%type <createAlterTablespaceNode> replace_tablespace_clause
+replace_tablespace_clause
+	: tablespace_clause
+		{
+			$$ = $1;
+			$$->alter = true;
+		}
+	;
+
+%type <metaNamePtr> tablespace_name_clause
+tablespace_name_clause
+	: in_opt TABLESPACE symbol_tablespace_name { $$ = $3; }
+	;
+
+%type <metaNamePtr> tablespace_name_clause_opt
+tablespace_name_clause_opt
+	: /* nothing */ { $$ = NULL; }
+	| tablespace_name_clause { $$ = $1; }
+	;
+
+%type <dropTablespaceNode> drop_tablespace_clause
+drop_tablespace_clause
+	: symbol_tablespace_name
+		{
+			DropTablespaceNode* node = newNode<DropTablespaceNode>(*$1);
+			$$ = node;
+		}
+	;
 
 // value types
 
@@ -8251,8 +8808,6 @@ nonparenthesized_value
 	| cast_specification
 	| case_expression
 	| next_value_expression
-		{ $$ = $1; }
-	| udf
 		{ $$ = $1; }
 	| '-' value_special %prec UMINUS
 		{ $$ = newNode<NegateNode>($2); }
@@ -8640,8 +9195,11 @@ long_integer
 %type <valueExprNode> function
 function
 	: aggregate_function		{ $$ = $1; }
+	| hypothetical_set_function { $$ = $1; }
 	| non_aggregate_function
+	| custom_aggregate_function
 	| over_clause
+	| custom_aggregate_over_clause
 	;
 
 %type <valueExprNode> non_aggregate_function
@@ -8665,6 +9223,18 @@ aggregate_function
 				fb_assert($$->arg);
 				$$->arg = newNode<ValueIfNode>($5, $$->arg, NullNode::instance());
 			}
+		}
+	;
+
+%type <valueExprNode> custom_aggregate_function
+custom_aggregate_function
+	: udf
+	| udf FILTER '(' WHERE search_condition ')'
+		{
+			auto udfNode = nodeAs<UdfCallNode>($1);
+			fb_assert(udfNode);
+			udfNode->dsqlAggFilter = $5;
+			$$ = udfNode;
 		}
 	;
 
@@ -8826,6 +9396,30 @@ within_group_specification
 	: WITHIN GROUP '(' order_clause ')'	{ $$ = $4; }
 	;
 
+%type <aggNode> hypothetical_set_function
+hypothetical_set_function
+	: hypothetical_set_function_prefix
+	| hypothetical_set_function_prefix FILTER '(' WHERE search_condition ')'
+		{
+			$$ = $1;
+
+			fb_assert($$->arg);
+			$$->arg = newNode<ValueIfNode>($5, $$->arg, NullNode::instance());
+		}
+	;
+
+%type <aggNode> hypothetical_set_function_prefix
+hypothetical_set_function_prefix
+	: DENSE_RANK '(' value_list ')' within_group_specification
+	    { $$ = newNode<RankAggNode>(RankAggNode::TYPE_DENSE_RANK, $3, $5); }
+	| RANK '(' value_list ')' within_group_specification
+	    { $$ = newNode<RankAggNode>(RankAggNode::TYPE_RANK, $3, $5); }
+	| PERCENT_RANK '(' value_list ')' within_group_specification
+	    { $$ = newNode<RankAggNode>(RankAggNode::TYPE_PERCENT_RANK, $3, $5); }
+	| CUME_DIST '(' value_list ')' within_group_specification
+	    { $$ = newNode<RankAggNode>(RankAggNode::TYPE_CUME_DIST, $3, $5); }
+	;
+
 %type <aggNode> window_function
 window_function
 	: DENSE_RANK '(' ')'
@@ -8888,9 +9482,38 @@ over_clause
 		{ $$ = newNode<OverNode>($1, $4); }
 	;
 
+%type <valueExprNode> custom_aggregate_over_clause
+custom_aggregate_over_clause
+	: udf OVER symbol_window_name
+		{ $$ = newNode<OverNode>($1, $3); }
+	| udf OVER '(' window_clause ')'
+		{ $$ = newNode<OverNode>($1, $4); }
+	| udf FILTER '(' WHERE search_condition ')' OVER symbol_window_name
+		{
+			auto udfNode = nodeAs<UdfCallNode>($1);
+			fb_assert(udfNode);
+			udfNode->dsqlAggFilter = $5;
+			$$ = newNode<OverNode>(udfNode, $8);
+		}
+	| udf FILTER '(' WHERE search_condition ')' OVER '(' window_clause ')'
+		{
+			auto udfNode = nodeAs<UdfCallNode>($1);
+			fb_assert(udfNode);
+			udfNode->dsqlAggFilter = $5;
+			$$ = newNode<OverNode>(udfNode, $9);
+		}
+	;
+
 %type <windowClause> window_clause
 window_clause
 	: symbol_window_name_opt
+			window_partition_opt
+			order_clause_opt
+		{
+			$$ = newNode<WindowClause>($1, $2, $3,
+				static_cast<WindowClause::FrameExtent*>(NULL), WindowClause::Exclusion::NO_OTHERS);
+		}
+	| symbol_window_name_opt
 			window_partition_opt
 			order_clause_opt
 			window_frame_extent
@@ -8908,10 +9531,12 @@ window_partition_opt
 
 %type <windowClauseFrameExtent> window_frame_extent
 window_frame_extent
-	: /* nothing */
-		{ $$ = NULL; }
-	| RANGE
+	: RANGE
 		{ $$ = newNode<WindowClause::FrameExtent>(WindowClause::FrameExtent::Unit::RANGE); }
+		window_frame($2)
+		{ $$ = $2; }
+	| GROUPS
+		{ $$ = newNode<WindowClause::FrameExtent>(WindowClause::FrameExtent::Unit::GROUPS); }
 		window_frame($2)
 		{ $$ = $2; }
 	| ROWS
@@ -9818,11 +10443,6 @@ symbol_label_name
 	: valid_symbol_name
 	;
 
-%type <qualifiedNamePtr> symbol_ddl_name
-symbol_ddl_name
-	: schema_opt_qualified_name
-	;
-
 %type <qualifiedNamePtr> symbol_procedure_name
 symbol_procedure_name
 	: schema_opt_qualified_name
@@ -9880,6 +10500,11 @@ symbol_schema_name
 
 %type <metaNamePtr> symbol_window_name
 symbol_window_name
+	: valid_symbol_name
+	;
+
+%type <metaNamePtr> symbol_package_const_name
+symbol_package_const_name
 	: valid_symbol_name
 	;
 
@@ -10191,18 +10816,26 @@ non_reserved_word
 	| UNICODE_CHAR
 	| UNICODE_VAL
 	// added in FB 6.0
+	| ACCUMULATE
+	| AGGREGATE
 	| ANY_VALUE
 	| BIN_AND_AGG
 	| BIN_OR_AGG
 	| BIN_XOR_AGG
+	| CONSTANT
 	| DOWNTO
+	| ERROR
+	| FINISH
 	| FORMAT
 	| GENERATE_SERIES
 	| OWNER
+	| PRIMARY
+	| TABLESPACE
 	| SEARCH_PATH
 	| SCHEMA
 	| UNLIST
-	| ERROR
+	| CONCURRENTLY
+	| VALIDATE
 	;
 
 %%

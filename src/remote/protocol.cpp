@@ -91,7 +91,9 @@ inline void DEBUG_XDR_FREE(RemoteXdr*, const void*, const void*, ULONG) noexcept
 #define P_CHECK(xdr, p, st) if (st.getState() & IStatus::STATE_ERRORS) return P_FALSE(xdr, p)
 
 #define MAP(routine, ptr)	if (!routine (xdrs, &ptr)) return P_FALSE(xdrs, p);
+
 constexpr ULONG MAX_OPAQUE = 32768;
+constexpr ULONG MAX_AUTH_CONT_FIELD	= MAX_DPB_SIZE;
 
 enum SQL_STMT_TYPE
 {
@@ -99,7 +101,6 @@ enum SQL_STMT_TYPE
 	TYPE_PREPARED
 };
 
-static bool alloc_cstring(RemoteXdr*, CSTRING*);
 static void reset_statement(RemoteXdr*, SSHORT);
 static bool_t xdr_cstring(RemoteXdr*, CSTRING*);
 static bool_t xdr_response(RemoteXdr*, CSTRING*);
@@ -292,7 +293,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 
 	DEBUG_XDR_PACKET(xdrs, p);
 
-	if (!xdr_enum(xdrs, reinterpret_cast<xdr_op*>(&p->p_operation)))
+	if (!xdr_enum(xdrs, &p->p_operation))
 		return P_FALSE(xdrs, p);
 
 #if COMPRESS_DEBUG > 1
@@ -320,9 +321,9 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 	case op_connect:
 		{
 			P_CNCT* connect = &p->p_cnct;
-			MAP(xdr_enum, reinterpret_cast<xdr_op&>(connect->p_cnct_operation));
+			MAP(xdr_enum, connect->p_cnct_operation);
 			MAP(xdr_short, reinterpret_cast<SSHORT&>(connect->p_cnct_cversion));
-			MAP(xdr_enum, reinterpret_cast<xdr_op&>(connect->p_cnct_client));
+			MAP(xdr_enum, connect->p_cnct_client);
 			MAP(xdr_cstring_const, connect->p_cnct_file);
 			MAP(xdr_short, reinterpret_cast<SSHORT&>(connect->p_cnct_count));
 
@@ -339,7 +340,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 				}
 
 				MAP(xdr_short, reinterpret_cast<SSHORT&>(tail->p_cnct_version));
-				MAP(xdr_enum, reinterpret_cast<xdr_op&>(tail->p_cnct_architecture));
+				MAP(xdr_enum, tail->p_cnct_architecture);
 				MAP(xdr_u_short, tail->p_cnct_min_type);
 				MAP(xdr_u_short, tail->p_cnct_max_type);
 				MAP(xdr_short, reinterpret_cast<SSHORT&>(tail->p_cnct_weight));
@@ -358,7 +359,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 	case op_accept:
 		accept = &p->p_acpt;
 		MAP(xdr_short, reinterpret_cast<SSHORT&>(accept->p_acpt_version));
-		MAP(xdr_enum, reinterpret_cast<xdr_op&>(accept->p_acpt_architecture));
+		MAP(xdr_enum, accept->p_acpt_architecture);
 		MAP(xdr_u_short, accept->p_acpt_type);
 		DEBUG_PRINTSIZE(xdrs, p->p_operation);
 		return P_TRUE(xdrs, p);
@@ -367,7 +368,7 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 	case op_cond_accept:
 		accept_with_data = &p->p_acpd;
 		MAP(xdr_short, reinterpret_cast<SSHORT&>(accept_with_data->p_acpt_version));
-		MAP(xdr_enum, reinterpret_cast<xdr_op&>(accept_with_data->p_acpt_architecture));
+		MAP(xdr_enum, accept_with_data->p_acpt_architecture);
 		MAP(xdr_u_short, accept_with_data->p_acpt_type);
 		MAP(xdr_cstring, accept_with_data->p_acpt_data);
 		MAP(xdr_cstring, accept_with_data->p_acpt_plugin);
@@ -671,12 +672,31 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 			}
 			MAP(xdr_short, reinterpret_cast<SSHORT&>(sqldata->p_sqldata_out_message_number));
 		}
+
+		// Request packets are recycled between connections, so fields not sent by
+		// older protocols should be reset to not keep values of previous requests.
+
 		if (port->port_protocol >= PROTOCOL_STMT_TOUT)
+		{
 			MAP(xdr_u_long, sqldata->p_sqldata_timeout);
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			sqldata->p_sqldata_timeout = 0;
+
 		if (port->port_protocol >= PROTOCOL_FETCH_SCROLL)
+		{
 			MAP(xdr_u_long, sqldata->p_sqldata_cursor_flags);
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			sqldata->p_sqldata_cursor_flags = 0;
+
 		if (port->port_protocol >= PROTOCOL_INLINE_BLOB)
+		{
 			MAP(xdr_u_long, sqldata->p_sqldata_inline_blob_size);
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			sqldata->p_sqldata_inline_blob_size = 0;
+
 		DEBUG_PRINTSIZE(xdrs, p->p_operation);
 		return P_TRUE(xdrs, p);
 
@@ -700,7 +720,11 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 		MAP(xdr_short, reinterpret_cast<SSHORT&>(prep_stmt->p_sqlst_out_message_number));
 
 		if (port->port_protocol >= PROTOCOL_INLINE_BLOB)
+		{
 			MAP(xdr_u_long, prep_stmt->p_sqlst_inline_blob_size);
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			prep_stmt->p_sqlst_inline_blob_size = 0;
 
 		[[fallthrough]];
 
@@ -717,7 +741,11 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 		fixupLength(xdrs, prep_stmt->p_sqlst_buffer_length);
 
 		if (port->port_protocol >= PROTOCOL_PREPARE_FLAG)
+		{
 			MAP(xdr_short, reinterpret_cast<SSHORT&>(prep_stmt->p_sqlst_flags));
+		}
+		else if (xdrs->x_op == XDR_DECODE)
+			prep_stmt->p_sqlst_flags = 0;
 
 		DEBUG_PRINTSIZE(xdrs, p->p_operation);
 		return P_TRUE(xdrs, p);
@@ -814,10 +842,14 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 	case op_cont_auth:
 		{
 			P_AUTH_CONT* auth = &p->p_auth_cont;
-			MAP(xdr_cstring, auth->p_data);
-			MAP(xdr_cstring, auth->p_name);
-			MAP(xdr_cstring, auth->p_list);
-			MAP(xdr_cstring, auth->p_keys);
+			if (!xdr_cstring_with_limit(xdrs, &auth->p_data, MAX_AUTH_CONT_FIELD))
+				return P_FALSE(xdrs, p);
+			if (!xdr_cstring_with_limit(xdrs, &auth->p_name, MAX_AUTH_CONT_FIELD))
+				return P_FALSE(xdrs, p);
+			if (!xdr_cstring_with_limit(xdrs, &auth->p_list, MAX_AUTH_CONT_FIELD))
+				return P_FALSE(xdrs, p);
+			if (!xdr_cstring_with_limit(xdrs, &auth->p_keys, MAX_AUTH_CONT_FIELD))
+				return P_FALSE(xdrs, p);
 			DEBUG_PRINTSIZE(xdrs, p->p_operation);
 
 			return P_TRUE(xdrs, p);
@@ -908,16 +940,21 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 
 			ULONG count = b->p_batch_messages;
 			ULONG size = statement->rsr_batch_size;
-			if (!size)
+			if (!size && statement->rsr_format)
 				statement->rsr_batch_size = size = FB_ALIGN(statement->rsr_format->fmt_length, FB_ALIGNMENT);
 			if (xdrs->x_op == XDR_DECODE)
 			{
-				b->p_batch_data.cstr_length = (count ? count : 1) * size;
-				alloc_cstring(xdrs, &b->p_batch_data);
+				const ULONG safe_count = count ? count : 1;
+				const FB_UINT64 product = (FB_UINT64)safe_count * size;
+				if (product > MAX_ULONG)
+					return P_FALSE(xdrs, p);
+
+				b->p_batch_data.cstr_length = (ULONG)product;
+				b->p_batch_data.alloc(xdrs);
 			}
 
 			RMessage* message = statement->rsr_buffer;
-			if (!message)
+			if (!message || !b->p_batch_data.cstr_address)
 				return P_FALSE(xdrs, p);
 			statement->rsr_buffer = message->msg_next;
 			message->msg_address = b->p_batch_data.cstr_address;
@@ -984,6 +1021,9 @@ bool_t xdr_protocol(RemoteXdr* xdrs, PACKET* p)
 			}
 
 			if (!statement)
+				return P_FALSE(xdrs, p);
+
+			if (xdrs->x_op == XDR_DECODE && statement->rsr_batch_cs == nullptr)
 				return P_FALSE(xdrs, p);
 
 			LocalStatus ls;
@@ -1264,7 +1304,7 @@ ULONG xdr_protocol_overhead(P_OP op) noexcept
 }
 
 
-static bool alloc_cstring(RemoteXdr* xdrs, CSTRING* cstring)
+bool CSTRING::alloc(RemoteXdr* xdrs)
 {
 /**************************************
  *
@@ -1277,33 +1317,32 @@ static bool alloc_cstring(RemoteXdr* xdrs, CSTRING* cstring)
  *
  **************************************/
 
-	if (!cstring->cstr_length)
+	if (!cstr_length)
 	{
-		if (cstring->cstr_allocated)
-			*cstring->cstr_address = '\0';
+		if (cstr_allocated)
+			*cstr_address = '\0';
 		else
-			cstring->cstr_address = NULL;
+			cstr_address = NULL;
 
 		return true;
 	}
 
-	if (cstring->cstr_length > cstring->cstr_allocated && cstring->cstr_allocated)
-	{
-		cstring->free(xdrs);
-	}
+	if (cstr_length > cstr_allocated && cstr_allocated)
+		free(xdrs);
 
-	if (!cstring->cstr_address)
+	if (!cstr_address)
 	{
-		// fb_assert(!cstring->cstr_allocated);
+		// fb_assert(!cstr_allocated);
 		try {
-			cstring->cstr_address = FB_NEW_POOL(*getDefaultMemoryPool()) UCHAR[cstring->cstr_length];
+			cstr_address = FB_NEW_POOL(*getDefaultMemoryPool()) UCHAR[cstr_length];
 		}
 		catch (const BadAlloc&) {
 			return false;
 		}
 
-		cstring->cstr_allocated = cstring->cstr_length;
-		DEBUG_XDR_ALLOC(xdrs, cstring, cstring->cstr_address, cstring->cstr_allocated);
+		cstr_allocated = cstr_length;
+		if (xdrs)
+			DEBUG_XDR_ALLOC(xdrs, this, cstr_address, cstr_allocated);
 	}
 
 	return true;
@@ -1426,7 +1465,7 @@ static bool_t xdr_cstring_with_limit( RemoteXdr* xdrs, CSTRING* cstring, ULONG l
 	case XDR_DECODE:
 		if (limit && cstring->cstr_length > limit)
 			return FALSE;
-		if (!alloc_cstring(xdrs, cstring))
+		if (!cstring->alloc(xdrs))
 			return FALSE;
 		if (!xdrs->x_getbytes(reinterpret_cast<SCHAR*>(cstring->cstr_address), cstring->cstr_length))
 			return FALSE;
@@ -1540,7 +1579,7 @@ static bool_t xdr_longs( RemoteXdr* xdrs, CSTRING* cstring)
 		break;
 
 	case XDR_DECODE:
-		if (!alloc_cstring(xdrs, cstring))
+		if (!cstring->alloc(xdrs))
 			return FALSE;
 		break;
 
@@ -2183,8 +2222,16 @@ static bool_t xdr_trrq_blr(RemoteXdr* xdrs, CSTRING* blr)
 
 	// We care about all receives and sends from fetch
 
-	if (xdrs->x_op == XDR_FREE || xdrs->x_op == XDR_ENCODE)
+	if (xdrs->x_op == XDR_ENCODE)
 		return TRUE;
+	else if (xdrs->x_op == XDR_FREE)
+	{
+		Rpr* procedure = xdrs->x_public->port_rpr;
+		if (procedure)
+			procedure->clear();
+
+		return TRUE;
+	}
 
 	rem_port* port = xdrs->x_public;
 	Rpr* procedure = port->port_rpr;
@@ -2431,7 +2478,7 @@ private:
 		return TRUE;
 
 	if (xdrs->x_op == XDR_DECODE)
-		alloc_cstring(xdrs, strmPortion);
+		strmPortion->alloc(xdrs);
 
 	flow.streamPtr = strmPortion->cstr_address;
 	if (IPTR(flow.streamPtr) % localStrm.alignment != 0)
@@ -2488,7 +2535,8 @@ private:
 			flow.newBlob(*blobSize, *bpbSize);
 			localStrm.curBpb.clear();
 
-			if (!flow.bpbSize)
+			// A zero BLOB ID continues the preceding BLOB; keep its decoded kind.
+			if (!flow.bpbSize && (batchBlobId->gds_quad_high || batchBlobId->gds_quad_low))
 				localStrm.segmented = statement->rsr_batch_flags & (1 << Jrd::DsqlBatch::FLAG_DEFAULT_SEGMENTED);
 
 			continue;

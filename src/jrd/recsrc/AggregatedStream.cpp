@@ -96,6 +96,9 @@ void BaseAggWinStream<ThisType, NextType>::close(thread_db* tdbb) const
 
 	if (impure->irsb_flags & irsb_open)
 	{
+		if (m_groupMap)
+			aggFinish(tdbb, request, m_groupMap);
+
 		impure->irsb_flags &= ~irsb_open;
 
 		m_next->close(tdbb);
@@ -175,7 +178,10 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
 			}
 		}
 		else
+		{
 			cacheValues(tdbb, request, m_group, impure->groupValues, DummyAdjustFunctor());
+			static_cast<const ThisType*>(this)->groupRecord(tdbb, request, true);
+		}
 
 		// Loop thru records until either a value change or EOF
 
@@ -190,6 +196,8 @@ bool BaseAggWinStream<ThisType, NextType>::evaluateGroup(thread_db* tdbb) const
 
 				if (lookForChange(tdbb, request, m_group, NULL, impure->groupValues))
 					impure->state = STATE_FETCHED;
+				else
+					static_cast<const ThisType*>(this)->groupRecord(tdbb, request, false);
 			}
 			else
 				impure->state = STATE_EOF;

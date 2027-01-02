@@ -19,6 +19,7 @@
  */
 
 #include "firebird.h"
+#include "../dsql/AggNodes.h"
 #include "../dsql/DsqlCompilerScratch.h"
 #include "../dsql/DdlNodes.h"
 #include "../dsql/ExprNodes.h"
@@ -141,7 +142,7 @@ std::variant<std::monostate, dsql_prc*, dsql_rel*, dsql_udf*> DsqlCompilerScratc
 		}
 	}
 
-	// search packaged routine in the same package: name, same_package.name
+	// search packaged routine or packaged table in the same package: name, same_package.name
 	if (notFound() &&
 		package.object.hasData() &&
 		name.package.isEmpty() &&
@@ -152,6 +153,9 @@ std::variant<std::monostate, dsql_prc*, dsql_rel*, dsql_udf*> DsqlCompilerScratc
 
 		if (searchProcedures)
 			setObject(METD_get_procedure(getTransaction(), this, routineName));
+
+		if (searchRelations)
+			setObject(METD_get_relation(getTransaction(), this, routineName));
 
 		if (searchFunctions)
 			setObject(METD_get_function(getTransaction(), this, routineName));
@@ -174,7 +178,7 @@ std::variant<std::monostate, dsql_prc*, dsql_rel*, dsql_udf*> DsqlCompilerScratc
 			setObject(METD_get_function(getTransaction(), this, qualifiedName));
 	}
 
-	// search packaged routine: name1%package.name2, name1.name2.name3
+	// search packaged routine or packaged table: name1%package.name2, name1.name2.name3
 	if (notFound() &&
 		name.package.hasData())
 	{
@@ -184,11 +188,14 @@ std::variant<std::monostate, dsql_prc*, dsql_rel*, dsql_udf*> DsqlCompilerScratc
 		if (searchProcedures)
 			setObject(METD_get_procedure(getTransaction(), this, qualifiedName));
 
+		if (searchRelations)
+			setObject(METD_get_relation(getTransaction(), this, qualifiedName));
+
 		if (searchFunctions)
 			setObject(METD_get_function(getTransaction(), this, qualifiedName));
 	}
 
-	// search packaged routine: name1.name2
+	// search packaged routine or LTT: name1.name2
 	if (notFound() &&
 		!name.isUnambiguous() &&
 		name.schema.hasData() &&
@@ -199,6 +206,9 @@ std::variant<std::monostate, dsql_prc*, dsql_rel*, dsql_udf*> DsqlCompilerScratc
 
 		if (searchProcedures)
 			setObject(METD_get_procedure(getTransaction(), this, qualifiedName));
+
+		if (searchRelations)
+			setObject(METD_get_relation(getTransaction(), this, qualifiedName));
 
 		if (searchFunctions)
 			setObject(METD_get_function(getTransaction(), this, qualifiedName));
@@ -473,29 +483,45 @@ void DsqlCompilerScratch::putLocalVariableInit(dsql_var* variable, const Declare
 	}
 }
 
-// Put maps in subroutines for outer variables/parameters usage.
+// Put maps in subroutines for outer objects usage.
+// It may be called more than once, putting only the maps not already put. That is used before
+// the local declarations, as the maps must be known before the nodes referencing them.
 void DsqlCompilerScratch::putOuterMaps()
 {
-	if (!outerMessagesMap.count() && !outerVarsMap.count())
-		return;
+	bool started = false;
 
-	appendUChar(blr_outer_map);
-
-	for (auto& [inner, outer] : outerVarsMap)
+	const auto putMaps = [&](UCHAR subCode, const NonPooledMap<USHORT, USHORT>& map)
 	{
-		appendUChar(blr_outer_map_variable);
-		appendUShort(inner);
-		appendUShort(outer);
-	}
+		for (const auto& [outer, inner] : map)
+		{
+			const ULONG key = (ULONG(subCode) << 16) | outer;
+			FB_SIZE_T pos;
 
-	for (auto& [inner, outer] : outerMessagesMap)
-	{
-		appendUChar(blr_outer_map_message);
-		appendUShort(inner);
-		appendUShort(outer);
-	}
+			if (emittedOuterMaps.find(key, pos))
+				continue;
 
-	appendUChar(blr_end);
+			emittedOuterMaps.insert(pos, key);
+
+			if (!started)
+			{
+				appendUChar(blr_outer_map);
+				started = true;
+			}
+
+			appendUChar(subCode);
+			appendUShort(outer);
+			appendUShort(inner);
+		}
+	};
+
+	putMaps(blr_outer_map_context, outerContextsMap);
+	putMaps(blr_outer_map_variable, outerVarsMap);
+	putMaps(blr_outer_map_message, outerMessagesMap);
+	putMaps(blr_outer_map_local_table, outerLocalTablesMap);
+	putMaps(blr_outer_map_cursor, outerCursorsMap);
+
+	if (started)
+		appendUChar(blr_end);
 }
 
 // Make a variable.
@@ -541,6 +567,124 @@ dsql_var* DsqlCompilerScratch::resolveVariable(const MetaName& varName)
 	}
 
 	return NULL;
+}
+
+DeclareLocalTableNode* DsqlCompilerScratch::getLocalTable(const MetaName& name, bool* outerDecl)
+{
+	DeclareLocalTableNode* table = nullptr;
+	localTableNames.get(name, table);
+
+	if (outerDecl)
+		*outerDecl = false;
+
+	if (!table && mainScratch)
+	{
+		table = mainScratch->getLocalTable(name);
+
+		if (table && outerDecl)
+			*outerDecl = true;
+	}
+
+	return table;
+}
+
+USHORT DsqlCompilerScratch::getOuterLocalTableNumber(USHORT tableNumber)
+{
+	if (const auto innerNumber = outerLocalTablesMap.get(tableNumber))
+		return *innerNumber;
+
+	const auto innerNumber = localTableNumber++;
+	outerLocalTablesMap.put(tableNumber, innerNumber);
+
+	return innerNumber;
+}
+
+DeclareCursorNode* DsqlCompilerScratch::getCursor(const MetaName& name, USHORT mask) const
+{
+	for (const auto cursor : cursors)
+	{
+		if (cursor->dsqlName == name && (cursor->dsqlCursorType & mask))
+			return cursor;
+	}
+
+	return nullptr;
+}
+
+USHORT DsqlCompilerScratch::getOuterCursorNumber(USHORT outerNumber)
+{
+	if (const auto innerNumber = outerCursorsMap.get(outerNumber))
+		return *innerNumber;
+
+	const auto innerNumber = cursorNumber++;
+	outerCursorsMap.put(outerNumber, innerNumber);
+
+	return innerNumber;
+}
+
+// Map a context of the main routine to an inner one, to be used in the sub-routine.
+void DsqlCompilerScratch::putOuterContext(USHORT outerNumber)
+{
+	if (!outerContextsMap.exist(outerNumber))
+		outerContextsMap.put(outerNumber, contextNumber++);
+}
+
+// Map a variable or parameter of the main routine to be used in the sub-routine.
+void DsqlCompilerScratch::putOuterVariable(dsql_var* variable)
+{
+	fb_assert(mainScratch);
+
+	const bool isExecBlock = mainScratch->flags & DsqlCompilerScratch::FLAG_EXEC_BLOCK;
+
+	if (variable->type == dsql_var::TYPE_INPUT && !isExecBlock)
+	{
+		if (!outerMessagesMap.exist(variable->msgNumber))
+		{
+			// 0 = input, 1 = output. Start outer messages with 2.
+			outerMessagesMap.put(variable->msgNumber, static_cast<USHORT>(2 + outerMessagesMap.count()));
+		}
+	}
+	else
+	{
+		if (!outerVarsMap.exist(variable->number))
+			outerVarsMap.put(variable->number, reserveVarNumber());
+	}
+}
+
+// Get the context number to be generated in BLR.
+// When generating a main routine node in a sub-routine, the cursor contexts and the contexts
+// of the main routine itself (NEW/OLD in triggers) are mapped by blr_outer_map_context and the
+// others (declared by the node itself) are renumbered.
+USHORT DsqlCompilerScratch::remapContext(USHORT number)
+{
+	if (!outerContextsRemap)
+		return number;
+
+	if (const auto inner = outerContextsMap.get(number))
+		return *inner;
+
+	if (const auto inner = outerLocalContextsMap.get(number))
+		return *inner;
+
+	fb_assert(mainScratch);
+
+	for (DsqlContextStack::const_iterator i(*mainScratch->context); i.hasData(); ++i)
+	{
+		if (i.object()->ctx_context == number)
+		{
+			putOuterContext(number);
+			return *outerContextsMap.get(number);
+		}
+	}
+
+	const USHORT inner = contextNumber++;
+	outerLocalContextsMap.put(number, inner);
+
+	return inner;
+}
+
+void DsqlCompilerScratch::putLocalTable(DeclareLocalTableNode* table)
+{
+	localTableNames.put(table->dsqlName, table);
 }
 
 // Generate BLR for a return.
@@ -629,6 +773,201 @@ void DsqlCompilerScratch::genParameters(Array<NestConst<ParameterClause> >& para
 	// Add slot for EOS.
 	appendUChar(blr_short);
 	appendUChar(0);
+}
+
+void DsqlCompilerScratch::compileAggregateFunction(Array<NestConst<ParameterClause> >& parameters,
+	ParameterClause* returnParameter, NestConst<LocalDeclarationsNode>& localDeclList,
+	NestConst<StmtNode>& aggregateOnStartBody, NestConst<StmtNode>& aggregateOnAccumulateBody,
+	NestConst<StmtNode>& aggregateOnGroupBody, NestConst<StmtNode>& aggregateOnFinishBody,
+	bool reserveInitialReturnVarNumber)
+{
+	beginDebug();
+	getBlrData().clear();
+
+	if (isVersion4())
+		appendUChar(blr_version4);
+	else
+		appendUChar(blr_version5);
+
+	appendUChar(blr_begin);
+
+	appendUChar(blr_message);
+	appendUChar(CustomAggNode::MESSAGE_ACCUMULATE);
+	appendUShort(2 * parameters.getCount());
+
+	for (FB_SIZE_T i = 0; i < parameters.getCount(); ++i)
+	{
+		ParameterClause* parameter = parameters[i];
+		putDebugArgument(fb_dbg_arg_input, i, parameter->name.c_str());
+		putType(parameter->type, true);
+
+		// Add slot for null flag (parameter2).
+		appendUChar(blr_short);
+		appendUChar(0);
+
+		makeVariable(parameter->type, parameter->name.c_str(),
+			dsql_var::TYPE_INPUT, CustomAggNode::MESSAGE_ACCUMULATE, (USHORT) (2 * i), 0);
+	}
+
+	appendUChar(blr_message);
+	appendUChar(CustomAggNode::MESSAGE_OUTPUT);
+	appendUShort(3);
+
+	putDebugArgument(fb_dbg_arg_output, 0, returnParameter->name.c_str());
+	putType(returnParameter->type, true);
+
+	// Add slot for null flag (parameter2).
+	appendUChar(blr_short);
+	appendUChar(0);
+
+	makeVariable(returnParameter->type, returnParameter->name.c_str(),
+		dsql_var::TYPE_OUTPUT, CustomAggNode::MESSAGE_OUTPUT, 0, 0);
+
+	if (reserveInitialReturnVarNumber)
+		reserveInitialVarNumbers(1);
+
+	// Add slot for EOS.
+	appendUChar(blr_short);
+	appendUChar(0);
+
+	const auto genEmptyMessage = [this](UCHAR number)
+	{
+		appendUChar(blr_message);
+		appendUChar(number);
+		appendUShort(0);
+	};
+
+	genEmptyMessage(CustomAggNode::MESSAGE_START);
+	genEmptyMessage(CustomAggNode::MESSAGE_GROUP);
+	genEmptyMessage(CustomAggNode::MESSAGE_FINISH);
+
+	appendUChar(blr_begin);
+
+	for (const auto variable : outputVariables)
+		putLocalVariable(variable);
+
+	setPsql(true);
+
+	if (localDeclList)
+	{
+		localDeclList = localDeclList->dsqlPass(this);
+
+		// Outer objects used in the declarations should be mapped before them.
+		putOuterMaps();
+		localDeclList->genBlr(this);
+	}
+
+	loopLevel = 0;
+	cursorNumber = 0;
+
+	const auto compileBody = [this](NestConst<StmtNode>& body, AggregateFunctionPhase phase)
+	{
+		if (!body)
+			return;
+
+		AutoSetRestore<std::optional<AggregateFunctionPhase>> autoAggregatePhase(
+			&aggregatePhase, phase);
+		body = body->dsqlPass(this);
+	};
+
+	compileBody(aggregateOnStartBody, AggregateFunctionPhase::START);
+	compileBody(aggregateOnAccumulateBody, AggregateFunctionPhase::ACCUMULATE);
+	compileBody(aggregateOnGroupBody, AggregateFunctionPhase::GROUP);
+	compileBody(aggregateOnFinishBody, AggregateFunctionPhase::FINISH);
+
+	putOuterMaps();
+	GEN_hidden_variables(this);
+
+	const auto genReceive = [this, &parameters](UCHAR message, StmtNode* body, bool validateInputs)
+	{
+		appendUChar(blr_receive);
+		appendUChar(message);
+		appendUChar(blr_begin);
+
+		if (validateInputs)
+		{
+			for (unsigned i = 0; i < parameters.getCount(); ++i)
+			{
+				ParameterClause* parameter = parameters[i];
+
+				if (parameter->type->fullDomain || parameter->type->notNull)
+				{
+					// ASF: To validate input parameters we need only to read its value.
+					// Assigning it to null is an easy way to do this.
+					appendUChar(blr_assignment);
+					appendUChar(blr_parameter2);
+					appendUChar(CustomAggNode::MESSAGE_ACCUMULATE);
+					appendUShort(i * 2);
+					appendUShort(i * 2 + 1);
+					appendUChar(blr_null);
+				}
+			}
+		}
+
+		if (body)
+		{
+			appendUChar(blr_label);
+			appendUChar(0);
+			appendUChar(blr_begin);
+
+			AutoSetRestore<bool> autoAggregatePhaseReturn(&aggregatePhaseReturn, true);
+			AutoSetRestore<USHORT> autoAggregatePhaseLabel(&aggregatePhaseLabel, 0);
+
+			body->genBlr(this);
+
+			appendUChar(blr_end);
+		}
+
+		appendUChar(blr_send);
+		appendUChar(CustomAggNode::MESSAGE_OUTPUT);
+		appendUChar(blr_begin);
+
+		for (const auto variable : outputVariables)
+		{
+			appendUChar(blr_assignment);
+			appendUChar(blr_variable);
+			appendUShort(variable->number);
+			appendUChar(blr_parameter2);
+			appendUChar(variable->msgNumber);
+			appendUShort(variable->msgItem);
+			appendUShort(variable->msgItem + 1);
+		}
+
+		appendUChar(blr_continue_loop);
+		appendUChar(1);
+		appendUChar(blr_end);
+		appendUChar(blr_end);
+	};
+
+	appendUChar(blr_label);
+	appendUChar(1);
+	appendUChar(blr_loop);
+	appendUChar(blr_begin);
+
+	for (const auto variable : outputVariables)
+	{
+		appendUChar(blr_assignment);
+		appendUChar(blr_null);
+		appendUChar(blr_variable);
+		appendUShort(variable->number);
+	}
+
+	appendUChar(blr_select);
+
+	genReceive(CustomAggNode::MESSAGE_START, aggregateOnStartBody, false);
+	genReceive(CustomAggNode::MESSAGE_ACCUMULATE, aggregateOnAccumulateBody, true);
+	genReceive(CustomAggNode::MESSAGE_GROUP, aggregateOnGroupBody, false);
+	genReceive(CustomAggNode::MESSAGE_FINISH, aggregateOnFinishBody, false);
+
+	appendUChar(blr_end);
+	appendUChar(blr_end);
+
+	getDsqlStatement()->setType(DsqlStatement::TYPE_DDL);
+	appendUChar(blr_end);
+	appendUChar(blr_end);
+	appendUChar(blr_eoc);
+
+	endDebug();
 }
 
 void DsqlCompilerScratch::addCTEs(WithClause* withClause)

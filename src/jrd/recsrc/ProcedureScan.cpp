@@ -44,7 +44,7 @@ using namespace Jrd;
 ProcedureScan::ProcedureScan(thread_db* tdbb, CompilerScratch* csb, const string& alias, StreamType stream,
 							 const SubRoutine<jrd_prc>& procedure, const ValueListNode* sourceList,
 							 const ValueListNode* targetList, MessageNode* message)
-	: RecordStream(csb, stream, procedure(tdbb)->prc_record_format), m_alias(csb->csb_pool, alias),
+	: RecordStream(csb, stream, procedure(tdbb)->getRecordFormat()), m_alias(csb->csb_pool, alias),
 	  m_procedure(procedure), m_sourceList(sourceList), m_targetList(targetList), m_message(message)
 {
 	m_impure = csb->allocImpure<Impure>();
@@ -81,7 +81,7 @@ void ProcedureScan::internalOpen(thread_db* tdbb) const
 	// ProcedureScan was created. Here it is not the right place to check if new format is
 	// compatible with caller's expectations, so we just use correct (possible new) format.
 
-	m_format = proc->prc_record_format;
+	m_format = proc->getRecordFormat();
 
 	Impure* const impure = request->getImpure<Impure>(m_impure);
 
@@ -242,7 +242,7 @@ bool ProcedureScan::internalGetRecord(thread_db* tdbb) const
 
 	trace.fetch(false, ITracePlugin::RESULT_SUCCESS);
 
-	fb_assert(m_format == proc->prc_record_format);
+	fb_assert(m_format == proc->getRecordFormat());
 
 	for (USHORT i = 0; i < m_format->fmt_count; i++)
 	{

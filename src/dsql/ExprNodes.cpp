@@ -26,6 +26,7 @@
 #include "../common/classes/FpeControl.h"
 #include "../common/classes/VaryStr.h"
 #include "../common/CvtFormat.h"
+#include "../dsql/AggNodes.h"
 #include "../dsql/ExprNodes.h"
 #include "../dsql/BoolNodes.h"
 #include "../dsql/StmtNodes.h"
@@ -66,6 +67,8 @@
 #include "../jrd/trace/TraceManager.h"
 #include "../jrd/trace/TraceObjects.h"
 #include "../jrd/trace/TraceJrdHelpers.h"
+
+#include "../dsql/PackageNodes.h"
 
 using namespace Firebird;
 using namespace Jrd;
@@ -464,6 +467,23 @@ void ExprNode::collectStreams(SortedStreamList& streamList) const
 		if (*i)
 			(*i)->collectStreams(streamList);
 	}
+}
+
+bool ExprNode::isChildrenConstant() const
+{
+	NodeRefsHolder holder;
+	getChildren(holder, false);
+
+	for (auto i : holder.refs)
+	{
+		if (*i == nullptr)
+			continue;
+
+		if (!(*i)->constant())
+			return false;
+	}
+
+	return true;
 }
 
 bool ExprNode::computable(CompilerScratch* csb, StreamType stream,
@@ -2464,8 +2484,8 @@ dsc* ArithmeticNode::multiplyDialect3(const dsc* desc, impure_value* value) cons
 	need a trial-division to be sure the multiply won't overflow.
 	*/
 
-	const FB_UINT64 u1 = (i1 >= 0) ? i1 : -i1;	// abs(i1)
-	const FB_UINT64 u2 = (i2 >= 0) ? i2 : -i2;	// abs(i2)
+	const FB_UINT64 u1 = fb_utils::abs64(i1);
+	const FB_UINT64 u2 = fb_utils::abs64(i2);
 	// largest product
 	const FB_UINT64 u_limit = ((i1 ^ i2) >= 0) ? MAX_SINT64 : (FB_UINT64) MAX_SINT64 + 1;
 
@@ -3304,7 +3324,11 @@ void AtNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	else if (dateTimeDesc.isTimeStamp())
 		desc->makeTimestampTz();
 	else
-		ERRD_post(Arg::Gds(isc_expression_eval_err));	//// TODO: more info
+	{
+		ERRD_post(Arg::Gds(isc_expression_eval_err) <<
+			Arg::Gds(isc_at_arg_mustbe_time_timestamp) <<
+			Arg::Str(DSC_dtype_tostring(dateTimeDesc.dsc_dtype)));
+	}
 
 	desc->setNullable(dateTimeDesc.isNullable() || (zoneArg && zoneDesc.isNullable()));
 }
@@ -3322,6 +3346,14 @@ void AtNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 		desc->makeTimeTz();
 	else if (dateTimeDesc.isTimeStamp())
 		desc->makeTimestampTz();
+	else if (dateTimeDesc.isUnknown() || dateTimeDesc.isNull())
+		desc->clear();
+	else
+	{
+		ERR_post(Arg::Gds(isc_expression_eval_err) <<
+			Arg::Gds(isc_at_arg_mustbe_time_timestamp) <<
+			Arg::Str(DSC_dtype_tostring(dateTimeDesc.dsc_dtype)));
+	}
 
 	desc->setNullable(dateTimeDesc.isNullable() || (zoneArg && zoneDesc.isNullable()));
 }
@@ -3385,7 +3417,11 @@ dsc* AtNode::execute(thread_db* tdbb, Request* request) const
 		impure->vlu_misc.vlu_sql_time_tz.time_zone = zone;
 	}
 	else
-		ERR_post(Arg::Gds(isc_expression_eval_err));	//// TODO: more info
+	{
+		ERR_post(Arg::Gds(isc_expression_eval_err) <<
+			Arg::Gds(isc_at_arg_mustbe_time_timestamp) <<
+			Arg::Str(DSC_dtype_tostring(dateTimeDesc->dsc_dtype)));
+	}
 
 	return &impure->vlu_desc;
 }
@@ -3541,6 +3577,9 @@ string CastNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* CastNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
+	if (format.length() > MAX_UCHAR)
+		Arg::Gds(isc_too_long_format_string).raise();
+
 	CastNode* node = FB_NEW_POOL(dsqlScratch->getPool()) CastNode(dsqlScratch->getPool());
 	node->dsqlAlias = dsqlAlias;
 	node->source = doDsqlPass(dsqlScratch, source);
@@ -3563,10 +3602,18 @@ void CastNode::setParameterName(dsql_par* parameter) const
 	parameter->par_name = parameter->par_alias = dsqlAlias;
 }
 
-bool CastNode::setParameterType(DsqlCompilerScratch* /*dsqlScratch*/,
+bool CastNode::setParameterType(DsqlCompilerScratch* dsqlScratch,
 	std::function<void (dsc*)> /*makeDesc*/, bool /*forceVarChar*/)
 {
 	// ASF: Attention: CastNode::dsqlPass calls us with NULL node.
+
+	// The target type decides the parameters' type, so makeDesc and forceVarChar aren't used.
+	const auto makeTargetDesc = [this] (dsc* desc)
+		{
+			DsqlDescMaker::fromField(desc, dsqlField);
+			if (!dsqlField->fullDomain)
+				desc->setNullable(true);
+		};
 
 	ParameterNode* paramNode = nodeAs<ParameterNode>(source);
 
@@ -3577,11 +3624,22 @@ bool CastNode::setParameterType(DsqlCompilerScratch* /*dsqlScratch*/,
 		if (parameter)
 		{
 			parameter->par_node = source;
-			DsqlDescMaker::fromField(&parameter->par_desc, dsqlField);
-			if (!dsqlField->fullDomain)
-				parameter->par_desc.setNullable(true);
+			makeTargetDesc(&parameter->par_desc);
 			return true;
 		}
+	}
+	else if (source && format.isEmpty() &&
+		!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_NAMED_PARAMS))
+	{
+		// Hand the target type to the parameters of a source whose type is still unknown,
+		// e.g. CASE/IIF/DECODE with only parameter results. Not with FORMAT, where the source's
+		// type isn't the target's, nor with named parameters, where a later use of the name
+		// would be merged with this type instead of deciding it.
+		dsc sourceDesc;
+		DsqlDescMaker::fromNode(dsqlScratch, &sourceDesc, source);
+
+		if (sourceDesc.isUnknown())
+			return PASS1_set_parameter_type(dsqlScratch, source, makeTargetDesc, false);
 	}
 
 	return false;
@@ -4843,6 +4901,145 @@ ValueExprNode* CurrentUserNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 //--------------------
 
 
+string DsqlOuterCursorFieldNode::internalPrint(NodePrinter& printer) const
+{
+	ValueExprNode::internalPrint(printer);
+
+	NODE_PRINT(printer, item);
+	NODE_PRINT(printer, dsqlDesc);
+
+	return "DsqlOuterCursorFieldNode";
+}
+
+ValueExprNode* DsqlOuterCursorFieldNode::dsqlPass(DsqlCompilerScratch* /*dsqlScratch*/)
+{
+	return this;
+}
+
+void DsqlOuterCursorFieldNode::setParameterName(dsql_par* parameter) const
+{
+	item->setParameterName(parameter);
+}
+
+void DsqlOuterCursorFieldNode::genBlr(DsqlCompilerScratch* dsqlScratch)
+{
+	fb_assert(dsqlScratch->mainScratch && !dsqlScratch->outerContextsRemap);
+
+	AutoSetRestore<bool> autoRemap(&dsqlScratch->outerContextsRemap, true);
+
+	// Contexts declared by the item itself (in sub-queries) are renumbered once and the same
+	// numbers are used in all its usages, as done in the main routine. The engine accepts the
+	// reuse, as the item is generated inside blr_derived_expr.
+	GEN_expr(dsqlScratch, item);
+}
+
+// Create a reference to a select list item of an explicit cursor of the main routine.
+DsqlOuterCursorFieldNode* DsqlOuterCursorFieldNode::create(DsqlCompilerScratch* dsqlScratch,
+	const DeclareCursorNode* cursor, ValueExprNode* item)
+{
+	fb_assert(dsqlScratch->mainScratch);
+
+	const auto cursorContext = cursor->rse->dsqlContext;
+	fb_assert(cursorContext);
+
+	// Map the contexts of the cursor, which are used by its select list items.
+
+	for (DsqlContextStack::const_iterator i(cursorContext->ctx_main_derived_contexts); i.hasData(); ++i)
+	{
+		const auto context = i.object();
+
+		dsqlScratch->putOuterContext(context->ctx_context);
+
+		for (const auto winMap : context->ctx_win_maps)
+			dsqlScratch->putOuterContext(winMap->context);
+	}
+
+	MemoryPool& pool = dsqlScratch->getPool();
+
+	const auto node = FB_NEW_POOL(pool) DsqlOuterCursorFieldNode(pool, item);
+	DsqlDescMaker::fromNode(dsqlScratch->mainScratch, &node->dsqlDesc, item);
+	node->putOuterReferences(dsqlScratch);
+
+	return node;
+}
+
+// Main routine objects (variables, parameters and local tables) referenced by the item must be
+// mapped by blr_outer_map, which is generated before the sub-routine body BLR. So the item BLR
+// is generated here, during the sub-routine body dsqlPass, only to register them, and discarded.
+void DsqlOuterCursorFieldNode::putOuterReferences(DsqlCompilerScratch* dsqlScratch)
+{
+	auto& blrData = dsqlScratch->getBlrData();
+	auto& debugData = dsqlScratch->getDebugData();
+	const auto blrLength = blrData.getCount();
+	const auto debugLength = debugData.getCount();
+
+	SortedArray<USHORT> previousOuterContexts;
+
+	for (const auto& [outer, inner] : dsqlScratch->outerContextsMap)
+		previousOuterContexts.add(outer);
+
+	SortedArray<USHORT> previousLocalContexts;
+
+	for (const auto& [outer, inner] : dsqlScratch->outerLocalContextsMap)
+		previousLocalContexts.add(outer);
+
+	{	// scope
+		// Contexts declared by the item are renumbered again when it's really generated.
+		AutoSaveRestore<USHORT> autoContextNumber(&dsqlScratch->contextNumber);
+
+		genBlr(dsqlScratch);
+
+		blrData.shrink(blrLength);
+		debugData.shrink(debugLength);
+	}
+
+	// Forget the local contexts numbered by the dry run, as their inner numbers were released.
+
+	HalfStaticArray<USHORT, 4> newLocalContexts;
+
+	for (const auto& [outer, inner] : dsqlScratch->outerLocalContextsMap)
+	{
+		if (!previousLocalContexts.exist(outer))
+			newLocalContexts.add(outer);
+	}
+
+	for (const auto outer : newLocalContexts)
+		dsqlScratch->outerLocalContextsMap.remove(outer);
+
+	// Main routine contexts found by the item generation (NEW/OLD in triggers) are kept mapped,
+	// but their inner numbers may conflict with the restored context number, so map them again.
+
+	HalfStaticArray<USHORT, 4> newOuterContexts;
+
+	for (const auto& [outer, inner] : dsqlScratch->outerContextsMap)
+	{
+		if (!previousOuterContexts.exist(outer))
+			newOuterContexts.add(outer);
+	}
+
+	for (const auto outer : newOuterContexts)
+	{
+		dsqlScratch->outerContextsMap.remove(outer);
+		dsqlScratch->putOuterContext(outer);
+	}
+}
+
+void DsqlOuterCursorFieldNode::make(DsqlCompilerScratch* /*dsqlScratch*/, dsc* desc)
+{
+	*desc = dsqlDesc;
+}
+
+bool DsqlOuterCursorFieldNode::dsqlMatch(DsqlCompilerScratch* /*dsqlScratch*/, const ExprNode* other,
+	bool /*ignoreMapCast*/) const
+{
+	const auto o = nodeAs<DsqlOuterCursorFieldNode>(other);
+	return o && item == o->item;
+}
+
+
+//--------------------
+
+
 static RegisterNode<DecodeNode> regDecodeNode({blr_decode});
 
 DmlNode* DecodeNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR /*blrOp*/)
@@ -5266,6 +5463,16 @@ ValueExprNode* DefaultNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 //--------------------
 
 
+// Check if a cursor is open and positioned.
+static void checkCursorState(Request* request, USHORT cursorNumber)
+{
+	// A sub-routine may be called before the declaration of a main routine cursor is executed.
+	if (cursorNumber >= request->req_cursors.getCount() || !request->req_cursors[cursorNumber])
+		status_exception::raise(Arg::Gds(isc_cursor_not_open));
+
+	request->req_cursors[cursorNumber]->checkState(request);
+}
+
 static RegisterNode<DerivedExprNode> regDerivedExprNode({blr_derived_expr});
 
 DmlNode* DerivedExprNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR /*blrOp*/)
@@ -5281,7 +5488,16 @@ DmlNode* DerivedExprNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScrat
 		node->internalStreamList.add(csb->csb_rpt[n].csb_stream);
 	}
 
+	// References to explicit cursor fields generate the cursor select list item again, so its
+	// sub-queries contexts are already in use. Reuse their streams, as done for FETCH INTO.
+	// This applies to any BLR (main routine or subroutine), so blr_derived_expr does not
+	// reject reused contexts, the same relaxed validation as FETCH INTO.
+	const auto savedReuseContext = csb->csb_g_flags & csb_reuse_context;
+	csb->csb_g_flags |= csb_reuse_context;
+
 	node->arg = PAR_parse_value(tdbb, csb);
+
+	csb->csb_g_flags = (csb->csb_g_flags & ~csb_reuse_context) | savedReuseContext;
 
 	return node;
 }
@@ -5417,19 +5633,41 @@ ValueExprNode* DerivedExprNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 	// As all streams belongs to the same cursor, we use only the first.
 	cursorNumber = csb->csb_rpt[internalStreamList[0]].csb_cursor_number;
 
+	// Streams of a main routine cursor used in a sub-routine.
+	if (csb->csb_rpt[internalStreamList[0]].csb_outer_stream.has_value())
+	{
+		outerStreamList.clear();
+
+		for (const auto i : internalStreamList)
+		{
+			const auto outerStream = csb->csb_rpt[i].csb_outer_stream;
+
+			if (!outerStream.has_value())
+			{
+				fb_assert(false);
+				ERR_post(Arg::Gds(isc_random) << "Invalid blr_derived_expr: mixed outer and inner streams");
+			}
+
+			outerStreamList.add(outerStream.value());
+		}
+	}
+
 	return this;
 }
 
 dsc* DerivedExprNode::execute(thread_db* tdbb, Request* request) const
 {
+	const bool outer = outerStreamList.hasData();
+	const auto rpbRequest = outer ? request->getMainRequest() : request;
+
 	if (cursorNumber.has_value())
-		request->req_cursors[cursorNumber.value()]->checkState(request);
+		checkCursorState(rpbRequest, cursorNumber.value());
 
 	dsc* value = NULL;
 
-	for (const auto i : internalStreamList)
+	for (const auto i : (outer ? outerStreamList : internalStreamList))
 	{
-		if (request->req_rpb[i].rpb_number.isValid())
+		if (rpbRequest->req_rpb[i].rpb_number.isValid())
 		{
 			value = EVL_expr(tdbb, request, arg);
 			break;
@@ -6026,6 +6264,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	MetaName name;
 	SSHORT id;
 	const StreamType stream = csb->csb_rpt[context].csb_stream;
+	const CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
 	bool is_column = false;
 	bool byId = false;
 
@@ -6037,8 +6276,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 	}
 	else if (blrOp == blr_field)
 	{
-		CompilerScratch::csb_repeat* tail = &csb->csb_rpt[stream];
-		jrd_prc* procedure = tail->csb_procedure(tdbb);
+		const jrd_prc* procedure = tail->csb_procedure(tdbb);
 
 		if (procedure)
 		{
@@ -6109,7 +6347,7 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 
 	if (is_column)
 	{
-		const jrd_rel* const temp_rel = csb->csb_rpt[stream].csb_relation(tdbb);
+		const jrd_rel* const temp_rel = tail->csb_relation(tdbb);
 
 		if (temp_rel)
 		{
@@ -6121,6 +6359,14 @@ DmlNode* FieldNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* cs
 				if (temp_rel->isSystem())
 					return NullNode::instance();
 			}
+		}
+		else if (!(csb->csb_rpt[context].csb_flags & csb_used) && !(tail->csb_flags & csb_used))
+		{
+			// PAR_context sets csb_used in the element of the context, not of the stream.
+			// The test of the stream element stays: DSQL can make a field of a context
+			// that is not declared (a window with a subquery in PARTITION BY inside HAVING),
+			// such a statement worked before this check.
+			PAR_error(csb, Arg::Gds(isc_ctxnotdef));
 		}
 	}
 
@@ -6448,6 +6694,41 @@ ValueExprNode* FieldNode::internalDsqlPass(DsqlCompilerScratch* dsqlScratch, Rec
 		}
 	}
 
+	// Use context to check conflicts beween <relation>.<field> and <package>.<constant>
+	dsql_ctx packageContext(dsqlScratch->getPool());
+	{ // Constants
+
+		QualifiedName constantName(dsqlName,
+			dsqlQualifier.schema.hasData() ? dsqlQualifier.schema : dsqlScratch->package.schema,
+			dsqlQualifier.object.hasData() ? dsqlQualifier.object : dsqlScratch->package.object);
+
+		if (constantName.package.hasData())
+		{
+			dsqlScratch->qualifyExistingName(constantName, obj_package_constant);
+
+			dsc constantDsc{};
+			if (PackageReferenceNode::constantExists(tdbb, constantName, &constantDsc))
+			{
+				// Alias is a package name, not a constant
+				packageContext.ctx_alias.push(QualifiedName(constantName.package, constantName.schema));
+				packageContext.ctx_flags |= CTX_package;
+				ambiguousCtxStack.push(&packageContext);
+
+				MemoryPool& pool = dsqlScratch->getPool();
+				node = FB_NEW_POOL(pool) PackageReferenceNode(pool,
+					constantName, blr_pkg_reference_to_constant, constantDsc);
+			}
+		}
+	}
+
+	// Sub-routines may access fields of explicit cursors declared in the main routine,
+	// if the qualifier was not matched to a context of the sub-routine or a package.
+	if (!node && !done && dsqlName.hasData() && dsqlScratch->mainScratch &&
+		dsqlQualifier.object.hasData() && dsqlQualifier.schema.isEmpty() && dsqlQualifier.package.isEmpty())
+	{
+		node = resolveOuterCursorField(dsqlScratch);
+	}
+
 	// CVC: We can't return blindly if this is a check constraint, because there's
 	// the possibility of an invalid field that wasn't found. The multiple places that
 	// call this function pass1_field() don't expect a NULL pointer, hence will crash.
@@ -6463,6 +6744,44 @@ ValueExprNode* FieldNode::internalDsqlPass(DsqlCompilerScratch* dsqlScratch, Rec
 		PASS1_field_unknown(dsqlQualifier.toQuotedString().nullStr(), dsqlName.toQuotedString().nullStr(), this);
 
 	return node;
+}
+
+// Resolve <cursor>.<field> against explicit cursors of the main routine, when in a sub-routine.
+ValueExprNode* FieldNode::resolveOuterCursorField(DsqlCompilerScratch* dsqlScratch)
+{
+	const auto cursor = dsqlScratch->mainScratch->getCursor(dsqlQualifier.object,
+		DeclareCursorNode::CUR_TYPE_EXPLICIT);
+
+	// A cursor of the sub-routine with the same name shadows the outer one.
+	if (!cursor || dsqlScratch->getCursor(dsqlQualifier.object, DeclareCursorNode::CUR_TYPE_ALL))
+		return nullptr;
+
+	const auto cursorContext = cursor->rse->dsqlContext;
+	fb_assert(cursorContext && cursorContext->ctx_rse);
+
+	for (auto& item : cursorContext->ctx_rse->dsqlSelectList->items)
+	{
+		const auto selectItem = nodeAs<DerivedFieldNode>(item);
+
+		if (!selectItem)
+		{
+			// Internal dsql error: alias type expected by pass1_field
+			ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+					  Arg::Gds(isc_dsql_command_err) <<
+					  Arg::Gds(isc_dsql_derived_alias_field));
+		}
+
+		if (selectItem->name != dsqlName)
+			continue;
+
+		const auto node = DsqlOuterCursorFieldNode::create(dsqlScratch, cursor, item);
+		node->line = line;
+		node->column = column;
+
+		return node;
+	}
+
+	return nullptr;
 }
 
 // Attempt to resolve field against context. Return first field in context if successful, NULL if not.
@@ -6636,7 +6955,8 @@ void FieldNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	if (dsqlIndices)
 		dsqlScratch->appendUChar(blr_index);
 
-	if (DDL_ids(dsqlScratch))
+	if (DDL_ids(dsqlScratch) ||
+		(dsqlContext->ctx_relation && (dsqlContext->ctx_relation->rel_flags & REL_ltt_declared)))
 	{
 		dsqlScratch->appendUChar(blr_fid);
 		GEN_stuff_context(dsqlScratch, dsqlContext);
@@ -6820,17 +7140,6 @@ ValueExprNode* FieldNode::pass1(thread_db* tdbb, CompilerScratch* csb)
 				throw;
 		}
 	}
-
-	// if this is a modify or store, check REFERENCES access to any foreign keys
-
-	/* CVC: This is against the SQL standard. REFERENCES should be enforced only at the
-		time the FK is defined in DDL, not when a DML is going to be executed.
-	if (((tail->csb_flags & csb_modify) || (tail->csb_flags & csb_store)) &&
-		!(relation->rel_view_rse || relation->rel_file))
-	{
-		IDX_check_access(tdbb, csb, tail->csb_view, relation);
-	}
-	*/
 
 	// Unless this is a validation expression, post the required privilege access
 	// to the current relation and field
@@ -7026,6 +7335,7 @@ ValueExprNode* FieldNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 
 	impureOffset = csb->allocImpure<impure_value_ex>();
 	cursorNumber = csb->csb_rpt[fieldStream].csb_cursor_number;
+	outerStream = csb->csb_rpt[fieldStream].csb_outer_stream;
 
 	return this;
 }
@@ -7034,10 +7344,13 @@ dsc* FieldNode::execute(thread_db* tdbb, Request* request) const
 {
 	impure_value* const impure = request->getImpure<impure_value>(impureOffset);
 
-	if (cursorNumber.has_value())
-		request->req_cursors[cursorNumber.value()]->checkState(request);
+	// Streams of a main routine cursor used in a sub-routine have their records in the main request.
+	const auto rpbRequest = outerStream.has_value() ? request->getMainRequest() : request;
 
-	record_param& rpb = request->req_rpb[fieldStream];
+	if (cursorNumber.has_value())
+		checkCursorState(rpbRequest, cursorNumber.value());
+
+	record_param& rpb = rpbRequest->req_rpb[outerStream.value_or(fieldStream)];
 	Record* record = rpb.rpb_record;
 	jrd_rel* relation = rpb.rpb_relation;
 
@@ -7652,7 +7965,8 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
-			*(SLONG*) p = gds__vax_integer(q, 2);
+			*(USHORT*) p = (USHORT) gds__vax_integer(q, 2);
+			*(USHORT*) (p + sizeof(USHORT)) = 0;	// padding
 			break;
 
 		case dtype_timestamp:
@@ -7671,7 +7985,8 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 			*(SLONG*) p = gds__vax_integer(q, 4);
 			p += 4;
 			q += 4;
-			*(SLONG*) p = gds__vax_integer(q, 2);
+			*(USHORT*) p = (USHORT) gds__vax_integer(q, 2);
+			*(USHORT*) (p + sizeof(USHORT)) = 0;	// padding
 			break;
 
 		case dtype_int64:
@@ -7689,6 +8004,11 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 
 			l = csb->csb_blr_reader.getWord();
 			q = csb->csb_blr_reader.getPos();
+
+			unsigned int offset = csb->csb_blr_reader.getOffset();
+			if (offset + l > csb->csb_blr_reader.getLength())
+				(Arg::Gds(isc_invalid_blr) << Arg::Num(offset)).raise();
+
 			SSHORT scale = 0;
 			UCHAR dtype = CVT_get_numeric(q, l, &scale, p);
 			node->litDesc.dsc_dtype = dtype;
@@ -7736,18 +8056,20 @@ DmlNode* LiteralNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* 
 // Generate BLR for a negated zero (take care about possible DECFLOAT).
 void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
 {
-	char buf[32];		// 18 bytes for max number of digits + some reserve
+	// prec comes from a SCHAR scale, so at most -MIN_SCHAR (128) zeros: "-0." + 128 digits.
+	fb_assert(prec <= -MIN_SCHAR);
+
+	char buf[3 + -MIN_SCHAR];
 	char* s = buf;
 	*s++ = '-';
 	*s++ = '0';
 
-	if (prec)
+	if (prec > 0)
 	{
 		*s++ = '.';
 		while (prec--)
 			*s++ = '0';
 	}
-	*s = 0;
 
 	dsc desc;
 	desc.dsc_dtype = dtype_double;
@@ -7759,8 +8081,7 @@ void LiteralNode::genNegZero(DsqlCompilerScratch* dsqlScratch, int prec)
 
 	const USHORT len = static_cast<USHORT>(s - buf);
 	dsqlScratch->appendUShort(len);
-	if (len)
-		dsqlScratch->appendBytes(desc.dsc_address, len);
+	dsqlScratch->appendBytes(desc.dsc_address, len);
 }
 
 // Generate BLR for a constant.
@@ -8131,12 +8452,31 @@ bool LiteralNode::sameAs(const ExprNode* other, bool ignoreStreams) const
 	const LiteralNode* const otherNode = nodeAs<LiteralNode>(other);
 	fb_assert(otherNode);
 
+	// Fast path: identical descriptors are compared as plain bytes
+	if (DSC_EQUIV(&litDesc, &otherNode->litDesc, true))
+	{
+		return !memcmp(litDesc.dsc_address, otherNode->litDesc.dsc_address,
+					   litDesc.dsc_length);
+	}
+
+	// Literals of incompatible data types (a string and a number, for example)
+	// are never the same, as comparing a third value with either of them may
+	// deliver different results, i.e. the corresponding predicates are not
+	// equivalent (see #9352).
+	if (!litDesc.isText() || !otherNode->litDesc.isText())
+		return false;
+
 	try
 	{
-		auto tdbb = JRD_get_thread_data();
+		const auto tdbb = JRD_get_thread_data();
 		ThreadStatusGuard guard(tdbb);
 
-		return MOV_compare(tdbb, &litDesc, &otherNode->litDesc) == 0;
+		// Strings are matched after converting them to the common determinator
+		// (this keeps index expressions and partial index conditions usable in
+		// connections with another character set, see #5406), but the trailing
+		// spaces are significant here (see #9353).
+		return CVT2_same_strings(&litDesc, &otherNode->litDesc,
+								 tdbb->getAttachment()->att_dec_status);
 	}
 	catch (const status_exception&)
 	{} // no-op
@@ -8660,7 +9000,7 @@ void DsqlMapNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	dsqlScratch->appendUChar(blr_fid);
 
 	if (map->map_window)
-		dsqlScratch->appendUChar(map->map_window->context);
+		GEN_stuff_context_number(dsqlScratch, map->map_window->context);
 	else
 		GEN_stuff_context(dsqlScratch, context);
 
@@ -8731,6 +9071,9 @@ string DerivedFieldNode::internalPrint(NodePrinter& printer) const
 
 ValueExprNode* DerivedFieldNode::dsqlPass(DsqlCompilerScratch* /*dsqlScratch*/)
 {
+	// The value is already resolved by pass1 (derived fields are created while
+	// compiling a derived table / CTE), so it must not be passed again. Doing so
+	// would re-resolve field and dbkey references in a wrong context scope.
 	return this;
 }
 
@@ -8852,7 +9195,7 @@ void DerivedFieldNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 			dsqlScratch->appendUChar(derivedContextsCount);
 
 			for (FB_SIZE_T i = 0; i < derivedContextsCount; i++)
-				dsqlScratch->appendUChar(derivedContexts[i]);
+				GEN_stuff_context_number(dsqlScratch, derivedContexts[i]);
 		}
 	}
 	else if (!(dsqlScratch->flags & DsqlCompilerScratch::FLAG_FETCH) &&
@@ -9402,7 +9745,7 @@ WindowClause* WindowClause::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 //--------------------
 
 
-OverNode::OverNode(MemoryPool& pool, AggNode* aAggExpr, const MetaName* aWindowName)
+OverNode::OverNode(MemoryPool& pool, ValueExprNode* aAggExpr, const MetaName* aWindowName)
 	: TypedNode<ValueExprNode, ExprNode::TYPE_OVER>(pool),
 	  aggExpr(aAggExpr),
 	  windowName(aWindowName),
@@ -9410,7 +9753,7 @@ OverNode::OverNode(MemoryPool& pool, AggNode* aAggExpr, const MetaName* aWindowN
 {
 }
 
-OverNode::OverNode(MemoryPool& pool, AggNode* aAggExpr, WindowClause* aWindow)
+OverNode::OverNode(MemoryPool& pool, ValueExprNode* aAggExpr, WindowClause* aWindow)
 	: TypedNode<ValueExprNode, ExprNode::TYPE_OVER>(pool),
 	  aggExpr(aAggExpr),
 	  windowName(NULL),
@@ -9594,18 +9937,27 @@ ValueExprNode* OverNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 	else
 		refWindow = window;
 
-	OverNode* node = FB_NEW_POOL(dsqlScratch->getPool()) OverNode(dsqlScratch->getPool(),
-		static_cast<AggNode*>(doDsqlPass(dsqlScratch, aggExpr)), doDsqlPass(dsqlScratch, refWindow));
+	ValueExprNode* const compiledAggExpr = doDsqlPass(dsqlScratch, aggExpr);
+	const auto aggNode = nodeAs<AggNode>(compiledAggExpr);
 
-	const AggNode* aggNode = nodeAs<AggNode>(node->aggExpr);
+	if (!aggNode)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+			Arg::Gds(isc_dsql_command_err));
+	}
+
+	OverNode* node = FB_NEW_POOL(dsqlScratch->getPool()) OverNode(dsqlScratch->getPool(),
+		compiledAggExpr, doDsqlPass(dsqlScratch, refWindow));
 
 	if (node->window &&
-		node->window->extent &&
 		aggNode &&
+		(node->window->extent || node->window->exclusion != WindowClause::Exclusion::NO_OTHERS) &&
 		(aggNode->getCapabilities() & AggNode::CAP_RESPECTS_WINDOW_FRAME) !=
 			AggNode::CAP_RESPECTS_WINDOW_FRAME)
 	{
-		node->window->extent = WindowClause::FrameExtent::createDefault(dsqlScratch->getPool());
+		if (node->window->extent)
+			node->window->extent = WindowClause::FrameExtent::createDefault(dsqlScratch->getPool());
+
 		node->window->exclusion = WindowClause::Exclusion::NO_OTHERS;
 	}
 
@@ -9619,7 +9971,8 @@ ValueExprNode* OverNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 static RegisterNode<ParameterNode> regParameterNode({blr_parameter, blr_parameter2});
 
 ParameterNode::ParameterNode(MemoryPool& pool)
-	: TypedNode<ValueExprNode, ExprNode::TYPE_PARAMETER>(pool)
+	: TypedNode<ValueExprNode, ExprNode::TYPE_PARAMETER>(pool),
+	  dsqlName(pool)
 {
 }
 
@@ -9645,6 +9998,7 @@ string ParameterNode::internalPrint(NodePrinter& printer) const
 {
 	ValueExprNode::internalPrint(printer);
 
+	NODE_PRINT(printer, dsqlName);
 	NODE_PRINT(printer, dsqlParameterIndex);
 	NODE_PRINT(printer, dsqlParameter);
 	NODE_PRINT(printer, message);
@@ -9664,13 +10018,35 @@ ValueExprNode* ParameterNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 					Arg::Gds(isc_dsql_command_err));
 	}
 
-	auto msg = dsqlParameter ? dsqlParameter->par_message :
-		dsqlScratch->getDsqlStatement()->getSendMsg();
+	const auto sendMsg = dsqlScratch->getDsqlStatement()->getSendMsg();
+	const auto msg = dsqlParameter ? dsqlParameter->par_message : sendMsg;
+
+	// Checked here and not in the parser, as positional output arguments of CALL are not input parameters.
+	if (msg == sendMsg)
+	{
+		const auto paramFlag = dsqlName.hasData() ?
+			DsqlCompilerScratch::FLAG_NAMED_PARAMS : DsqlCompilerScratch::FLAG_POSITIONAL_PARAMS;
+		const auto otherParamFlag = dsqlName.hasData() ?
+			DsqlCompilerScratch::FLAG_POSITIONAL_PARAMS : DsqlCompilerScratch::FLAG_NAMED_PARAMS;
+
+		if (dsqlScratch->flags & otherParamFlag)
+		{
+			ERRD_post(
+				Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				Arg::Gds(isc_dsql_mixed_named_positional_params));
+		}
+
+		dsqlScratch->flags |= paramFlag;
+	}
 
 	auto node = FB_NEW_POOL(dsqlScratch->getPool()) ParameterNode(dsqlScratch->getPool());
+	node->dsqlName = dsqlName;
 	node->dsqlParameter = MAKE_parameter(msg, true, true, dsqlParameterIndex, nullptr);
 	node->dsqlParameterIndex = dsqlParameterIndex;
 	node->outerDecl = outerDecl;
+
+	if (dsqlName.hasData())
+		node->dsqlParameter->par_name = node->dsqlParameter->par_alias = dsqlName;
 
 	return node;
 }
@@ -10029,7 +10405,7 @@ dsc* ParameterNode::execute(thread_db* tdbb, Request* request) const
 				// Validation of length for user-provided data against user-provided metadata makes a little sense here. Leave it to the real assignment.
 				// Besides in some cases overlong values are valid. For example `field like ?`
 			}
-			else if (retDesc->isBlob())
+			else if (DTYPE_IS_BLOB_OR_QUAD(retDesc->dsc_dtype))
 			{
 				const bid* const blobId = reinterpret_cast<bid*>(retDesc->dsc_address);
 
@@ -10117,6 +10493,8 @@ string RecordKeyNode::internalPrint(NodePrinter& printer) const
 	NODE_PRINT(printer, dsqlQualifier);
 	NODE_PRINT(printer, dsqlRelation);
 	NODE_PRINT(printer, recStream);
+	NODE_PRINT(printer, outerStream);
+	NODE_PRINT(printer, cursorNumber);
 	NODE_PRINT(printer, aggregate);
 
 	return "RecordKeyNode";
@@ -10125,6 +10503,11 @@ string RecordKeyNode::internalPrint(NodePrinter& printer) const
 // Resolve a dbkey to an available context.
 ValueExprNode* RecordKeyNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 {
+	// Already resolved during the initial pass. The relation context it refers to
+	// is no longer on the current scope stack, so re-resolving it would fail.
+	if (dsqlRelation)
+		return this;
+
 	DsqlContextStack contexts;
 	ValueExprNode* node = nullptr;
 
@@ -10511,6 +10894,8 @@ ValueExprNode* RecordKeyNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 	dsc desc;
 	getDesc(tdbb, csb, &desc);
 	impureOffset = csb->allocImpure<impure_value>();
+	cursorNumber = csb->csb_rpt[recStream].csb_cursor_number;
+	outerStream = csb->csb_rpt[recStream].csb_outer_stream;
 
 	return this;
 }
@@ -10518,7 +10903,14 @@ ValueExprNode* RecordKeyNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 dsc* RecordKeyNode::execute(thread_db* /*tdbb*/, Request* request) const
 {
 	impure_value* const impure = request->getImpure<impure_value>(impureOffset);
-	const record_param* rpb = &request->req_rpb[recStream];
+
+	// Streams of a main routine cursor used in a sub-routine have their records in the main request.
+	const auto rpbRequest = outerStream.has_value() ? request->getMainRequest() : request;
+
+	if (cursorNumber.has_value())
+		checkCursorState(rpbRequest, cursorNumber.value());
+
+	const record_param* rpb = &rpbRequest->req_rpb[outerStream.value_or(recStream)];
 
 	if (blrOp == blr_dbkey)
 	{
@@ -10659,7 +11051,11 @@ DmlNode* ScalarNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* c
 void ScalarNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
 {
 	FieldNode* fieldNode = nodeAs<FieldNode>(field);
-	fb_assert(fieldNode);
+	if (!fieldNode)
+	{
+		IBERROR(199);	// msg 199 expected field node
+		return;
+	}
 
 	jrd_rel* relation = csb->csb_rpt[fieldNode->fieldStream].csb_relation(tdbb);
 	const jrd_fld* field = MET_get_field(relation, fieldNode->fieldId);
@@ -11367,7 +11763,9 @@ bool SubQueryNode::dsqlSubSelectFinder(SubSelectFinder& /*visitor*/)
 
 bool SubQueryNode::dsqlFieldFinder(FieldFinder& visitor)
 {
-	return visitor.visit(rse);	// Pass only the rse.
+	// Fields inside a sub-select are not related to the scope level being checked,
+	// see AggNode::dsqlAggregate2Finder() and SubQueryNode::dsqlAggregateFinder().
+	return !visitor.ignoreSubSelects && visitor.visit(rse);	// Pass only the rse.
 }
 
 ValueExprNode* SubQueryNode::dsqlFieldRemapper(FieldRemapper& visitor)
@@ -12462,7 +12860,54 @@ void SysFuncCallNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 
 bool SysFuncCallNode::deterministic(thread_db* tdbb) const
 {
-	return ExprNode::deterministic(tdbb) && function->deterministic;
+	return ExprNode::deterministic(tdbb) && function->isDeterministic();
+}
+
+// The condition can be true for a record where the fields of a stream are NULL.
+// The general rule is "a NULL argument gives NULL". A function like BLOB_APPEND does not obey it.
+bool SysFuncCallNode::possiblyUnknown() const
+{
+	if (function->nullRule != SysFunction::NULL_RULE_ALL)
+	{
+		// An argument that can be NULL and give a value is safe only if it reads no stream
+		const FB_SIZE_T first = (function->nullRule == SysFunction::NULL_RULE_FIRST) ? 1 : 0;
+
+		for (FB_SIZE_T i = first; i < args->items.getCount(); ++i)
+		{
+			SortedStreamList argStreams;
+
+			if (args->items[i])
+				args->items[i]->collectStreams(argStreams);
+
+			if (argStreams.hasData())
+				return true;
+		}
+	}
+
+	return ValueExprNode::possiblyUnknown();
+}
+
+// The result is NULL when the fields of these streams are NULL:
+// only an argument where NULL gives NULL can tell that.
+bool SysFuncCallNode::ignoreNulls(const StreamList& streams) const
+{
+	switch (function->nullRule)
+	{
+		case SysFunction::NULL_RULE_ALL:
+			return ValueExprNode::ignoreNulls(streams);
+
+		case SysFunction::NULL_RULE_FIRST:
+			return args->items.hasData() && args->items[0] && args->items[0]->ignoreNulls(streams);
+
+		default:
+			fb_assert(function->nullRule == SysFunction::NULL_RULE_NONE);
+			return false;
+	}
+}
+
+bool SysFuncCallNode::constant() const
+{
+	return ExprNode::isChildrenConstant() && function->isConstant();
 }
 
 void SysFuncCallNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
@@ -13314,6 +13759,7 @@ string UdfCallNode::internalPrint(NodePrinter& printer) const
 
 	NODE_PRINT(printer, name);
 	NODE_PRINT(printer, args);
+	NODE_PRINT(printer, dsqlAggFilter);
 
 	return "UdfCallNode";
 }
@@ -13428,6 +13874,7 @@ ValueExprNode* UdfCallNode::copy(thread_db* tdbb, NodeCopier& copier) const
 {
 	UdfCallNode* node = FB_NEW_POOL(*tdbb->getDefaultPool()) UdfCallNode(*tdbb->getDefaultPool(), name);
 	node->args = copier.copy(tdbb, args);
+	node->dsqlAggFilter = copier.copy(tdbb, dsqlAggFilter);
 
 	if (isSubRoutine)
 		node->function = function;
@@ -13447,7 +13894,10 @@ bool UdfCallNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* ot
 
 	const UdfCallNode* otherNode = nodeAs<UdfCallNode>(other);
 
-	return name == otherNode->name;
+	return name == otherNode->name &&
+		((!dsqlAggFilter && !otherNode->dsqlAggFilter) ||
+			(dsqlAggFilter && otherNode->dsqlAggFilter &&
+				dsqlAggFilter->dsqlMatch(dsqlScratch, otherNode->dsqlAggFilter, ignoreMapCast)));
 }
 
 bool UdfCallNode::sameAs(const ExprNode* other, bool ignoreStreams) const
@@ -13458,7 +13908,10 @@ bool UdfCallNode::sameAs(const ExprNode* other, bool ignoreStreams) const
 	const UdfCallNode* const otherNode = nodeAs<UdfCallNode>(other);
 	fb_assert(otherNode);
 
-	return function && function == otherNode->function;
+	return function && function == otherNode->function &&
+		((!dsqlAggFilter && !otherNode->dsqlAggFilter) ||
+			(dsqlAggFilter && otherNode->dsqlAggFilter &&
+				dsqlAggFilter->sameAs(otherNode->dsqlAggFilter, ignoreStreams)));
 }
 
 ValueExprNode* UdfCallNode::pass1(thread_db* tdbb, CompilerScratch* csb)
@@ -13538,6 +13991,12 @@ ValueExprNode* UdfCallNode::pass2(thread_db* tdbb, CompilerScratch* csb)
 
 	if (f->isDefined() && !f->fun_entrypoint)
 	{
+		if (f->fun_aggregate)
+		{
+			status_exception::raise(
+				Arg::Gds(isc_dsql_agg_non_agg_context) << f->getName().toQuotedString());
+		}
+
 		if (f->getInputFormat() && f->getInputFormat()->fmt_count)
 		{
 			fb_assert(f->getInputFormat()->fmt_length);
@@ -13763,6 +14222,7 @@ ValueExprNode* UdfCallNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		dsqlArgNames ?
 			FB_NEW_POOL(dsqlScratch->getPool()) ObjectsArray<MetaName>(dsqlScratch->getPool(), *dsqlArgNames) :
 			nullptr);
+	node->dsqlAggFilter = doDsqlPass(dsqlScratch, dsqlAggFilter);
 
 	node->dsqlFunction = function;
 
@@ -13808,6 +14268,22 @@ ValueExprNode* UdfCallNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 
 		if (mismatchStatus.hasData())
 			status_exception::raise(Arg::Gds(isc_fun_param_mismatch) << name.toQuotedString() << mismatchStatus);
+	}
+
+	if (node->dsqlFunction->udf_aggregate)
+	{
+		const auto aggNode = FB_NEW_POOL(dsqlScratch->getPool()) CustomAggNode(
+			dsqlScratch->getPool(), name, node->args);
+		aggNode->dsqlFunction = node->dsqlFunction;
+		aggNode->dsqlFilter = node->dsqlAggFilter;
+		aggNode->dsqlArgNames = node->dsqlArgNames;
+		return aggNode->AggNode::dsqlPass(dsqlScratch);
+	}
+
+	if (node->dsqlAggFilter)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+			Arg::Gds(isc_dsql_command_err));
 	}
 
 	return node;
@@ -14126,30 +14602,53 @@ ValueExprNode* VariableNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		if ((node->dsqlVar = dsqlScratch->mainScratch->resolveVariable(dsqlName)))
 		{
 			node->outerDecl = true;
-
-			const bool execBlock = (dsqlScratch->mainScratch->flags & DsqlCompilerScratch::FLAG_EXEC_BLOCK);
-
-			if (node->dsqlVar->type == dsql_var::TYPE_INPUT && !execBlock)
-			{
-				if (!dsqlScratch->outerMessagesMap.exist(node->dsqlVar->msgNumber))
-				{
-					// 0 = input, 1 = output. Start outer messages with 2.
-					dsqlScratch->outerMessagesMap.put(
-						node->dsqlVar->msgNumber, static_cast<USHORT>(2 + dsqlScratch->outerMessagesMap.count()));
-				}
-			}
-			else
-			{
-				if (!dsqlScratch->outerVarsMap.exist(node->dsqlVar->number))
-					dsqlScratch->outerVarsMap.put(node->dsqlVar->number, dsqlScratch->reserveVarNumber());
-			}
+			dsqlScratch->putOuterVariable(node->dsqlVar);
 		}
 	}
 
 	if (!node->dsqlVar ||
 		(node->dsqlVar->type == dsql_var::TYPE_LOCAL && !node->dsqlVar->initialized && !dsqlScratch->mainScratch))
 	{
+		if (dsqlScratch->package.object.hasData())
+		{
+			thread_db* tdbb = JRD_get_thread_data();
+			QualifiedName constantFullName(dsqlName, dsqlScratch->package.schema, dsqlScratch->package.object);
+
+			dsc constantDsc{};
+			if (PackageReferenceNode::constantExists(tdbb, constantFullName, &constantDsc))
+			{
+				delete node;
+				return FB_NEW_POOL(dsqlScratch->getPool()) PackageReferenceNode(dsqlScratch->getPool(),
+					constantFullName, blr_pkg_reference_to_constant, constantDsc);
+			}
+		}
+
+		// In DSQL (not PSQL) statements, an unresolved :name is a named parameter.
+		// That includes the DO part of USING, where :name may also be a declared parameter.
+		if (!node->dsqlVar &&
+			dsqlNamedParamIndex &&
+			!dsqlScratch->isPsql() &&
+			!dsqlScratch->mainScratch &&
+			!(dsqlScratch->flags & (DsqlCompilerScratch::FLAG_DDL | DsqlCompilerScratch::FLAG_EXEC_BLOCK)))
+		{
+			delete node;
+
+			const auto paramNode = FB_NEW_POOL(dsqlScratch->getPool()) ParameterNode(dsqlScratch->getPool());
+			paramNode->dsqlName = dsqlName;
+			paramNode->dsqlParameterIndex = dsqlNamedParamIndex;
+
+			return paramNode->dsqlPass(dsqlScratch);
+		}
+
 		PASS1_field_unknown(NULL, dsqlName.toQuotedString().c_str(), this);
+	}
+
+	if (node->dsqlVar->type == dsql_var::TYPE_INPUT &&
+		dsqlScratch->aggregatePhase.has_value() &&
+		dsqlScratch->aggregatePhase != AggregateFunctionPhase::ACCUMULATE)
+	{
+		ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-204) <<
+			Arg::Gds(isc_dsql_agg_param_not_accum));
 	}
 
 	return node;
@@ -14162,7 +14661,14 @@ void VariableNode::setParameterName(dsql_par* parameter) const
 
 void VariableNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 {
-	auto varScratch = outerDecl ? dsqlScratch->mainScratch : dsqlScratch;
+	// A main routine node being generated in a sub-routine references main routine variables.
+	// They are registered by DsqlOuterCursorFieldNode::putOuterReferences.
+	const bool isOuterDecl = outerDecl || dsqlScratch->outerContextsRemap;
+
+	if (dsqlScratch->outerContextsRemap)
+		dsqlScratch->putOuterVariable(dsqlVar);
+
+	auto varScratch = isOuterDecl ? dsqlScratch->mainScratch : dsqlScratch;
 
 	const bool execBlockOrUsing = (varScratch->flags &
 		(DsqlCompilerScratch::FLAG_EXEC_BLOCK | DsqlCompilerScratch::FLAG_USING_STATEMENT));
@@ -14171,7 +14677,7 @@ void VariableNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 	{
 		dsqlScratch->appendUChar(blr_parameter2);
 
-		if (outerDecl)
+		if (isOuterDecl)
 		{
 			const auto messageNumPtr = dsqlScratch->outerMessagesMap.get(dsqlVar->msgNumber);
 			fb_assert(messageNumPtr);
@@ -14188,7 +14694,7 @@ void VariableNode::genBlr(DsqlCompilerScratch* dsqlScratch)
 		// If this is an EXECUTE BLOCK or USING input parameter, use the internal variable.
 		dsqlScratch->appendUChar(blr_variable);
 
-		if (outerDecl)
+		if (isOuterDecl)
 		{
 			const auto varNumPtr = dsqlScratch->outerVarsMap.get(dsqlVar->number);
 			fb_assert(varNumPtr);

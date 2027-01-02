@@ -43,6 +43,7 @@
 #include "../dsql/make_proto.h"
 #include "../dsql/pass1_proto.h"
 #include "../dsql/DSqlDataTypeUtil.h"
+#include "../jrd/cvt2_proto.h"
 
 using namespace Firebird;
 using namespace Jrd;
@@ -462,12 +463,63 @@ BoolExprNode* ComparativeBoolNode::dsqlPass(DsqlCompilerScratch* dsqlScratch)
 		fb_assert(false);
 	}
 
+	procArg1 = doDsqlPass(dsqlScratch, procArg1);
 	procArg2 = doDsqlPass(dsqlScratch, procArg2);
+	procArg3 = doDsqlPass(dsqlScratch, procArg3);
+
+
+	const auto convertLiteralToOperand =
+		[&](NestConst<ValueExprNode>& literalArg, NestConst<ValueExprNode>& referenceArg)
+		{
+			LiteralNode* const literal = nodeAs<LiteralNode>(literalArg);
+
+			if (!literal || literal->litDesc.dsc_dtype != dtype_text)
+				return;
+
+			dsc referenceDesc;
+			DsqlDescMaker::fromNode(dsqlScratch, &referenceDesc, referenceArg);
+
+			if (referenceDesc.isUnknown())
+				return;
+
+			if (ValueExprNode* const value = MAKE_constant_from_literal(literal, &referenceDesc))
+				literalArg = value;
+		};
+
+	// Pattern matching operators (LIKE, CONTAINING, etc) compare strings, so their literals are kept as is
+	switch (blrOp)
+	{
+		case blr_eql:
+		case blr_neq:
+		case blr_gtr:
+		case blr_geq:
+		case blr_lss:
+		case blr_leq:
+		case blr_equiv:
+		case blr_between:
+			convertLiteralToOperand(procArg1, procArg2);
+			convertLiteralToOperand(procArg2, procArg1);
+
+			if (blrOp == blr_between)
+				convertLiteralToOperand(procArg3, procArg1);
+			break;
+
+		case blr_containing:
+		case blr_like:
+		case blr_matching:
+		case blr_matching2:
+		case blr_similar:
+		case blr_starting:
+			break;
+
+		default:
+			fb_assert(false);
+	}
 
 	ComparativeBoolNode* node = FB_NEW_POOL(dsqlScratch->getPool()) ComparativeBoolNode(dsqlScratch->getPool(), blrOp,
-		doDsqlPass(dsqlScratch, procArg1),
+		procArg1,
 		procArg2,
-		doDsqlPass(dsqlScratch, procArg3));
+		procArg3);
 
 	if (dsqlCheckBoolean)
 	{
@@ -1493,13 +1545,39 @@ void InListBoolNode::pass2Boolean(thread_db* tdbb, CompilerScratch* csb, std::fu
 	// add an extra cast to make things working properly
 	if (!BTR_types_comparable(listDesc, argDesc))
 	{
-		for (auto& item : list->items)
+		// Casting strings to an exact numeric type (e.g. INTEGER) would round
+		// fractional values and could overflow, unlike the generic comparison
+		// rules. Use DECFLOAT instead, which preserves the numeric value.
+		dsc castDesc = argDesc;
+		bool castItems = true;
+
+		if (argDesc.isExact() && listDesc.isText())
 		{
-			const auto castNode = FB_NEW_POOL(csb->csb_pool) CastNode(csb->csb_pool);
-			castNode->castDesc = argDesc;
-			castNode->source = item;
-			castNode->impureOffset = csb->allocImpure<impure_value>();
-			item = castNode;
+			if (argDesc.dsc_dtype == dtype_int128)
+			{
+				// DECFLOAT(34) cannot hold all INT128 values losslessly.
+				// Fall back to the generic per-item comparison.
+				nodFlags |= FLAG_DEOPTIMIZE;
+				castItems = false;
+			}
+			else
+			{
+				castDesc.clear();
+				castDesc.dsc_dtype = dtype_dec128;
+				castDesc.dsc_length = sizeof(Decimal128);
+			}
+		}
+
+		if (castItems)
+		{
+			for (auto& item : list->items)
+			{
+				const auto castNode = FB_NEW_POOL(csb->csb_pool) CastNode(csb->csb_pool);
+				castNode->castDesc = castDesc;
+				castNode->source = item;
+				castNode->impureOffset = csb->allocImpure<impure_value>();
+				item = castNode;
+			}
 		}
 	}
 
@@ -1516,7 +1594,7 @@ TriState InListBoolNode::execute(thread_db* tdbb, Request* request) const
 		bool anyMatch = false;
 		bool anyNull = false;
 
-		if (nodFlags & FLAG_INVARIANT)
+		if ((nodFlags & FLAG_INVARIANT) && !(nodFlags & FLAG_DEOPTIMIZE))
 		{
 			const auto lookupState = lookup->find(tdbb, request, arg, argDesc);
 			anyMatch = lookupState.asBool();

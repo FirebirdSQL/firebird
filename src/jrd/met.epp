@@ -95,9 +95,11 @@
 #include "../common/classes/Hash.h"
 #include "../common/classes/MsgPrint.h"
 #include "../jrd/Function.h"
+#include "../jrd/Tablespace.h"
 #include "../jrd/trace/TraceJrdHelpers.h"
 #include "firebird/impl/msg_helper.h"
 #include "../jrd/LocalTemporaryTable.h"
+#include "../jrd/Package.h"
 
 
 #ifdef HAVE_CTYPE_H
@@ -144,7 +146,7 @@ void MET_get_domain(thread_db* tdbb, MemoryPool& csbPool, const QualifiedName& n
 
 	AutoCacheRequest handle(tdbb, irq_l_domain, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE handle)
+	FOR(REQUEST_HANDLE handle TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		FLD IN RDB$FIELDS
 		WITH FLD.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 FLD.RDB$FIELD_NAME EQ name.object.c_str()
@@ -247,10 +249,11 @@ void MET_get_relation_field(thread_db* tdbb, MemoryPool& csbPool, const Qualifie
 	static const CachedRequestId handle1CacheId;
 	AutoCacheRequest handle1(tdbb, handle1CacheId);
 
-	FOR(REQUEST_HANDLE handle1)
+	FOR(REQUEST_HANDLE handle1 TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		RFL IN RDB$RELATION_FIELDS CROSS
 		FLD IN RDB$FIELDS WITH
 			RFL.RDB$SCHEMA_NAME EQ relationName.schema.c_str() AND
+			RFL.RDB$PACKAGE_NAME EQUIV NULLIF(relationName.package.c_str(), '') AND
 			RFL.RDB$RELATION_NAME EQ relationName.object.c_str() AND
 			RFL.RDB$FIELD_NAME EQ fieldName.c_str() AND
 			FLD.RDB$SCHEMA_NAME EQ RFL.RDB$FIELD_SOURCE_SCHEMA_NAME AND
@@ -336,10 +339,24 @@ void MetadataCache::update_partners(thread_db* tdbb)
 // Done before MDC is deleted
 void MetadataCache::cleanup(thread_db* tdbb)
 {
+	releaseLocks(tdbb);
+
+	// Shut down any extern relations
+
+	for (auto relation : mdc_relations)
+	{
+		if (relation)
+		{
+			if (const auto ext = relation->getExtFile())
+				ext->release();
+		}
+	}
+
 	mdc_relations.cleanup(tdbb);
 	mdc_procedures.cleanup(tdbb);
 	mdc_functions.cleanup(tdbb);
 	mdc_charsets.cleanup(tdbb);
+	mdc_packages.cleanup(tdbb);
 
 	for (unsigned i = 0; i < DB_TRIGGERS_COUNT; ++i)
 	{
@@ -569,6 +586,7 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
  *      Find all relations affected and schedule a format update.
  *      Find all procedures and triggers and schedule a BLR validate.
  *      Find all functions and schedule a BLR validate.
+ *      Find all package constants.
  *
  **************************************/
 	SET_TDBB(tdbb);
@@ -579,15 +597,18 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 	AutoCacheRequest request(tdbb, irq_m_fields, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		X IN RDB$RELATION_FIELDS
 		CROSS R IN RDB$RELATIONS
-		OVER RDB$SCHEMA_NAME, RDB$RELATION_NAME
-		WITH X.RDB$SCHEMA_NAME EQ schemaName->dsc_address AND
-			 X.RDB$FIELD_SOURCE EQ fieldSource->dsc_address
+		WITH X.RDB$FIELD_SOURCE_SCHEMA_NAME EQ schemaName->dsc_address AND
+			 X.RDB$FIELD_SOURCE EQ fieldSource->dsc_address AND
+			 R.RDB$SCHEMA_NAME EQ X.RDB$SCHEMA_NAME AND
+			 R.RDB$PACKAGE_NAME EQUIV X.RDB$PACKAGE_NAME AND
+			 R.RDB$RELATION_NAME EQ X.RDB$RELATION_NAME
 	{
-		SCL_check_relation(tdbb, QualifiedName(X.RDB$RELATION_NAME, X.RDB$SCHEMA_NAME), SCL_alter);
-		{
+		SCL_check_relation(tdbb, QualifiedName(X.RDB$RELATION_NAME, X.RDB$SCHEMA_NAME, X.RDB$PACKAGE_NAME), SCL_alter);
+
+		{	// scope
 			AutoSetRestore2<jrd_tra*, thread_db> tempTrans(tdbb,
 				&thread_db::getTransaction,
 				&thread_db::setTransaction,
@@ -595,11 +616,12 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 			calcFieldRelation = MetadataCache::newVersion<Cached::Relation>(tdbb, R.RDB$RELATION_ID);
 		}
+
 		DFW_post_work(transaction, dfw_commit_relation, nullptr, nullptr, R.RDB$RELATION_ID);
 
 		AutoCacheRequest request2(tdbb, irq_m_fields4, IRQ_REQUESTS);
 
-		FOR(REQUEST_HANDLE request2)
+		FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
 			DEP IN RDB$DEPENDENCIES
 			CROSS PRC IN RDB$PROCEDURES
 			WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ X.RDB$SCHEMA_NAME AND
@@ -626,7 +648,7 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 		request2.reset(tdbb, irq_m_fields5, IRQ_REQUESTS);
 
-		FOR(REQUEST_HANDLE request2)
+		FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
 			DEP IN RDB$DEPENDENCIES
 			CROSS TRG IN RDB$TRIGGERS
 			WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ X.RDB$SCHEMA_NAME AND
@@ -651,7 +673,7 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 		request2.reset(tdbb, irq_m_fields8, IRQ_REQUESTS);
 
-		FOR(REQUEST_HANDLE request2)
+		FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE transaction)
 			DEP IN RDB$DEPENDENCIES
 			CROSS FUN IN RDB$FUNCTIONS
 			WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ X.RDB$SCHEMA_NAME AND
@@ -680,7 +702,7 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 	request.reset(tdbb, irq_m_fields2, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		DEP IN RDB$DEPENDENCIES
 		CROSS PRC IN RDB$PROCEDURES
 		WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ schemaName->dsc_address AND
@@ -706,7 +728,7 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 	request.reset(tdbb, irq_m_fields6, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		DEP IN RDB$DEPENDENCIES
 		CROSS PRC IN RDB$PROCEDURES
 		WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ schemaName->dsc_address AND
@@ -732,7 +754,7 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 	request.reset(tdbb, irq_m_fields3, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		DEP IN RDB$DEPENDENCIES CROSS
 		TRG IN RDB$TRIGGERS
 		WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ schemaName->dsc_address AND
@@ -756,7 +778,7 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 	request.reset(tdbb, irq_m_fields7, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		DEP IN RDB$DEPENDENCIES CROSS
 		FUN IN RDB$FUNCTIONS
 		WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ schemaName->dsc_address AND
@@ -782,7 +804,7 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 
 	request.reset(tdbb, irq_m_fields9, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		DEP IN RDB$DEPENDENCIES CROSS
 		FUN IN RDB$FUNCTIONS
 		WITH DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ schemaName->dsc_address AND
@@ -803,6 +825,55 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 		DFW_post_work_arg(transaction, dw2, nullptr, nullptr, 0, dfw_arg_check_blr);
 
 		MetadataCache::newVersion<Cached::Function>(tdbb, FUN.RDB$FUNCTION_ID);
+	}
+	END_FOR
+
+	request.reset(tdbb, irq_m_fields10, IRQ_REQUESTS);
+
+	Package* package = nullptr;
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
+		DEP IN RDB$DEPENDENCIES
+		CROSS CONST IN RDB$CONSTANTS
+		CROSS FLD IN RDB$FIELDS
+		CROSS PKG IN RDB$PACKAGES
+		WITH PKG.RDB$SCHEMA_NAME EQ schemaName->dsc_address AND
+			 PKG.RDB$PACKAGE_NAME EQ CONST.RDB$PACKAGE_NAME AND
+			 FLD.RDB$SCHEMA_NAME EQ CONST.RDB$FIELD_SOURCE_SCHEMA_NAME AND
+			 FLD.RDB$FIELD_NAME EQ CONST.RDB$FIELD_SOURCE AND
+			 DEP.RDB$DEPENDED_ON_SCHEMA_NAME EQ schemaName->dsc_address AND
+			 DEP.RDB$DEPENDED_ON_NAME EQ fieldSource->dsc_address AND
+			 DEP.RDB$DEPENDED_ON_TYPE EQ obj_field AND
+			 (DEP.RDB$DEPENDENT_TYPE EQ obj_package_header OR
+				 DEP.RDB$DEPENDENT_TYPE EQ obj_package_body) AND
+			 DEP.RDB$DEPENDENT_SCHEMA_NAME EQ CONST.RDB$SCHEMA_NAME AND
+			 DEP.RDB$DEPENDENT_NAME EQ CONST.RDB$PACKAGE_NAME
+	{
+		QualifiedName constantFullName(CONST.RDB$CONSTANT_NAME, CONST.RDB$SCHEMA_NAME, CONST.RDB$PACKAGE_NAME);
+
+		DeferredWork* dw2 = DFW_post_work(transaction, dfw_modify_package_constant,
+			string(constantFullName.object.c_str()), constantFullName.schema, 0, constantFullName.package);
+
+		if (package == nullptr)
+		{
+			const auto id = PKG.RDB$PACKAGE_ID;
+
+			package = MetadataCache::newVersion<Cached::Package>(tdbb, id)->getVersioned(tdbb, 0);
+			fb_assert(package);
+		}
+
+		dsc constantType{};
+		const bool succeed = DSC_make_descriptor(&constantType,
+			FLD.RDB$FIELD_TYPE,
+			FLD.RDB$FIELD_SCALE,
+			FLD.RDB$FIELD_LENGTH,
+			FLD.RDB$FIELD_SUB_TYPE,
+			CSetId(FLD.RDB$CHARACTER_SET_ID),
+			CollId(FLD.RDB$COLLATION_ID));
+
+		if (!succeed)
+			(Arg::Gds(isc_bad_constant_desc) << Arg::Str(constantFullName.toQuotedString())).raise();
+
+		package->addConstant(tdbb, constantFullName, CONST.RDB$PRIVATE_FLAG != 0, constantType, CONST.RDB$CONSTANT_BLR);
 	}
 	END_FOR
 
@@ -949,7 +1020,7 @@ void MET_error(const TEXT* string, ...)
 			 Arg::Gds(isc_random) << Arg::Str(s));
 }
 
-Format* MET_format(thread_db* tdbb, RelationPermanent* relation, USHORT number)
+const Format* RelationPermanent::getFormat(thread_db* tdbb, USHORT number)
 {
 /**************************************
  *
@@ -965,26 +1036,34 @@ Format* MET_format(thread_db* tdbb, RelationPermanent* relation, USHORT number)
 	Attachment* attachment = tdbb->getAttachment();
 	Database* dbb = tdbb->getDatabase();
 
-	Format* format;
-	auto formats = relation->getFormats();
-	if ((number < formats->getCount()) && (format = formats->value(number)))
-	{
-		return format;
+	{ // scope
+		auto formats = getFormats();
+		if ((number < formats->getCount()) && formats->value(number))
+			return formats->value(number);
 	}
 
-	// System relations don't have their formats stored inside RDB$FORMATS,
-	// so it's absolutely pointless trying to find one there
-	fb_assert(!relation->isSystem());
-	fb_assert(!(relation->rel_flags & REL_temp_ltt));
+	MutexLockGuard guard(rel_formats_grow, FB_FUNCTION);
 
-	format = NULL;
+	{ // scope
+		auto formats = getFormats();
+		if ((number < formats->getCount()) && formats->value(number))
+			return formats->value(number);
+	}
+
+	// System relations and LTT don't have their formats stored inside RDB$FORMATS,
+	// so it's absolutely pointless trying to find one there
+	fb_assert(!isSystem());
+	fb_assert(!(rel_flags & REL_temp_ltt));
+
+	Format* format = NULL;
+	auto* metaTransaction = attachment->getMetaTransaction(tdbb);
 	AutoCacheRequest request(tdbb, irq_r_format, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
-		X IN RDB$FORMATS WITH X.RDB$RELATION_ID EQ relation->getId() AND
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+		X IN RDB$FORMATS WITH X.RDB$RELATION_ID EQ getId() AND
 			X.RDB$FORMAT EQ number
 	{
-		blb* blob = blb::open(tdbb, attachment->getSysTransaction(), &X.RDB$DESCRIPTOR);
+		blb* blob = blb::open(tdbb, metaTransaction, &X.RDB$DESCRIPTOR);
 
 		// Use generic representation of formats with 32-bit offsets
 
@@ -993,7 +1072,7 @@ Format* MET_format(thread_db* tdbb, RelationPermanent* relation, USHORT number)
 		unsigned bufferPos = 2;
 		USHORT count = buffer[0] | (buffer[1] << 8);
 
-		format = Format::newFormat(relation->getPool(), count);
+		format = Format::newFormat(getPool(), count);
 
 		Array<Ods::Descriptor> odsDescs;
 		Ods::Descriptor* odsDesc = odsDescs.getBuffer(count);
@@ -1025,20 +1104,20 @@ Format* MET_format(thread_db* tdbb, RelationPermanent* relation, USHORT number)
 
 			desc.dsc_address = tmpArray.getBuffer(desc.dsc_length, false);
 			memcpy(desc.dsc_address, p, desc.dsc_length);
-			EVL_make_value(tdbb, &desc, &format->fmt_defaults[offset], &relation->getPool());
+			EVL_make_value(tdbb, &desc, &format->fmt_defaults[offset], &getPool());
 
 			p += desc.dsc_length;
 		}
 	}
 	END_FOR
 
-	if (!format)
-		format = Format::newFormat(relation->getPool());
+	if (format)
+	{
+		format->fmt_version = number;
 
-	format->fmt_version = number;
-
-	// Link the format block into the world
-	relation->addFormat(format);
+		// Link the format block into the world
+		addFormat(format);
+	}
 
 	return format;
 }
@@ -1089,7 +1168,7 @@ bool MET_get_char_coll_subtype_info(thread_db* tdbb, USHORT id, SubtypeInfo* inf
 	bool found = false;
 	info->charsetName.clear();
 
-	FOR(REQUEST_HANDLE request) FIRST 1
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb)) FIRST 1
 		CL IN RDB$COLLATIONS CROSS
 		CS IN RDB$CHARACTER_SETS
 		WITH CL.RDB$CHARACTER_SET_ID EQ charset_id AND
@@ -1184,10 +1263,11 @@ DmlNode* MET_get_dependencies(thread_db* tdbb,
 		static const CachedRequestId cachedHandleId;
 		AutoCacheRequest handle(tdbb, cachedHandleId);
 
-		FOR(REQUEST_HANDLE handle)
+		FOR(REQUEST_HANDLE handle TRANSACTION_HANDLE transaction)
 			RFL IN RDB$RELATION_FIELDS CROSS
 				FLD IN RDB$FIELDS
 				WITH RFL.RDB$SCHEMA_NAME EQ relation->getName().schema.c_str() AND
+					 RFL.RDB$PACKAGE_NAME EQUIV NULLIF(relation->getName().package.c_str(), '') AND
 					 RFL.RDB$RELATION_NAME EQ relation->getName().object.c_str() AND
 					 RFL.RDB$FIELD_NAME EQ object_name.object.c_str() AND
 					 FLD.RDB$SCHEMA_NAME EQ RFL.RDB$FIELD_SOURCE_SCHEMA_NAME AND
@@ -1254,6 +1334,9 @@ bool MET_get_repl_state(Jrd::thread_db* tdbb, const QualifiedName& name)
  *      for either database or given relation.
  *
  **************************************/
+	if (name.package.hasData())
+		return false;
+
 	SET_TDBB(tdbb);
 	Attachment* const attachment = tdbb->getAttachment();
 
@@ -1583,6 +1666,8 @@ void MET_lookup_index_for_cnstrt(thread_db* tdbb,
 *      index_name is output parameter.
 *
 **************************************/
+	fb_assert(constraint_name.package.isEmpty());
+
 	SET_TDBB(tdbb);
 	Attachment* attachment = tdbb->getAttachment();
 
@@ -1590,7 +1675,7 @@ void MET_lookup_index_for_cnstrt(thread_db* tdbb,
 
 	AutoCacheRequest request(tdbb, irq_l_index_cnstrt, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$RELATION_CONSTRAINTS
 		WITH X.RDB$SCHEMA_NAME EQ constraint_name.schema.c_str() AND
 			 X.RDB$CONSTRAINT_NAME EQ constraint_name.object.c_str()
@@ -1621,9 +1706,13 @@ void MET_lookup_cnstrt_for_index(thread_db* tdbb,
 	Attachment* attachment = tdbb->getAttachment();
 
 	constraint_name = "";
+
+	if (index_name.package.hasData())
+		return;
+
 	AutoCacheRequest request(tdbb, irq_l_cnstrt, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$RELATION_CONSTRAINTS
 		WITH X.RDB$SCHEMA_NAME EQ index_name.schema.c_str() AND
 			 X.RDB$INDEX_NAME EQ index_name.object.c_str()
@@ -1664,12 +1753,12 @@ void MET_lookup_cnstrt_for_trigger(thread_db* tdbb,
 	// that the trigger is defined on, even if we don't
 	// have a check constraint defined for that trigger
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		Y IN RDB$TRIGGERS
 		WITH Y.RDB$SCHEMA_NAME EQ trigger_name.schema.c_str() AND
 			 Y.RDB$TRIGGER_NAME EQ trigger_name.object.c_str()
 	{
-		FOR(REQUEST_HANDLE request2)
+		FOR(REQUEST_HANDLE request2 TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 			X IN RDB$CHECK_CONSTRAINTS
 			WITH X.RDB$SCHEMA_NAME EQ Y.RDB$SCHEMA_NAME AND
 				 X.RDB$TRIGGER_NAME EQ Y.RDB$TRIGGER_NAME
@@ -1710,7 +1799,7 @@ void MET_lookup_exception(thread_db* tdbb,
 	if (message)
 		message->clear();
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$EXCEPTIONS WITH X.RDB$EXCEPTION_NUMBER = number
 	{
 		if (!X.RDB$EXCEPTION_NAME.NULL)
@@ -1742,7 +1831,7 @@ bool MET_load_exception(thread_db* tdbb, ExceptionItem& item)
 
 	AutoCacheRequest request(tdbb, irq_l_except_no, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		XCP IN RDB$EXCEPTIONS
 		CROSS SCH IN RDB$SCHEMAS
 		WITH XCP.RDB$SCHEMA_NAME = item.name.schema.c_str() AND
@@ -1825,9 +1914,10 @@ ElementBase::ReturnedId MET_lookup_field(thread_db* tdbb, jrd_rel* relation, con
 	static const CachedRequestId request1CacheId;
 	AutoCacheRequest request1(tdbb, request1CacheId);
 
-	FOR(REQUEST_HANDLE request1)
+	FOR(REQUEST_HANDLE request1 TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$RELATION_FIELDS
 		WITH X.RDB$SCHEMA_NAME EQ relation->getName().schema.c_str() AND
+			 X.RDB$PACKAGE_NAME EQUIV NULLIF(relation->getName().package.c_str(), '') AND
 			 X.RDB$RELATION_NAME EQ relation->getName().object.c_str() AND
 			 X.RDB$FIELD_ID NOT MISSING AND
 			 X.RDB$FIELD_NAME EQ name.c_str()
@@ -1860,7 +1950,7 @@ BlobFilter* MET_lookup_filter(thread_db* tdbb, SSHORT from, SSHORT to)
 
 	AutoCacheRequest request(tdbb, irq_r_filters, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$FILTERS WITH X.RDB$INPUT_SUB_TYPE EQ from AND
 		X.RDB$OUTPUT_SUB_TYPE EQ to
 	{
@@ -1910,7 +2000,9 @@ bool MET_load_generator(thread_db* tdbb, GeneratorItem& item, bool* sysGen, SLON
 
 	AutoCacheRequest request(tdbb, irq_r_gen_id, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	auto* metaTransaction = attachment->getMetaTransaction(tdbb, tdbb->getAttachment()->isRWGbak());
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
 		GEN IN RDB$GENERATORS
 		CROSS SCH IN RDB$SCHEMAS
 		WITH GEN.RDB$SCHEMA_NAME EQ item.name.schema.c_str() AND
@@ -1959,7 +2051,7 @@ SLONG MET_lookup_generator(thread_db* tdbb, const QualifiedName& name, bool* sys
 
 	AutoCacheRequest request(tdbb, irq_l_gen_id, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$GENERATORS
 		WITH X.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 X.RDB$GENERATOR_NAME EQ name.object.c_str()
@@ -1998,7 +2090,7 @@ bool MET_lookup_generator_id(thread_db* tdbb, SLONG gen_id, QualifiedName& name,
 
 	AutoCacheRequest request(tdbb, irq_r_gen_id_num, IRQ_REQUESTS);
 
-	FOR (REQUEST_HANDLE request)
+	FOR (REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$GENERATORS WITH X.RDB$GENERATOR_ID EQ gen_id
 	{
 		if (sysGen)
@@ -2011,7 +2103,7 @@ bool MET_lookup_generator_id(thread_db* tdbb, SLONG gen_id, QualifiedName& name,
 	return name.object.hasData();
 }
 
-void MET_update_generator_increment(thread_db* tdbb, SLONG gen_id, SLONG step)
+void MET_update_generator_increment(thread_db* tdbb, SLONG gen_id, SLONG step, jrd_tra* transaction)
 {
 /**************************************
  *
@@ -2029,7 +2121,7 @@ void MET_update_generator_increment(thread_db* tdbb, SLONG gen_id, SLONG step)
 
 	AutoCacheRequest request(tdbb, irq_upd_gen_id_increm, IRQ_REQUESTS);
 
-	FOR (REQUEST_HANDLE request)
+	FOR (REQUEST_HANDLE request TRANSACTION_HANDLE transaction)
 		X IN RDB$GENERATORS WITH X.RDB$GENERATOR_ID EQ gen_id
 
 		// We never accept changing the step in sys gens.
@@ -2123,9 +2215,10 @@ ElementBase::ReturnedId MetadataCache::lookup_index_name(thread_db* tdbb, const 
 
 	*status = MET_index_state_unknown;
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$INDICES
 		WITH X.RDB$SCHEMA_NAME EQ index_name.schema.c_str() AND
+			 X.RDB$PACKAGE_NAME EQUIV NULLIF(index_name.package.c_str(), '') AND
 			 X.RDB$INDEX_NAME EQ index_name.object.c_str()
 	{
 		*status = getIndexStatus(X.RDB$INDEX_INACTIVE.NULL, X.RDB$INDEX_INACTIVE);
@@ -2136,7 +2229,9 @@ ElementBase::ReturnedId MetadataCache::lookup_index_name(thread_db* tdbb, const 
 		if (relationId)
 		{
 			auto* relation = MetadataCache::getPerm<Cached::Relation>(tdbb,
-				QualifiedName(X.RDB$RELATION_NAME, X.RDB$SCHEMA_NAME), CacheFlag::AUTOCREATE);
+				QualifiedName(X.RDB$RELATION_NAME, X.RDB$SCHEMA_NAME, X.RDB$PACKAGE_NAME),
+				CacheFlag::AUTOCREATE);
+
 			if (relation)
 				*relationId = relation->getId();
 			else
@@ -2183,9 +2278,11 @@ void IndexPermanent::refreshIndexCode(thread_db* tdbb, Cached::Relation* relatio
 		FOR(REQUEST_HANDLE handle)		// Use system transaction
 			IND IN RDB$INDICES
 			CROSS REL IN RDB$RELATIONS
-				OVER RDB$RELATION_NAME, RDB$SCHEMA_NAME
-			WITH IND.RDB$INDEX_ID EQ getId() + 1
-				AND REL.RDB$RELATION_ID EQ relId
+			WITH IND.RDB$INDEX_ID EQ getId() + 1 AND
+				 REL.RDB$RELATION_ID EQ relId AND
+				 REL.RDB$SCHEMA_NAME EQ IND.RDB$SCHEMA_NAME AND
+				 REL.RDB$PACKAGE_NAME EQUIV IND.RDB$PACKAGE_NAME AND
+				 REL.RDB$RELATION_NAME EQ IND.RDB$RELATION_NAME
 		{
 			if (!IND.RDB$EXPRESSION_BLR.NULL)
 				expression = IND.RDB$EXPRESSION_BLR;
@@ -2194,50 +2291,46 @@ void IndexPermanent::refreshIndexCode(thread_db* tdbb, Cached::Relation* relatio
 		}
 		END_FOR
 
-		if ((expression.hasData() && expression != idp_expression_bid) ||
-			(condition.hasData() && condition != idp_condition_bid))
+		releaseStatements(tdbb);
+
+		idp_expression_bid = expression;
+		idp_condition_bid = condition;
+
+		if (expression.hasData())
 		{
-			releaseStatements(tdbb);
-
-			idp_expression_bid = expression;
-			idp_condition_bid = condition;
-
-			if (expression.hasData())
+			MemoryPool* stmtPool = dbb->createPool();
+			try
 			{
-				MemoryPool* stmtPool = dbb->createPool();
-				try
-				{
-					Jrd::ContextPoolHolder context(tdbb, stmtPool);
+				Jrd::ContextPoolHolder context(tdbb, stmtPool);
 
-					CompilerScratch* csb = nullptr;
-					Cleanup cc([csb]() {delete csb;});
-					MET_parse_blob(tdbb, &relation->getName().schema, relation, &expression, &csb, nullptr, false, false);
-					idp_expression_statement = Statement::makeValueExpression(tdbb, idp_expression, idp_expression_desc, csb, false);
-				}
-				catch (const Exception&)
-				{
-					dbb->deletePool(stmtPool);
-					throw;
-				}
+				CompilerScratch* csb = nullptr;
+				Cleanup cc([csb]() {delete csb;});
+				MET_parse_blob(tdbb, &relation->getName().schema, relation, &expression, &csb, nullptr, false, false);
+				idp_expression_statement = Statement::makeValueExpression(tdbb, idp_expression, idp_expression_desc, csb, false);
 			}
-
-			if (condition.hasData())
+			catch (const Exception&)
 			{
-				MemoryPool* stmtPool = dbb->createPool();
-				try
-				{
-					Jrd::ContextPoolHolder context(tdbb, stmtPool);
+				dbb->deletePool(stmtPool);
+				throw;
+			}
+		}
 
-					CompilerScratch* csb = nullptr;
-					Cleanup cc([csb]() {delete csb;});
-					MET_parse_blob(tdbb, &relation->getName().schema, relation, &condition, &csb, nullptr, false, false);
-					idp_condition_statement = Statement::makeBoolExpression(tdbb, idp_condition, csb, false);
-				}
-				catch (const Exception&)
-				{
-					dbb->deletePool(stmtPool);
-					throw;
-				}
+		if (condition.hasData())
+		{
+			MemoryPool* stmtPool = dbb->createPool();
+			try
+			{
+				Jrd::ContextPoolHolder context(tdbb, stmtPool);
+
+				CompilerScratch* csb = nullptr;
+				Cleanup cc([csb]() {delete csb;});
+				MET_parse_blob(tdbb, &relation->getName().schema, relation, &condition, &csb, nullptr, false, false);
+				idp_condition_statement = Statement::makeBoolExpression(tdbb, idp_condition, csb, false);
+			}
+			catch (const Exception&)
+			{
+				dbb->deletePool(stmtPool);
+				throw;
 			}
 		}
 
@@ -2269,9 +2362,10 @@ bool MET_lookup_index_expr_cond_blr(thread_db* tdbb, const QualifiedName& index_
 	bool found = false;
 	AutoCacheRequest request(tdbb, irq_l_exp_index_blr, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		IDX IN RDB$INDICES
 		WITH IDX.RDB$SCHEMA_NAME EQ index_name.schema.c_str() AND
+			 IDX.RDB$PACKAGE_NAME EQUIV NULLIF(index_name.package.c_str(), '') AND
 			 IDX.RDB$INDEX_NAME EQ index_name.object.c_str()
 	{
 		found = !IDX.RDB$EXPRESSION_BLR.NULL || !IDX.RDB$CONDITION_BLR.NULL;
@@ -2298,6 +2392,9 @@ bool MET_lookup_partner(thread_db* tdbb, RelationPermanent* relation, index_desc
  *
  **************************************/
 
+	if (index_name.package.hasData())
+		return false;
+
 	SET_TDBB(tdbb);
 
 	fb_assert(index_name.object.isEmpty() || index_name.schema == relation->getName().schema);
@@ -2311,22 +2408,27 @@ bool MET_lookup_partner(thread_db* tdbb, RelationPermanent* relation, index_desc
 	{
 		if (index_name.object.hasData())
 		{
+			fb_assert(index_name.package.isEmpty());
+			fb_assert(relation->getName().package.isEmpty());
+
 			// Since primary key index names aren't being cached, do a long
 			// hard lookup. This is only called during index create for foreign keys.
 
 			bool found = false;
 			AutoRequest request;
 
-			FOR(REQUEST_HANDLE request)
+			FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 				IDX IN RDB$INDICES CROSS
 					IND IN RDB$INDICES WITH
 					IDX.RDB$SCHEMA_NAME EQ relation->getName().schema.c_str() AND
+					IDX.RDB$PACKAGE_NAME MISSING AND
 					IDX.RDB$RELATION_NAME EQ relation->getName().object.c_str() AND
 					(IDX.RDB$INDEX_ID EQ idx->idx_id + 1 OR
 					 IDX.RDB$INDEX_NAME EQ index_name.object.c_str()) AND
 					IND.RDB$SCHEMA_NAME EQ IDX.RDB$FOREIGN_KEY_SCHEMA_NAME AND
+					IND.RDB$PACKAGE_NAME MISSING AND
 					IND.RDB$INDEX_NAME EQ IDX.RDB$FOREIGN_KEY AND
-					IND.RDB$UNIQUE_FLAG = 1
+					IND.RDB$UNIQUE_FLAG = IDX_UNIQUE
 			{
 				const QualifiedName partnerRelationName(IND.RDB$RELATION_NAME, IND.RDB$SCHEMA_NAME);
 
@@ -2385,7 +2487,7 @@ bool MET_lookup_partner(thread_db* tdbb, RelationPermanent* relation, index_desc
 }
 
 
-std::optional<MetaId> jrd_prc::getIdByName(thread_db* tdbb, const QualifiedName& name)
+std::optional<MetaId> jrd_prc::getIdByName(thread_db* tdbb, ExName<> nm)
 {
 /**************************************
  *
@@ -2399,13 +2501,14 @@ std::optional<MetaId> jrd_prc::getIdByName(thread_db* tdbb, const QualifiedName&
  **************************************/
 	SET_TDBB(tdbb);
 	Attachment* attachment = tdbb->getAttachment();
+	auto& name = nm.name;
 	std::optional<MetaId> id;
 
 	// We need to look up the procedure name in RDB$PROCEDURES
 
 	AUTO_HANDLE(request);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		P IN RDB$PROCEDURES
 		WITH P.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 P.RDB$PROCEDURE_NAME EQ name.object.c_str() AND
@@ -2420,7 +2523,7 @@ std::optional<MetaId> jrd_prc::getIdByName(thread_db* tdbb, const QualifiedName&
 }
 
 
-std::optional<MetaId> Function::getIdByName(thread_db* tdbb, const QualifiedName& name)
+std::optional<MetaId> Function::getIdByName(thread_db* tdbb, ExName<> nm)
 {
 /************************************************
  *
@@ -2434,13 +2537,14 @@ std::optional<MetaId> Function::getIdByName(thread_db* tdbb, const QualifiedName
  **************************************/
 	SET_TDBB(tdbb);
 	Attachment* attachment = tdbb->getAttachment();
+	auto& name = nm.name;
 	std::optional<MetaId> id;
 
 	// We need to look up the function in RDB$FUNCTIONS
 
 	AUTO_HANDLE(request);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$FUNCTIONS
 		WITH X.RDB$FUNCTION_NAME EQ name.object.c_str() AND
 			 X.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
@@ -2455,25 +2559,71 @@ std::optional<MetaId> Function::getIdByName(thread_db* tdbb, const QualifiedName
 }
 
 
-std::optional<MetaId> jrd_rel::getIdByName(thread_db* tdbb, const QualifiedName& name)
+std::optional<MetaId> jrd_rel::getIdByName(thread_db* tdbb, ExName<> nm)
 {
 	SET_TDBB(tdbb);
 	Attachment* attachment = tdbb->getAttachment();
+	auto& name = nm.name;
 	std::optional<MetaId> id;
 
 	// We need to look up the relation name in RDB$RELATIONS
 
 	AUTO_HANDLE(request);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		X IN RDB$RELATIONS
 		WITH X.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
+			 X.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
 			 X.RDB$RELATION_NAME EQ name.object.c_str()
 	{
 		fb_assert(!id.has_value());
 		id = X.RDB$RELATION_ID;
 	}
 	END_FOR
+
+	return id;
+}
+
+
+std::optional<MetaId> CharSetVers::getIdByName(thread_db* tdbb, ExName<> nm)
+{
+	SET_TDBB(tdbb);
+	Attachment* attachment = tdbb->getAttachment();
+	auto& name = nm.name;
+	std::optional<MetaId> id;
+
+	if (name.schema == SYSTEM_SCHEMA)
+	{
+		// We need to look up system charset in RDB$TYPES
+
+		AUTO_HANDLE(request);
+
+		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
+			T IN RDB$TYPES
+			WITH T.RDB$FIELD_NAME EQ "RDB$CHARACTER_SET_NAME" AND
+			 	 T.RDB$TYPE_NAME EQ name.object.c_str()
+		{
+			fb_assert(!id.has_value());
+			id = T.RDB$TYPE;
+		}
+		END_FOR
+	}
+	else
+	{
+		// We need to look up user charset in RDB$CHARACTER_SETS
+
+		AUTO_HANDLE(request);
+
+		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
+			X IN RDB$CHARACTER_SETS
+			WITH X.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
+				 X.RDB$CHARACTER_SET_NAME EQ name.object.c_str()
+		{
+			fb_assert(!id.has_value());
+			id = X.RDB$CHARACTER_SET_ID;
+		}
+		END_FOR
+	}
 
 	return id;
 }
@@ -2506,7 +2656,7 @@ DmlNode* MET_parse_blob(thread_db*					tdbb,
 	SET_TDBB(tdbb);
 	Attachment* attachment = tdbb->getAttachment();
 
-	blb* blob = blb::open(tdbb, attachment->getSysTransaction(), blob_id);
+	blb* blob = blb::open(tdbb, attachment->getMetaTransaction(tdbb), blob_id);
 	ULONG length = blob->blb_length + 10;
 	HalfStaticArray<UCHAR, 512> tmp;
 	UCHAR* temp = tmp.getBuffer(length);
@@ -2727,7 +2877,7 @@ ScanResult jrd_prc::scan(thread_db* tdbb, ObjectBase::Flag flags)
 			if (paramArray.hasData() && paramArray[0])
 			{
 				Format* format = Format::newFormat(mdc->getPool(), getOutputFields().getCount());
-				prc_record_format = format;
+				setRecordFormat(format);
 				ULONG length = FLAG_BYTES(format->fmt_count);
 				Format::fmt_desc_iterator desc = format->fmt_desc.begin();
 				Array<NestConst<Parameter> >::iterator ptr, end;
@@ -2751,6 +2901,8 @@ ScanResult jrd_prc::scan(thread_db* tdbb, ObjectBase::Flag flags)
 
 			prc_type = P.RDB$PROCEDURE_TYPE.NULL ?
 				prc_legacy : (prc_t) P.RDB$PROCEDURE_TYPE;
+
+			flPrivate = !P.RDB$PRIVATE_FLAG.NULL && P.RDB$PRIVATE_FLAG != 0;
 
 			if (external || !P.RDB$PROCEDURE_BLR.NULL)
 			{
@@ -2844,6 +2996,7 @@ ScanResult jrd_prc::scan(thread_db* tdbb, ObjectBase::Flag flags)
 			{
 				// If the BLR was marked as invalid but the procedure was compiled,
 				// mark the BLR as valid.
+				// Record is updated in place by system transaction.
 
 				AutoRequest request;
 
@@ -2999,6 +3152,23 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 	blb* blob = NULL;
 	jrd_tra* trans = attachment->getMetaTransaction(tdbb);
 
+	auto setupPageSpace = [&](const rel_t type, const MetaName& tableSpaceName)
+	{
+		ULONG pageSpaceId = DB_PAGE_SPACE;
+
+		if (!rel_perm->isSystem())
+		{
+#ifdef DEV_BUILD
+			if (!attachment->isGbak() && fb_utils::hasTablespaceName(type))
+				fb_assert(tableSpaceName.hasData());
+#endif
+			if (tableSpaceName.hasData())
+				pageSpaceId = Tablespace::lookupId(tdbb, tableSpaceName);
+
+			setPageSpaceId(pageSpaceId);
+		}
+	};
+
 	if ((flags & CacheFlag::MINISCAN) || getName().isEmpty())
 	{
 		// New version of relation is created currently.
@@ -3019,10 +3189,16 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 			{
 				found = true;
 
-				rel_perm->rel_name = QualifiedName(REL.RDB$RELATION_NAME, REL.RDB$SCHEMA_NAME);
+				rel_perm->rel_name = QualifiedName(REL.RDB$RELATION_NAME, REL.RDB$SCHEMA_NAME, REL.RDB$PACKAGE_NAME);
 				rel_perm->rel_flags |= get_rel_flags_from_FLAGS(REL.RDB$FLAGS);
+				if (!REL.RDB$PRIVATE_FLAG.NULL && REL.RDB$PRIVATE_FLAG != 0)
+					rel_perm->rel_flags |= REL_private;
+
 				if (!REL.RDB$RELATION_TYPE.NULL)
 					rel_perm->rel_flags |= MET_get_rel_flags_from_TYPE(REL.RDB$RELATION_TYPE);
+
+				const MetaName tableSpaceName(REL.RDB$TABLESPACE_NAME.NULL ? "" : REL.RDB$TABLESPACE_NAME);
+				setupPageSpace(rel_t(REL.RDB$RELATION_TYPE), tableSpaceName);
 
 				rel_current_fmt = REL.RDB$FORMAT;
 			}
@@ -3092,9 +3268,12 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 		found = true;
 
 		if (getName().isEmpty())
-			rel_perm->rel_name = QualifiedName(REL.RDB$RELATION_NAME, REL.RDB$SCHEMA_NAME);
+			rel_perm->rel_name = QualifiedName(REL.RDB$RELATION_NAME, REL.RDB$SCHEMA_NAME, REL.RDB$PACKAGE_NAME);
 
 		rel_perm->rel_flags |= get_rel_flags_from_FLAGS(REL.RDB$FLAGS);
+		if (!REL.RDB$PRIVATE_FLAG.NULL && REL.RDB$PRIVATE_FLAG != 0)
+			rel_perm->rel_flags |= REL_private;
+
 		if (!REL.RDB$RELATION_TYPE.NULL)
 			rel_perm->rel_flags |= MET_get_rel_flags_from_TYPE(REL.RDB$RELATION_TYPE);
 
@@ -3106,8 +3285,27 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 
 		rel_current_fmt = REL.RDB$FORMAT;
 		rel_fields = vec<jrd_fld*>::newVector(*rel_pool, rel_fields, REL.RDB$FIELD_ID);
-		if (rel_perm->rel_security_name.isEmpty() && !REL.RDB$SECURITY_CLASS.NULL)
-			rel_perm->rel_security_name = QualifiedName(REL.RDB$SECURITY_CLASS, SCH.RDB$SECURITY_CLASS);
+
+		if (rel_perm->rel_security_name.isEmpty())
+		{
+			if (!REL.RDB$SECURITY_CLASS.NULL)
+				rel_perm->rel_security_name = QualifiedName(REL.RDB$SECURITY_CLASS, SCH.RDB$SECURITY_CLASS);
+			else if (!REL.RDB$PACKAGE_NAME.NULL)
+			{
+				static const CachedRequestId packageClassRequestId;
+				AutoCacheRequest packageClassRequest(tdbb, packageClassRequestId);
+
+				FOR (REQUEST_HANDLE packageClassRequest TRANSACTION_HANDLE trans)
+					PKG IN RDB$PACKAGES
+					WITH PKG.RDB$SCHEMA_NAME EQ REL.RDB$SCHEMA_NAME AND
+						 PKG.RDB$PACKAGE_NAME EQ REL.RDB$PACKAGE_NAME
+				{
+					if (!PKG.RDB$SECURITY_CLASS.NULL)
+						rel_perm->rel_security_name = QualifiedName(PKG.RDB$SECURITY_CLASS, SCH.RDB$SECURITY_CLASS);
+				}
+				END_FOR
+			}
+		}
 
 		rel_perm->rel_owner_name = REL.RDB$OWNER_NAME;
 
@@ -3152,7 +3350,7 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 
 		if (REL.RDB$EXTERNAL_FILE[0] && !rel_perm->getExtFile())
 		{
-			rel_perm->setExtFile(ExternalFile::create(getPool(), REL.RDB$EXTERNAL_FILE));
+			rel_perm->setExtFile(ExternalFile::create(tdbb, getPool(), REL.RDB$EXTERNAL_FILE));
 		}
 
 		if (!REL.RDB$RELATION_TYPE.NULL)
@@ -3185,6 +3383,9 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 					fb_assert(false);
 			}
 		}
+
+		const MetaName tableSpaceName(REL.RDB$TABLESPACE_NAME.NULL ? "" : REL.RDB$TABLESPACE_NAME);
+		setupPageSpace(rel_t(REL.RDB$RELATION_TYPE), tableSpaceName);
 
 		// Pick up field specific stuff
 
@@ -3271,8 +3472,18 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 				{
 					csb->csb_g_flags |= csb_get_dependencies;
 					field->fld_source = PAR_make_field(tdbb, csb, view_context, (TEXT*) p);
-					const QualifiedName depName(REL.RDB$RELATION_NAME, REL.RDB$SCHEMA_NAME);
-					MET_store_dependencies(tdbb, csb->csb_dependencies, nullptr, depName, obj_view);
+
+					QualifiedName depName(REL.RDB$RELATION_NAME, REL.RDB$SCHEMA_NAME);
+					ObjectType depType = obj_view;
+
+					if (!REL.RDB$PACKAGE_NAME.NULL)
+					{
+						depName = QualifiedName(REL.RDB$PACKAGE_NAME, REL.RDB$SCHEMA_NAME);
+						depType = (!REL.RDB$PRIVATE_FLAG.NULL && REL.RDB$PRIVATE_FLAG != 0) ?
+							obj_package_body : obj_package_header;
+					}
+
+					MET_store_dependencies(tdbb, csb->csb_dependencies, nullptr, depName, depType);
 				}
 				else
 					field->fld_source = PAR_make_field(tdbb, csb, view_context, (TEXT*) p);
@@ -3332,6 +3543,7 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 			case RSR_field_not_null:
 				field->fld_not_null = PAR_validation_blr(tdbb, &getName().schema, rel_perm, p, length,
 					csb, NULL, csb_validation);
+				field->fld_flags |= FLD_not_null;
 				break;
 
 			case RSR_security_class:
@@ -3396,7 +3608,7 @@ ScanResult jrd_rel::scan(thread_db* tdbb, ObjectBase::Flag& flags)
 
 	delete csb;
 
-	rel_current_format = MET_format(tdbb, rel_perm, rel_current_fmt);
+	rel_current_format = rel_perm->getFormat(tdbb, rel_current_fmt);
 	dependencies = false;
 
 	if (rel_fields)
@@ -3423,7 +3635,7 @@ void MET_trigger_msg(thread_db* tdbb, string& msg, const QualifiedName& name, US
 
 	AutoCacheRequest request(tdbb, irq_s_msgs, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		MSG IN RDB$TRIGGER_MESSAGES
 		WITH MSG.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
 			 MSG.RDB$TRIGGER_NAME EQ name.object.c_str() AND
@@ -3708,7 +3920,7 @@ static bool get_type(thread_db* tdbb, USHORT* id, const MetaName& name, const TE
 
 	AutoRequest handle;
 
-	FOR(REQUEST_HANDLE handle)
+	FOR(REQUEST_HANDLE handle TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		FIRST 1 T IN RDB$TYPES WITH
 			T.RDB$FIELD_NAME EQ field AND
 			T.RDB$TYPE_NAME EQ name.c_str()
@@ -3740,7 +3952,7 @@ static void lookup_view_contexts( thread_db* tdbb, jrd_rel* view)
 	Database* dbb = tdbb->getDatabase();
 	AutoCacheRequest request(tdbb, irq_view_context, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		V IN RDB$VIEW_RELATIONS
 		WITH V.RDB$SCHEMA_NAME EQ view->getName().schema.c_str() AND
 			 V.RDB$VIEW_NAME EQ view->getName().object.c_str()
@@ -3752,7 +3964,7 @@ static void lookup_view_contexts( thread_db* tdbb, jrd_rel* view)
 		ViewContext* view_context = FB_NEW_POOL(*view->rel_pool)
 			ViewContext(*view->rel_pool,
 				V.RDB$CONTEXT_NAME,
-				QualifiedName(V.RDB$RELATION_NAME, V.RDB$RELATION_SCHEMA_NAME),
+				QualifiedName(V.RDB$RELATION_NAME, V.RDB$RELATION_SCHEMA_NAME, V.RDB$PACKAGE_NAME),
 				V.RDB$VIEW_CONTEXT,
 				(V.RDB$CONTEXT_TYPE.NULL ? VCT_TABLE : ViewContextType(V.RDB$CONTEXT_TYPE)));
 
@@ -3843,19 +4055,19 @@ bool MetadataCache::resolve_charset_and_collation(thread_db* tdbb,
  **************************************
  *
  * Functional description
- *      Given ASCII7 name of charset & collation
+ *      Given qualified name of charset & collation
  *      resolve the specification to a Character set id.
  *      This character set id is also the id of the text_object
  *      that implements the C locale for the Character set.
  *
  * Inputs:
  *      (charset)
- *              ASCII7z name of character set.
+ *              Qualified name of character set.
  *              NULL (implying unspecified) means use the character set
  *              for defined for (collation).
  *
  *      (collation)
- *              ASCII7z name of collation.
+ *              Qualified name of collation.
  *              NULL means use the default collation for (charset).
  *
  * Outputs:
@@ -3885,14 +4097,9 @@ bool MetadataCache::resolve_charset_and_collation(thread_db* tdbb,
 	if (charSetName.hasData())
 	{
 		auto* mdc = MetadataCache::get(tdbb);
-		auto* cs = mdc->mdc_charsets.lookup(tdbb,
-			[charSetName](CharSetContainer* csc)
-			{
-				return csc->names.exist(charSetName);
-			},
-			CacheFlag::AUTOCREATE
-		);
-		if (!cs)
+		Cached::CharSet* cs = nullptr;
+		CharSetVers* csVer = nullptr;
+		if (!mdc->mdc_charsets.lookup(tdbb, charSetName, CacheFlag::AUTOCREATE, &cs, &csVer))
 			return false;
 
 		if (collationName.isEmpty())
@@ -3901,12 +4108,11 @@ bool MetadataCache::resolve_charset_and_collation(thread_db* tdbb,
 			return true;
 		}
 
-		auto* csVer = cs->getVersioned(tdbb, CacheFlag::AUTOCREATE);
 		Collation* coll = csVer->getCollation(collationName);
 		if (!coll)
 			return false;
 
-		*id = coll->getType();		//TTypeId(cs->getId(), CollId(COL.RDB$COLLATION_ID));
+		*id = coll->getType();
 		return true;
 	}
 
@@ -3914,7 +4120,7 @@ bool MetadataCache::resolve_charset_and_collation(thread_db* tdbb,
 
 	bool found = false;
 
-	FOR(REQUEST_HANDLE handle)
+	FOR(REQUEST_HANDLE handle TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		FIRST 1 COL IN RDB$COLLATIONS
 		WITH COL.RDB$SCHEMA_NAME EQ collationName.schema.c_str() AND
 			 COL.RDB$COLLATION_NAME EQ collationName.object.c_str()
@@ -3940,7 +4146,7 @@ ScanResult CharSetVers::scan(thread_db* tdbb, ObjectBase::Flag flags)
 	{
 		perm->names.push(getName());
 
-		FOR(REQUEST_HANDLE handle)
+		FOR(REQUEST_HANDLE handle TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 			T IN RDB$TYPES
 			WITH T.RDB$FIELD_NAME EQ "RDB$CHARACTER_SET_NAME"
 			 AND T.RDB$TYPE EQ getId()
@@ -3955,7 +4161,7 @@ ScanResult CharSetVers::scan(thread_db* tdbb, ObjectBase::Flag flags)
 	if (flags & CacheFlag::MINISCAN)
 		return ScanResult::REPEAT;
 
-	FOR(REQUEST_HANDLE handle2)
+	FOR(REQUEST_HANDLE handle2 TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		CS IN RDB$CHARACTER_SETS
 			CROSS COL IN RDB$COLLATIONS OVER RDB$CHARACTER_SET_ID
 		WITH CS.RDB$CHARACTER_SET_ID EQ getId()
@@ -4128,10 +4334,12 @@ void RelationPermanent::scanPartners(thread_db* tdbb)
  *      scan of primary dependencies on relation's primary key.
  *
  **************************************/
-	if (rel_flags & REL_temp_ltt)
+	if ((rel_flags & REL_temp_ltt))
 		return;
 
 	Attachment* attachment = tdbb->getAttachment();
+
+	MutexLockGuard guard(rel_scan_partners_mutex, FB_FUNCTION);
 
 	if (rel_flags & REL_check_partners)
 	{
@@ -4148,19 +4356,21 @@ void RelationPermanent::scanPartners(thread_db* tdbb)
 			rel_foreign_refs = NULL;
 		}
 
-		FOR(REQUEST_HANDLE request)
+		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 			IDX IN RDB$INDICES CROSS
 			RC IN RDB$RELATION_CONSTRAINTS
 			OVER RDB$SCHEMA_NAME, RDB$INDEX_NAME CROSS
 			IND IN RDB$INDICES WITH
 			RC.RDB$CONSTRAINT_TYPE EQ FOREIGN_KEY AND
 			IDX.RDB$SCHEMA_NAME EQ getName().schema.c_str() AND
+			IDX.RDB$PACKAGE_NAME MISSING AND
 			IDX.RDB$RELATION_NAME EQ getName().object.c_str() AND
 			IND.RDB$SCHEMA_NAME EQ IDX.RDB$FOREIGN_KEY_SCHEMA_NAME AND
+			IND.RDB$PACKAGE_NAME MISSING AND
 			IND.RDB$INDEX_NAME EQ IDX.RDB$FOREIGN_KEY AND
 			IDX.RDB$INDEX_ID > 0 AND
 			IND.RDB$INDEX_ID > 0 AND
-			IND.RDB$UNIQUE_FLAG = 1
+			IND.RDB$UNIQUE_FLAG = IDX_UNIQUE
 		{
 			const QualifiedName partnerRelationName(IND.RDB$RELATION_NAME, IND.RDB$SCHEMA_NAME);
 
@@ -4194,15 +4404,17 @@ void RelationPermanent::scanPartners(thread_db* tdbb)
 			rel_primary_dpnds = NULL;
 		}
 
-		FOR(REQUEST_HANDLE request)
+		FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 			IDX IN RDB$INDICES CROSS
 			IND IN RDB$INDICES WITH
-			IDX.RDB$UNIQUE_FLAG = 1 AND
+			IDX.RDB$UNIQUE_FLAG = IDX_UNIQUE AND
 			IDX.RDB$INDEX_ID > 0 AND
 			IND.RDB$INDEX_ID > 0 AND
 			IDX.RDB$SCHEMA_NAME EQ getName().schema.c_str() AND
+			IDX.RDB$PACKAGE_NAME MISSING AND
 			IDX.RDB$RELATION_NAME EQ getName().object.c_str() AND
 			IND.RDB$FOREIGN_KEY_SCHEMA_NAME EQ IDX.RDB$SCHEMA_NAME AND
+			IND.RDB$PACKAGE_NAME MISSING AND
 			IND.RDB$FOREIGN_KEY EQ IDX.RDB$INDEX_NAME
 		{
 			const QualifiedName partnerRelationName(IND.RDB$RELATION_NAME, IND.RDB$SCHEMA_NAME);
@@ -4402,34 +4614,12 @@ void MET_store_dependency(thread_db* tdbb,
 		name = dependency.name;
 		dpdo_name = &name;
 		break;
+	case obj_package_constant:
+		dpdo_name = &dependency.name;
+		break;
 	}
 
-	MetaName field_name;
-
-	if (dependency.subNumber || dependency.subName.hasData())
-	{
-		if (dependency.subNumber)
-		{
-			const SSHORT fld_id = (SSHORT) dependency.subNumber;
-			if (relation)
-			{
-				const jrd_fld* field = MET_get_field(relation->getVersioned(tdbb, CacheFlag::AUTOCREATE), fld_id);
-				if (field)
-					field_name = field->fld_name;
-			}
-			else if (procedure)
-			{
-				const Parameter* param = procedure->getVersioned(tdbb, CacheFlag::AUTOCREATE)->getOutputFields()[fld_id];
-				// CVC: Setting the field var here didn't make sense alone,
-				// so I thought the missing code was to try to extract
-				// the field name that's in this case an output var from a proc.
-				if (param)
-					field_name = param->prm_name;
-			}
-		}
-		else
-			field_name = dependency.subName;
-	}
+	MetaName field_name = MET_dep_field_name(tdbb, dependency, relation, procedure);
 
 	bool found = false;
 	if (field_name.hasData())
@@ -4445,7 +4635,8 @@ void MET_store_dependency(thread_db* tdbb,
 				 X.RDB$DEPENDED_ON_NAME = dpdo_name->object.c_str() AND
 				 X.RDB$DEPENDED_ON_TYPE = dpdo_type AND
 				 X.RDB$FIELD_NAME = field_name.c_str() AND
-				 X.RDB$DEPENDENT_TYPE = dependency_type
+				 X.RDB$DEPENDENT_TYPE = dependency_type AND
+				 X.RDB$PACKAGE_NAME EQUIV NULLIF(dpdo_name->package.c_str(), '')
 		{
 			found = true;
 		}
@@ -4523,6 +4714,38 @@ void MET_store_dependency(thread_db* tdbb,
 }
 
 
+MetaName MET_dep_field_name(thread_db* tdbb, const Dependency& dependency,
+	Cached::Relation* relation, Cached::Procedure* procedure)
+{
+	if (dependency.subNumber || dependency.subName.hasData())
+	{
+		if (dependency.subNumber)
+		{
+			const SSHORT fld_id = (SSHORT) dependency.subNumber;
+			if (relation)
+			{
+				const jrd_fld* field = MET_get_field(relation->getVersioned(tdbb, CacheFlag::AUTOCREATE), fld_id);
+				if (field)
+					return field->fld_name;
+			}
+			else if (procedure)
+			{
+				const Parameter* param = procedure->getVersioned(tdbb, CacheFlag::AUTOCREATE)->getOutputFields()[fld_id];
+				// CVC: Setting the field var here didn't make sense alone,
+				// so I thought the missing code was to try to extract
+				// the field name that's in this case an output var from a proc.
+				if (param)
+					return param->prm_name;
+			}
+		}
+		else
+			return dependency.subName;
+	}
+
+	return "";
+}
+
+
 static bool verify_TRG_ignore_perm(thread_db* tdbb, const QualifiedName& trig_name)
 {
 /*****************************************************
@@ -4547,7 +4770,7 @@ static bool verify_TRG_ignore_perm(thread_db* tdbb, const QualifiedName& trig_na
 
 	AutoCacheRequest request(tdbb, irq_c_trg_perm, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		CHK IN RDB$CHECK_CONSTRAINTS CROSS
 			REF IN RDB$REF_CONSTRAINTS WITH
 			CHK.RDB$SCHEMA_NAME EQ trig_name.schema.c_str() AND
@@ -4593,7 +4816,7 @@ int MET_get_linger(thread_db* tdbb)
 
 	AutoCacheRequest request(tdbb, irq_linger, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		DAT IN RDB$DATABASE
 	{
 		if (!DAT.RDB$LINGER.NULL)
@@ -4622,7 +4845,7 @@ TriState MET_get_ss_definer(Jrd::thread_db* tdbb, const MetaName& schemaName)
 
 	AutoCacheRequest request(tdbb, irq_dbb_ss_definer, IRQ_REQUESTS);
 
-	FOR(REQUEST_HANDLE request)
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		SCH IN RDB$SCHEMAS
 		CROSS DBB IN RDB$DATABASE
 		WITH SCH.RDB$SCHEMA_NAME EQ schemaName.c_str()
@@ -4643,13 +4866,10 @@ MetadataCache::~MetadataCache()
 
 void MetadataCache::releaseGTTs(thread_db* tdbb)
 {
-	for (auto relation : mdc_relations)
+	for (const auto relation : mdc_relations)
 	{
-		if (relation && (relation->rel_flags & REL_temp_conn) &&
-			!(relation->isDropped()))
-		{
-			relation->delPages(tdbb);
-		}
+		if (relation && (relation->rel_flags & REL_temp_conn) && !relation->isDropped())
+			relation->deletePages(tdbb);
 	}
 }
 
@@ -4693,21 +4913,6 @@ void MetadataCache::runDBTriggers(thread_db* tdbb, TriggerAction action)
 	}
 }
 
-void MetadataCache::releaseRelations(thread_db* tdbb)
-{
-	// Shut down any extern relations
-
-	for (auto relation : mdc_relations)
-	{
-		if (relation)
-		{
-			auto* ext = relation->getExtFile();
-			if (ext)
-				ext->release();
-		}
-	}
-}
-
 void MetadataCache::releaseLocks(thread_db* tdbb)
 {
 	// Go through relations and indices and release
@@ -4743,6 +4948,14 @@ void MetadataCache::releaseLocks(thread_db* tdbb)
 			charset->releaseLocks(tdbb);
 	}
 
+	// Release packages locks
+
+	for (auto package : mdc_packages)
+	{
+		if (package)
+			package->releaseLocks(tdbb);
+	}
+
 	// Release database triggers locks
 
 	for (unsigned i = 0; i < DB_TRIGGERS_COUNT; ++i)
@@ -4755,10 +4968,10 @@ void MetadataCache::releaseLocks(thread_db* tdbb)
 
 void MetadataCache::invalidateReplSet(thread_db* tdbb)
 {
-	for (auto relation : mdc_relations)
+	for (auto* relation : mdc_relations)
 	{
 		if (relation)
-			relation->rel_repl_state.reset();
+			relation->rel_repl_state = RelationPermanent::Bool3State::Unknown;
 	}
 }
 
@@ -4784,6 +4997,8 @@ const Triggers* MetadataCache::getTriggers(thread_db* tdbb, MetaId triggerId)
 
 void Trigger::compile(thread_db* tdbb)
 {
+	MutexLockGuard guard(compileMutex, FB_FUNCTION);
+
 	if (extTrigger || statement)
 		return;
 
@@ -4837,8 +5052,12 @@ void Trigger::compile(thread_db* tdbb)
 	{
 		if (statement)
 		{
+			// Same protection as in Trigger::free(): the statement release may
+			// re-enter trigger release, which must not release it again
+			AutoSetRestore<bool> autoProgressFlag(&releaseInProgress, true);
+
 			statement->release(tdbb);
-			statement = NULL;
+			statement = nullptr;
 		}
 		else
 			dbb->deletePool(new_pool);
@@ -4879,7 +5098,7 @@ MetadataCache* MetadataCache::getCache(thread_db* tdbb) noexcept
 	return tdbb->getDatabase()->dbb_mdc;
 }
 
-int jrd_prc::objectType() noexcept
+ObjectType jrd_prc::objectType() noexcept
 {
 	return obj_procedure;
 }
@@ -4958,21 +5177,21 @@ ScanResult IndexVersion::scan(thread_db* tdbb, ObjectBase::Flag flags)
 	FOR(REQUEST_HANDLE handle TRANSACTION_HANDLE transaction)
 		IND IN RDB$INDICES
 		CROSS REL IN RDB$RELATIONS
-			OVER RDB$RELATION_NAME, RDB$SCHEMA_NAME
-		WITH IND.RDB$INDEX_ID EQ getId() + 1
-			AND REL.RDB$RELATION_ID EQ relId
+		WITH IND.RDB$INDEX_ID EQ getId() + 1 AND
+			 REL.RDB$RELATION_ID EQ relId AND
+			 REL.RDB$SCHEMA_NAME EQ IND.RDB$SCHEMA_NAME AND
+			 REL.RDB$PACKAGE_NAME EQUIV IND.RDB$PACKAGE_NAME AND
+			 REL.RDB$RELATION_NAME EQ IND.RDB$RELATION_NAME
 	{
 		found = true;
 
-		idv_name = QualifiedName(IND.RDB$INDEX_NAME, IND.RDB$SCHEMA_NAME);
+		idv_name = QualifiedName(IND.RDB$INDEX_NAME, IND.RDB$SCHEMA_NAME, IND.RDB$PACKAGE_NAME);
 		idv_uniqFlag = IND.RDB$UNIQUE_FLAG;
 		idv_segmentCount = IND.RDB$SEGMENT_COUNT;
 		idv_type = IND.RDB$INDEX_TYPE;
 		idv_foreignKey = QualifiedName(IND.RDB$FOREIGN_KEY, IND.RDB$FOREIGN_KEY_SCHEMA_NAME);
 
 		idv_active = MetadataCache::getIndexStatus(IND.RDB$INDEX_INACTIVE.NULL, IND.RDB$INDEX_INACTIVE);
-
-		perm->setFormat(IND.RDB$FORMAT.NULL ? 1 : IND.RDB$FORMAT);
 	}
 	END_FOR
 
@@ -4986,101 +5205,61 @@ ScanResult IndexVersion::scan(thread_db* tdbb, ObjectBase::Flag flags)
 	return found ? ScanResult::COMPLETE : ScanResult::MISS;
 }
 
-void IndexVersion::setLtt(thread_db* tdbb, LocalTemporaryTable::Index* lttIndex)
+void IndexVersion::setLtt(thread_db* tdbb, const QualifiedName& name, bool unique, bool descending,
+	USHORT segmentCount, bool inactive)
 {
 	SET_TDBB(tdbb);
 
 	fb_assert(getPermanent()->getRelation()->rel_flags & REL_temp_ltt);
 
-	idv_name = lttIndex->name;
-	idv_uniqFlag = lttIndex->unique;
-	idv_segmentCount = lttIndex->columns.getCount();
-	idv_type = lttIndex->descending;
-	idv_active = lttIndex->inactive ? MET_index_inactive : MET_index_active;
+	idv_name = name;
+	idv_uniqFlag = unique;
+	idv_segmentCount = segmentCount;
+	idv_type = descending;
+	idv_active = inactive ? MET_index_inactive : MET_index_active;
 }
 
 IndexVersion* RelationPermanent::lookup_index(thread_db* tdbb, const QualifiedName& name, ObjectBase::Flag flags)
 {
 	SET_TDBB(tdbb);
 
-	Attachment* attachment = tdbb->getAttachment();
-
-	// See if we already know the index by name
-	auto* idp = rel_indices.lookup(tdbb,
-		[tdbb, name, flags](Cached::Index* idp)->Cached::Index*
-		{
-			if (idp->getName() == name)
-			{
-				auto* idv = idp->getVersioned(tdbb, flags);
-				if (idv && idv->getName() == name)
-					return idp;
-			}
-			return nullptr;
-		},
-		flags);
-
-	if (idp)
-		return idp->getVersioned(tdbb, flags);
-	if (!(flags & CacheFlag::AUTOCREATE))
-		return nullptr;
-
-	// We need to look up the index in RDB$INDICES
-	fb_assert(getName().schema == name.schema);
-
-	AutoCacheRequest request(tdbb, irq_get_index_by_name, IRQ_REQUESTS);
 	IndexVersion* idv = nullptr;
+	rel_indices.lookup(tdbb, name, flags, nullptr, &idv);
 
-	FOR(REQUEST_HANDLE request)
+	return idv;
+}
+
+std::optional<MetaId> IndexVersion::getIdByName(thread_db* tdbb, ExName<RelationPermanent*> nm)
+{
+	SET_TDBB(tdbb);
+	Attachment* attachment = tdbb->getAttachment();
+	auto& name = nm.name;
+	std::optional<MetaId> id;
+
+	// We need to look up the index name in RDB$INDICES
+	AUTO_HANDLE(request);
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		IDX IN RDB$INDICES
 		WITH IDX.RDB$INDEX_NAME EQ name.object.c_str() AND
-			IDX.RDB$SCHEMA_NAME EQ getName().schema.c_str() AND
-			IDX.RDB$RELATION_NAME EQ getName().object.c_str()
+			IDX.RDB$SCHEMA_NAME EQ name.schema.c_str() AND
+			IDX.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
+			IDX.RDB$RELATION_NAME EQ nm.ex->getName().object.c_str()
 	{
-		if (!idv)
-			idv = rel_indices.getVersioned(tdbb, IDX.RDB$INDEX_ID - 1, flags);
-		else
-			fb_assert(false);
+		fb_assert(!id.has_value());
+		id = IDX.RDB$INDEX_ID - 1;
 	}
 	END_FOR
 
-	return idv;
+	return id;
 }
 
 Cached::Index* RelationPermanent::lookupIndex(thread_db* tdbb, const QualifiedName& name, ObjectBase::Flag flags)
 {
 	SET_TDBB(tdbb);
 
-	Attachment* attachment = tdbb->getAttachment();
-
-	// See if we already know the relation by name
-	auto* idp = rel_indices.lookup(tdbb,
-		[name](Cached::Index* idp)
-		{
-			return idp->getName() == name ? idp : nullptr;
-		},
-		flags);
-
-	if (idp || !(flags & CacheFlag::AUTOCREATE))
-		return idp;
-
-	// We need to look up the index in RDB$INDICES
-	AutoCacheRequest request(tdbb, irq_get_index_by_name, IRQ_REQUESTS);
-
-	FOR(REQUEST_HANDLE request)
-		IDX IN RDB$INDICES
-		WITH IDX.RDB$INDEX_NAME EQ name.object.c_str() AND
-			IDX.RDB$SCHEMA_NAME EQ getName().schema.c_str() AND
-			IDX.RDB$RELATION_NAME EQ getName().object.c_str()
-	{
-		if (!idp)
-		{
-			if (auto* idv = rel_indices.getVersioned(tdbb, IDX.RDB$INDEX_ID - 1, flags))
-				idp = getPermanent(idv);
-		}
-		else
-			fb_assert(false);
-	}
-	END_FOR
+	Cached::Index* idp = nullptr;
+	rel_indices.lookup(tdbb, name, flags, &idp, nullptr);
 
 	return idp;
 }
@@ -5091,6 +5270,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 	fb_assert(name.object.hasData() && name.schema.isEmpty());
 
 	const auto attachment = tdbb->getAttachment();
+	auto* metaTransaction = attachment->getMetaTransaction(tdbb);
 	AutoCacheRequest handle;
 
 	if (!schemaSearchPath)
@@ -5134,7 +5314,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId charSetHandleId;
 					handle.reset(tdbb, charSetHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						CS IN RDB$CHARACTER_SETS
 						WITH CS.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 CS.RDB$CHARACTER_SET_NAME EQ name.object.c_str()
@@ -5154,7 +5334,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId collationHandleId;
 					handle.reset(tdbb, collationHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						COLL IN RDB$COLLATIONS
 						WITH COLL.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 COLL.RDB$COLLATION_NAME EQ name.object.c_str()
@@ -5174,7 +5354,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId exceptionHandleId;
 					handle.reset(tdbb, exceptionHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						XCP IN RDB$EXCEPTIONS
 						WITH XCP.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 XCP.RDB$EXCEPTION_NAME EQ name.object.c_str()
@@ -5194,7 +5374,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId fieldHandleId;
 					handle.reset(tdbb, fieldHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						FLD IN RDB$FIELDS
 						WITH FLD.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 FLD.RDB$FIELD_NAME EQ name.object.c_str()
@@ -5214,7 +5394,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId generatorHandleId;
 					handle.reset(tdbb, generatorHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						GEN IN RDB$GENERATORS
 						WITH GEN.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 GEN.RDB$GENERATOR_NAME EQ name.object.c_str()
@@ -5229,27 +5409,28 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 
 				case obj_index:
 				{
-					fb_assert(name.package.isEmpty());
-
-					// Check LTT indexes first
-					for (const auto& lttEntry : attachment->att_local_temporary_tables)
+					// Check Created LTT indexes first
+					if (name.package.isEmpty())
 					{
-						const auto ltt = lttEntry.second;
-
-						if (ltt->name.schema != searchSchema)
-							continue;
-
-						for (const auto& index : ltt->indexes)
+						for (const auto& lttEntry : attachment->att_local_temporary_tables)
 						{
-							if (index.name.object == name.object)
-							{
-								found = true;
-								break;
-							}
-						}
+							const auto ltt = lttEntry.second;
 
-						if (found)
-							break;
+							if (ltt->name.schema != searchSchema)
+								continue;
+
+							for (const auto& index : ltt->indexes)
+							{
+								if (index.name.object == name.object)
+								{
+									found = true;
+									break;
+								}
+							}
+
+							if (found)
+								break;
+						}
 					}
 
 					if (!found)
@@ -5257,9 +5438,10 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 						static const CachedRequestId indexHandleId;
 						handle.reset(tdbb, indexHandleId);
 
-						FOR (REQUEST_HANDLE handle)
+						FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 							IDX IN RDB$INDICES
 							WITH IDX.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
+								 IDX.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '') AND
 								 IDX.RDB$INDEX_NAME EQ name.object.c_str()
 						{
 							found = true;
@@ -5278,7 +5460,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId packageHandleId;
 					handle.reset(tdbb, packageHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						PKG IN RDB$PACKAGES
 						WITH PKG.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 PKG.RDB$PACKAGE_NAME EQ name.object.c_str()
@@ -5296,7 +5478,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId procedureHandleId;
 					handle.reset(tdbb, procedureHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						PRC IN RDB$PROCEDURES
 						WITH PRC.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 PRC.RDB$PROCEDURE_NAME EQ name.object.c_str() AND
@@ -5331,7 +5513,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 							static const CachedRequestId relationHandleId;
 							handle.reset(tdbb, relationHandleId);
 
-							FOR (REQUEST_HANDLE handle)
+							FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 								REL IN RDB$RELATIONS
 								WITH REL.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 									 REL.RDB$RELATION_NAME EQ name.object.c_str()
@@ -5352,7 +5534,7 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId triggerHandleId;
 					handle.reset(tdbb, triggerHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						TRG IN RDB$TRIGGERS
 						WITH TRG.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 TRG.RDB$TRIGGER_NAME EQ name.object.c_str()
@@ -5370,11 +5552,30 @@ std::optional<ObjectType> MET_qualify_existing_name(thread_db* tdbb, QualifiedNa
 					static const CachedRequestId udfHandleId;
 					handle.reset(tdbb, udfHandleId);
 
-					FOR (REQUEST_HANDLE handle)
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
 						FUN IN RDB$FUNCTIONS
 						WITH FUN.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
 							 FUN.RDB$FUNCTION_NAME EQ name.object.c_str() AND
 							 FUN.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '')
+					{
+						found = true;
+						break;
+					}
+					END_FOR
+
+					break;
+				}
+
+				case obj_package_constant:
+				{
+					static const CachedRequestId constantHandleId;
+					handle.reset(tdbb, constantHandleId);
+
+					FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE metaTransaction)
+						CONST IN RDB$CONSTANTS
+						WITH CONST.RDB$SCHEMA_NAME EQ searchSchema.c_str() AND
+							 CONST.RDB$CONSTANT_NAME EQ name.object.c_str() AND
+							 CONST.RDB$PACKAGE_NAME EQUIV NULLIF(name.package.c_str(), '')
 					{
 						found = true;
 						break;
@@ -5410,7 +5611,7 @@ bool MET_check_schema_exists(thread_db* tdbb, const MetaName& name)
 	static const CachedRequestId cachedHandleId;
 	AutoCacheRequest handle(tdbb, cachedHandleId);
 
-	FOR (REQUEST_HANDLE handle)
+	FOR (REQUEST_HANDLE handle TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
 		SCH IN RDB$SCHEMAS
 		WITH SCH.RDB$SCHEMA_NAME EQ name.c_str()
 	{
@@ -5421,16 +5622,215 @@ bool MET_check_schema_exists(thread_db* tdbb, const MetaName& name)
 	return false;
 }
 
+ULONG MET_rel_pagespace(Jrd::thread_db* tdbb, USHORT rel_id)
+{
+/**************************************
+ *
+ *	M E T _ r e l _ p a g e s p a c e
+ *
+ **************************************
+ *
+ * Functional description
+ *      Find id and filename of tablespace by ID of relation and allocate page space
+ *      Returns page space id for relation of default DB_PAGE_SPACE if table space
+ *      for relation is not specified
+ *      RS: Probably later it would be useful to implement cache of tablespaces
+ *
+ **************************************/
+	const auto attachment = tdbb->getAttachment();
+	const auto metaTransaction = attachment->getMetaTransaction(tdbb);
+
+	ULONG pageSpaceId = DB_PAGE_SPACE;
+
+	AutoCacheRequest request(tdbb, irq_find_rel_ts, IRQ_REQUESTS);
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+		REL IN RDB$RELATIONS
+			WITH REL.RDB$RELATION_ID EQ rel_id AND
+				 REL.RDB$TABLESPACE_NAME NOT MISSING
+	{
+#ifdef DEV_BUILD
+		if (!attachment->isGbak() && fb_utils::hasTablespaceName(rel_t(REL.RDB$RELATION_TYPE)))
+			fb_assert(!REL.RDB$TABLESPACE_NAME.NULL);
+#endif
+		pageSpaceId = Tablespace::lookupId(tdbb, REL.RDB$TABLESPACE_NAME);
+	}
+	END_FOR
+
+	return pageSpaceId;
+}
+
+ULONG MET_index_pagespace(thread_db* tdbb, RelationPermanent* relation, USHORT idx_id)
+{
+/**************************************
+ *
+ *	M E T _ i n d e x _ t a b l e s p a c e
+ *
+ **************************************
+ *
+ * Functional description
+ *      Find tablespace name for index and lookup page space for it.
+ *      If there is no tablespace for the index or relation is system
+ *      returns relation pagespace.
+ *
+ **************************************/
+	// Relation tablespace name must be in system table after index creation
+	// If it's not so we should use the main DB page space.
+	ULONG pageSpaceId = DB_PAGE_SPACE;
+
+	// System relations are always inside the default page space
+	if (relation->isSystem())
+		return pageSpaceId;
+
+	const auto attachment = tdbb->getAttachment();
+	const auto metaTransaction = attachment->getMetaTransaction(tdbb);
+
+	AutoCacheRequest request(tdbb, irq_find_idx_ts, IRQ_REQUESTS);
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+		IDX IN RDB$INDICES
+			WITH IDX.RDB$SCHEMA_NAME EQ relation->rel_name.schema.c_str() AND
+			IDX.RDB$RELATION_NAME EQ relation->rel_name.object.c_str() AND
+			IDX.RDB$INDEX_ID EQ idx_id + 1 AND
+			IDX.RDB$TABLESPACE_NAME NOT MISSING
+	{
+		pageSpaceId = Tablespace::lookupId(tdbb, IDX.RDB$TABLESPACE_NAME);
+	}
+	END_FOR
+
+	return pageSpaceId;
+}
+
+ULONG MET_tablespace_id(thread_db* tdbb, const MetaName& name, PathName& fileName)
+{
+/**************************************
+ *
+ *	M E T _ t a b l e s p a c e _ i d
+ *
+ **************************************
+ *
+ * Functional description
+ *      Get tablespace ID by its name.
+ *
+ **************************************/
+	const auto attachment = tdbb->getAttachment();
+	const auto metaTransaction = attachment->getMetaTransaction(tdbb);
+
+	fb_assert(name.hasData());
+
+	ULONG id = 0;
+
+	AutoCacheRequest request(tdbb, irq_find_ts_id, IRQ_REQUESTS);
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+		TS IN RDB$TABLESPACES
+		WITH TS.RDB$TABLESPACE_NAME EQ name.c_str()
+	{
+		id = TS.RDB$TABLESPACE_ID;
+		fileName = TS.RDB$FILE_NAME;
+	}
+	END_FOR
+
+	return id;
+}
+
+
+bool MET_tablespace(thread_db* tdbb, ULONG id, MetaName& name, PathName& fileName)
+{
+/**************************************
+ *
+ *	M E T _ t a b l e s p a c e
+ *
+ **************************************
+ *
+ * Functional description
+ *      Read tablespace metadata from disk, return false if not found.
+ *
+ **************************************/
+	const auto attachment = tdbb->getAttachment();
+	const auto metaTransaction = attachment->getMetaTransaction(tdbb);
+
+	fb_assert(PageSpace::isTablespace(id));
+
+	bool found = false;
+
+	AutoCacheRequest request(tdbb, irq_find_ts, IRQ_REQUESTS);
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+		TS IN RDB$TABLESPACES
+		WITH TS.RDB$TABLESPACE_ID EQ id
+	{
+		found = true;
+		name = TS.RDB$TABLESPACE_NAME;
+		fileName = TS.RDB$FILE_NAME;
+	}
+	END_FOR
+
+	return found;
+}
+
+
+void MET_get_ts_files(Jrd::thread_db* tdbb, ObjectsArray<PathName>& files)
+{
+/**************************************
+ *
+ *	M E T _ g e t _ t s _ f i l e s
+ *
+ **************************************
+ *
+ * Functional description
+ *      List all tablespace file names
+ *
+ **************************************/
+	const auto attachment = tdbb->getAttachment();
+	const auto metaTransaction = attachment->getMetaTransaction(tdbb);
+
+	AutoCacheRequest request(tdbb, irq_list_ts_files, IRQ_REQUESTS);
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+		TS IN RDB$TABLESPACES WITH
+		(TS.RDB$SYSTEM_FLAG MISSING OR TS.RDB$SYSTEM_FLAG NE RDB_system)
+	{
+		files.push(TS.RDB$FILE_NAME);
+	}
+	END_FOR
+}
+
+void MET_scan_tablespaces(Jrd::thread_db* tdbb)
+{
+/**************************************
+ *
+ *	M E T _ s c a n _ t a b l e s p a c e s
+ *
+ **************************************
+ *
+ * Functional description
+ *      Scan every tablespace to cache it.
+ *      The main usage is to scan every tablespace PIP
+ *      in walk_pip
+ *
+ **************************************/
+	const auto attachment = tdbb->getAttachment();
+	const auto metaTransaction = attachment->getMetaTransaction(tdbb);
+
+	// Now we need to find tablespace in system table
+	AutoCacheRequest request(tdbb, irq_scan_ts, IRQ_REQUESTS);
+
+	FOR(REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+		TS IN RDB$TABLESPACES
+	{
+		if (!Tablespace::lookup(tdbb, TS.RDB$TABLESPACE_NAME))
+			fb_assert(false);
+	}
+	END_FOR
+}
+
 bool MET_get_ltt_index(Attachment* attachment, const QualifiedName& indexName,
 	LocalTemporaryTable** outLtt, LocalTemporaryTable::Index** outIndex)
 {
 /**************************************
  *
  *  M E T _ g e t _ l t t _ i n d e x
- *
- **************************************
- *
- * Functional description
  *  Look up an index by name in all LTTs of the current attachment.
  *  If found, returns true and sets outLtt to the owning LocalTemporaryTable
  *  and outIndex to point to the index. If not found, returns false.
@@ -5486,9 +5886,11 @@ jrd_rel* MetadataCache::getLtt(thread_db* tdbb, const QualifiedName& name)
 {
 	Attachment* attachment = tdbb->getAttachment();
 
-	if (const auto lttPtr = attachment->att_local_temporary_tables.get(name))
-		return (*lttPtr)->relation;
+	if (name.package.isEmpty())
+	{
+		if (const auto lttPtr = attachment->att_local_temporary_tables.get(name))
+			return (*lttPtr)->relation;
+	}
 
 	return nullptr;
 }
-

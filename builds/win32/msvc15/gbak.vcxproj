@@ -31,6 +31,7 @@
     <WindowsTargetPlatformVersion Condition="'$(VisualStudioVersion)'=='15.0'">10.0.17763.0</WindowsTargetPlatformVersion>
     <WindowsTargetPlatformVersion Condition="'$(VisualStudioVersion)'=='16.0'">10.0</WindowsTargetPlatformVersion>
     <WindowsTargetPlatformVersion Condition="'$(VisualStudioVersion)'=='17.0'">10.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion Condition="'$(VisualStudioVersion)'=='18.0'">10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
@@ -284,6 +285,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\..\src\burp\main\burpMain.cpp" />
+    <ClCompile Include="..\..\..\src\burp\main\FastPathBurpProviderStub.cpp" />
+    <ClCompile Include="..\..\..\src\burp\main\FastPathRecordWriterStub.cpp" />
+    <ClCompile Include="..\..\..\src\burp\main\FastPathRecordReaderStub.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

@@ -30,6 +30,7 @@ RELATION(nam_pages, rel_pages, ODS_8_0, rel_persistent)
 	FIELD(f_pag_id, nam_r_id, fld_r_id, 0, ODS_8_0)
 	FIELD(f_pag_seq, nam_p_sequence, fld_p_sequence, 0, ODS_8_0)
 	FIELD(f_pag_type, nam_p_type, fld_p_type, 0, ODS_8_0)
+	FIELD(f_pag_ts, nam_ts_id, fld_ts_id, 0, ODS_14_0)
 END_RELATION
 
 // Relation 1 (RDB$DATABASE)
@@ -85,6 +86,8 @@ RELATION(nam_i_segments, rel_segments, ODS_8_0, rel_persistent)
 	FIELD(f_seg_position, nam_f_position, fld_f_position, 1, ODS_8_0)
 	FIELD(f_seg_statistics, nam_statistics, fld_statistics, 1, ODS_11_0)
 	FIELD(f_seg_schema, nam_sch_name, fld_sch_name, 1, ODS_14_0)
+	FIELD(f_seg_pkg_name, nam_pkg_name, fld_pkg_name, 1, ODS_14_0)
+	FIELD(f_seg_char_length, nam_char_length, fld_f_length, 1, ODS_14_0)
 END_RELATION
 
 // Relation 4 (RDB$INDICES)
@@ -106,7 +109,8 @@ RELATION(nam_indices, rel_indices, ODS_8_0, rel_persistent)
 	FIELD(f_idx_cond_source, nam_cond_source, fld_source, 1, ODS_13_1)
 	FIELD(f_idx_schema, nam_sch_name, fld_sch_name, 1, ODS_14_0)
 	FIELD(f_idx_foreign_schema, nam_foreign_sch_name, fld_sch_name, 1, ODS_14_0)
-	FIELD(f_idx_format, nam_fmt, fld_format, 1, ODS_14_0)
+	FIELD(f_idx_pkg_name, nam_pkg_name, fld_pkg_name, 1, ODS_14_0)
+	FIELD(f_idx_ts_name, nam_ts_name, fld_ts_name, 1, ODS_14_0)
 END_RELATION
 
 // Relation 5 (RDB$RELATION_FIELDS)
@@ -134,6 +138,8 @@ RELATION(nam_r_fields, rel_rfr, ODS_8_0, rel_persistent)
 	FIELD(f_rfr_identity_type, nam_identity_type, fld_identity_type, 1, ODS_12_0)
 	FIELD(f_rfr_schema, nam_sch_name, fld_sch_name, 1, ODS_14_0)
 	FIELD(f_rfr_field_source_schema, nam_field_source_sch_name, fld_sch_name, 1, ODS_14_0)
+	FIELD(f_rfr_pkg_name, nam_pkg_name, fld_pkg_name, 1, ODS_14_0)
+	FIELD(f_rfr_ts_name, nam_ts_name, fld_ts_name, 1, ODS_14_0)
 END_RELATION
 
 // Relation 6 (RDB$RELATIONS)
@@ -157,6 +163,9 @@ RELATION(nam_relations, rel_relations, ODS_8_0, rel_persistent)
 	FIELD(f_rel_type, nam_r_type, fld_r_type, 0, ODS_11_1)
 	FIELD(f_rel_sql_security, nam_sql_security, fld_b_sql_security, 1, ODS_13_0)
 	FIELD(f_rel_schema, nam_sch_name, fld_sch_name, 1, ODS_14_0)
+	FIELD(f_rel_pkg_name, nam_pkg_name, fld_pkg_name, 1, ODS_14_0)
+	FIELD(f_rel_private_flag, nam_private_flag, fld_flag_nullable, 1, ODS_14_0)
+	FIELD(f_rel_ts_name, nam_ts_name, fld_ts_name, 1, ODS_14_0)
 END_RELATION
 
 // Relation 7 (RDB$VIEW_RELATIONS)
@@ -260,6 +269,7 @@ RELATION(nam_funs, rel_funs, ODS_8_0, rel_persistent)
 	FIELD(f_fun_deterministic_flag, nam_deterministic_flag, fld_flag_nullable, 0, ODS_12_0)
 	FIELD(f_fun_sql_security, nam_sql_security, fld_b_sql_security, 1, ODS_13_0)
 	FIELD(f_fun_schema, nam_sch_name, fld_sch_name, 1, ODS_14_0)
+	FIELD(f_fun_aggregate_flag, nam_aggregate_flag, fld_flag_nullable, 0, ODS_14_0)
 END_RELATION
 
 // Relation 15 (RDB$FUNCTION_ARGUMENTS)
@@ -681,6 +691,7 @@ RELATION(nam_packages, rel_packages, ODS_12_0, rel_persistent)
 	FIELD(f_pkg_desc, nam_description, fld_description, 1, ODS_12_0)
 	FIELD(f_pkg_sql_security, nam_sql_security, fld_b_sql_security, 1, ODS_13_0)
 	FIELD(f_pkg_schema, nam_sch_name, fld_sch_name, 1, ODS_14_0)
+	FIELD(f_pkg_id, nam_pkg_id, fld_pkg_id, 0, ODS_14_0)
 END_RELATION
 
 // Relation 43 (SEC$USERS)
@@ -750,6 +761,7 @@ RELATION(nam_mon_tab_stats, rel_mon_tab_stats, ODS_12_0, rel_virtual)
 	FIELD(f_mon_tab_rec_stat_id, nam_mon_rec_stat_id, fld_stat_id, 0, ODS_12_0)
 	FIELD(f_mon_tab_sch_name, nam_mon_sch_name, fld_sch_name, 0, ODS_14_0)
 	FIELD(f_mon_tab_type, nam_mon_tab_type, fld_tab_type, 0, ODS_14_0)
+	FIELD(f_mon_tab_pkg_name, nam_mon_pkg_name, fld_pkg_name, 0, ODS_14_0)
 END_RELATION
 
 // Relation 50 (RDB$TIME_ZONES)
@@ -839,4 +851,38 @@ RELATION(nam_mon_local_temp_table_columns, rel_mon_local_temp_table_columns, ODS
 	FIELD(f_mon_lttc_not_null, nam_mon_null_flag, fld_null_flag, 0, ODS_14_0)
 	FIELD(f_mon_lttc_charset_id, nam_mon_charset_id, fld_charset_id, 0, ODS_14_0)
 	FIELD(f_mon_lttc_collate_id, nam_mon_collate_id, fld_collate_id, 0, ODS_14_0)
+END_RELATION
+
+// Relation 59 (RDB$CONSTANTS)
+RELATION(nam_constants, rel_constants, ODS_14_0, rel_persistent)
+	FIELD(f_const_name, nam_const_name, fld_f_name, 0, ODS_14_0)
+	FIELD(f_const_package, nam_pkg_name, fld_pkg_name, 1, ODS_14_0)
+	FIELD(f_const_field, nam_f_source, fld_f_name, 0, ODS_14_0)
+	FIELD(f_const_field_source_schema, nam_field_source_sch_name, fld_sch_name, 0, ODS_14_0)
+	FIELD(f_const_private_flag, nam_private_flag, fld_flag_nullable, 0, ODS_14_0)
+	FIELD(f_const_blr, nam_const_blr, fld_const_blr, 0, ODS_14_0)
+	FIELD(f_const_source, nam_const_source, fld_source, 1, ODS_14_0)
+	FIELD(f_const_package_schema, nam_sch_name, fld_sch_name, 0, ODS_14_0)
+	FIELD(f_const_description, nam_description, fld_description, 1, ODS_14_0)
+END_RELATION
+
+// Relation 60 (RDB$TABLESPACES)
+RELATION(nam_tablespaces, rel_tablespaces, ODS_14_0, rel_persistent)
+	FIELD(f_ts_id, nam_ts_id, fld_ts_id, 0, ODS_14_0)
+	FIELD(f_ts_name, nam_ts_name, fld_ts_name, 1, ODS_14_0)
+	FIELD(f_ts_class, nam_class, fld_class, 1, ODS_14_0)
+	FIELD(f_ts_sys_flag, nam_sys_flag, fld_flag, 1, ODS_14_0)
+	FIELD(f_ts_desc, nam_description, fld_description, 1, ODS_14_0)
+	FIELD(f_ts_owner, nam_owner, fld_user, 1, ODS_14_0)
+	FIELD(f_ts_file, nam_file_name, fld_file_name, 1, ODS_14_0)
+	FIELD(f_ts_offline, nam_ts_offline, fld_bool, 1, ODS_14_0)
+	FIELD(f_ts_readonly, nam_ts_readonly, fld_bool, 1, ODS_14_0)
+END_RELATION
+
+// Relation 61 (MON$TABLESPACE_STATS)
+RELATION(nam_mon_ts_stats, rel_mon_ts_stats, ODS_14_0, rel_virtual)
+	FIELD(f_mon_ts_stat_id, nam_mon_stat_id, fld_stat_id, 0, ODS_14_0)
+	FIELD(f_mon_ts_stat_group, nam_mon_stat_group, fld_stat_group, 0, ODS_14_0)
+	FIELD(f_mon_ts_name, nam_mon_ts_name, fld_ts_name, 0, ODS_14_0)
+	FIELD(f_mon_tab_io_stat_id, nam_mon_io_stat_id, fld_stat_id, 0, ODS_14_0)
 END_RELATION

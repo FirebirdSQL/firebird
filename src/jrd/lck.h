@@ -67,6 +67,7 @@ enum lck_t : UCHAR {
 	LCK_idx_rescan,				// Index rescan lock
 	LCK_prc_rescan,				// Procedure rescan lock
 	LCK_fun_rescan,				// Function existence lock
+	LCK_package_rescan,			// Package existence lock
 	LCK_rel_partners,			// Relation partners lock
 	LCK_crypt,					// Crypt lock for single crypt thread
 	LCK_crypt_status,			// Notifies about changed database encryption status
@@ -77,7 +78,7 @@ enum lck_t : UCHAR {
 	LCK_dsql_statement_cache,	// DSQL statement cache lock
 	LCK_profiler_listener,		// Remote profiler listener
 	LCK_dbwide_triggers,		// Database wide triggers rescan lock
-	LCK_idx_create				// Taken during index build process
+	LCK_tablespace				// Tablespace existance lock
 };
 
 // Lock owner types
@@ -187,6 +188,7 @@ public:
 
 	void setKey(SINT64 value)
 	{
+		fb_assert(lck_length);
 		lck_key.key_long = value;
 	}
 };

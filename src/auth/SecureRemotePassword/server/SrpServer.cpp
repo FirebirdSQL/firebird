@@ -289,6 +289,12 @@ int SrpServer::authenticate(CheckStatusWrapper* status, IServerBlock* sb, IWrite
 				return AUTH_MORE_DATA;
 			}
 
+			// create SRP-calculating server
+			server = remotePasswordFactory();
+
+			// validate client pubkey
+			server->clientPublicKey = server->setKey(clientPubKey.c_str());
+
 			// load verifier and salt from security database
 			Metadata messages;
 			messages.param->login.set(account.c_str());
@@ -319,8 +325,7 @@ int SrpServer::authenticate(CheckStatusWrapper* status, IServerBlock* sb, IWrite
 			BigInteger(s).getText(salt);
 			dumpIt("Srv: salt", salt);
 
-			// create SRP-calculating server
-			server = remotePasswordFactory();
+			// calculate serverPubKey
 			server->genServerKey(serverPubKey, verifier);
 
 			// Ready to prepare data for client and calculate session key
@@ -341,7 +346,7 @@ int SrpServer::authenticate(CheckStatusWrapper* status, IServerBlock* sb, IWrite
 				return AUTH_FAILED;
 			}
 
-			server->serverSessionKey(sessionKey, clientPubKey.c_str(), verifier);
+			server->serverSessionKey(sessionKey, verifier);
 			dumpIt("Srv: sessionKey", sessionKey);
 			return AUTH_MORE_DATA;
 		}
@@ -349,6 +354,13 @@ int SrpServer::authenticate(CheckStatusWrapper* status, IServerBlock* sb, IWrite
 		unsigned int length;
 		const unsigned char* val = sb->getData(&length);
 		HANDSHAKE_DEBUG(fprintf(stderr, "Srv: SRP: phase2, data length is %d\n", length));
+
+		// Proof is a hash - its hex representation cannot exceed SRP_KEY_SIZE * 2
+		// Reject oversized input before parsing to avoid wasting CPU/memory in mp_read_radix
+		static constexpr uint32_t MAX_PROOF_LENGTH = RemotePassword::SRP_KEY_SIZE * 2;
+		if (length > MAX_PROOF_LENGTH)
+			return AUTH_FAILED;
+
 		string proof;
 		proof.assign(val, length);
 		BigInteger clientProof(proof.c_str());

@@ -19,18 +19,25 @@
  */
 
 #include "firebird.h"
+#include "../common/utils_proto.h"
 #include "../dsql/AggNodes.h"
 #include "../dsql/ExprNodes.h"
+#include "../dsql/StmtNodes.h"
 #include "../jrd/jrd.h"
 #include "firebird/impl/blr.h"
 #include "../jrd/btr.h"
 #include "../jrd/exe.h"
+#include "../jrd/ExtEngineManager.h"
+#include "../jrd/Function.h"
+#include "../jrd/Statement.h"
+#include "../jrd/met.h"
 #include "../jrd/tra.h"
 #include "../jrd/recsrc/RecordSource.h"
 #include "../jrd/blb_proto.h"
 #include "../jrd/cmp_proto.h"
 #include "../jrd/evl_proto.h"
 #include "../jrd/intl_proto.h"
+#include "../jrd/met_proto.h"
 #include "../jrd/mov_proto.h"
 #include "../jrd/par_proto.h"
 #include "../dsql/ddl_proto.h"
@@ -85,11 +92,14 @@ DmlNode* AggNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb,
 
 	const UCHAR count = csb->csb_blr_reader.getByte();
 
-	NodeRefsHolder holder(pool);
-	node->getChildren(holder, false);
+	if (!node->isVariadicArgs())
+	{
+		NodeRefsHolder holder(pool);
+		node->getChildren(holder, false);
 
-	if (count != holder.refs.getCount())
-		PAR_error(csb, Arg::Gds(isc_funmismat) << name);
+		if (count != holder.refs.getCount())
+			PAR_error(csb, Arg::Gds(isc_funmismat) << name);
+	}
 
 	node->parseArgs(tdbb, csb, count);
 
@@ -198,6 +208,15 @@ bool AggNode::dsqlAggregate2Finder(Aggregate2Finder& visitor)
 
 	bool found = false;
 	FieldFinder fieldFinder(visitor.getPool(), visitor.checkScopeLevel, visitor.matchType);
+
+	// Fields used inside sub-selects of our arguments say nothing about the scope
+	// level this aggregate itself belongs to - they are checked when the sub-select
+	// is processed. Note that AggNode::dsqlAggregateFinder() treats an aggregate
+	// like this as belonging to the context where it's written (see the
+	// localDeepestLevel == 0 case there). Ignoring them here allows an aggregate
+	// like LIST(DISTINCT (SELECT ...)) to escape the checks that use this visitor,
+	// which makes it run without a sort block allocated. See #8012 in the tracker.
+	fieldFinder.ignoreSubSelects = true;
 
 	NodeRefsHolder holder(visitor.getPool());
 	getChildren(holder, true);
@@ -373,6 +392,8 @@ void AggNode::aggInit(thread_db* tdbb, Request* request) const
 	{
 		// Initialize a sort to reject duplicate values.
 
+		fb_assert(asb);
+
 		impure_agg_sort* asbImpure = request->getImpure<impure_agg_sort>(asb->impure);
 
 		// Get rid of the old sort areas if this request has been used already.
@@ -483,6 +504,22 @@ bool AggNode::aggPass(thread_db* tdbb, Request* request) const
 	return true;
 }
 
+void AggNode::aggRemove(thread_db* tdbb, Request* request) const
+{
+	fb_assert(supportsAggRemove(false) && !distinct && !sort);
+
+	dsc* desc = nullptr;
+
+	if (arg)
+	{
+		desc = EVL_expr(tdbb, request, arg);
+		if (!desc)
+			return;
+	}
+
+	aggRemove(tdbb, request, desc);
+}
+
 void AggNode::aggFinish(thread_db* /*tdbb*/, Request* request) const
 {
 	if (asb)
@@ -505,6 +542,8 @@ dsc* AggNode::execute(thread_db* tdbb, Request* request) const
 
 	if (distinct || sort)
 	{
+		fb_assert(asb);
+
 		impure_agg_sort* asbImpure = request->getImpure<impure_agg_sort>(asb->impure);
 		dsc desc = asb->desc;
 
@@ -536,6 +575,900 @@ dsc* AggNode::execute(thread_db* tdbb, Request* request) const
 	}
 
 	return aggExecute(tdbb, request);
+}
+
+
+//--------------------
+
+
+static AggNode::Register<CustomAggNode> customAggInfo("CUSTOM_AGGREGATE", blr_invoke_agg_function);
+
+CustomAggNode::CustomAggNode(MemoryPool& pool, const QualifiedName& aName, ValueListNode* aArgs)
+	: AggNode(pool, customAggInfo, false, false, nullptr),
+	  name(pool, aName),
+	  args(aArgs)
+{
+}
+
+DmlNode* CustomAggNode::parse(thread_db* tdbb, MemoryPool& pool, CompilerScratch* csb, const UCHAR /*blrOp*/)
+{
+	const auto predateCheck = [&](bool condition, const char* preVerb, const char* postVerb)
+	{
+		if (!condition)
+		{
+			string str;
+			str.printf("%s should predate %s", preVerb, postVerb);
+			PAR_error(csb, Arg::Gds(isc_random) << str);
+		}
+	};
+
+	auto& blrReader = csb->csb_blr_reader;
+	QualifiedName name;
+	const auto node = FB_NEW_POOL(pool) CustomAggNode(pool);
+	ObjectsArray<MetaName>* argNames = nullptr;
+	const UCHAR* argNamesPos = nullptr;
+	USHORT argCount = 0;
+	bool hasArgs = false;
+	bool hasFilter = false;
+
+	UCHAR subCode;
+
+	while ((subCode = blrReader.getByte()) != blr_end)
+	{
+		switch (subCode)
+		{
+			case blr_invoke_agg_function_id:
+			{
+				predateCheck(!node->function, "blr_invoke_agg_function_id", "blr_invoke_agg_function_id");
+
+				bool isSub = false;
+				UCHAR functionIdCode;
+
+				while ((functionIdCode = blrReader.getByte()) != blr_end)
+				{
+					switch (functionIdCode)
+					{
+						case blr_invoke_agg_function_id_schema:
+							blrReader.getMetaName(name.schema);
+							break;
+
+						case blr_invoke_agg_function_id_package:
+							blrReader.getMetaName(name.package);
+							break;
+
+						case blr_invoke_agg_function_id_name:
+							blrReader.getMetaName(name.object);
+							break;
+
+						case blr_invoke_agg_function_id_sub:
+							isSub = true;
+							break;
+
+						default:
+							PAR_error(csb, Arg::Gds(isc_random) << "Invalid blr_invoke_agg_function_id");
+					}
+				}
+
+				node->name = name;
+
+				if (isSub)
+				{
+					for (auto curCsb = csb; curCsb && !node->function; curCsb = curCsb->mainCsb)
+					{
+						if (DeclareSubFuncNode* declareNode; curCsb->subFunctions.get(name.object, declareNode))
+							node->function = declareNode->routine;
+					}
+				}
+				else
+				{
+					auto* func = MetadataCache::getPerm<Cached::Function>(tdbb, name, CacheFlag::AUTOCREATE);
+					if (func)
+						node->function = csb->csb_resources->functions.registerResource(func);
+				}
+
+				if (!node->function)
+					PAR_error(csb, Arg::Gds(isc_funnotdef) << name.toQuotedString());
+
+				if (!node->function(tdbb)->fun_aggregate)
+					PAR_error(csb, Arg::Gds(isc_funnotdef) << name.toQuotedString());
+
+				break;
+			}
+
+			case blr_invoke_agg_function_arg_names:
+			{
+				predateCheck(node->function, "blr_invoke_agg_function_id", "blr_invoke_agg_function_arg_names");
+				predateCheck(!node->args, "blr_invoke_agg_function_arg_names", "blr_invoke_agg_function_args");
+
+				argNamesPos = blrReader.getPos();
+				USHORT argNamesCount = blrReader.getWord();
+				MetaName argName;
+
+				argNames = FB_NEW_POOL(pool) ObjectsArray<MetaName>(pool);
+
+				while (argNamesCount--)
+				{
+					blrReader.getMetaName(argName);
+					argNames->add(argName);
+				}
+
+				break;
+			}
+
+			case blr_invoke_agg_function_args:
+				predateCheck(node->function, "blr_invoke_agg_function_id", "blr_invoke_agg_function_args");
+				predateCheck(!node->args, "blr_invoke_agg_function_args", "blr_invoke_agg_function_args");
+
+				argCount = blrReader.getWord();
+				node->args = PAR_args(tdbb, csb, argCount, MAX(argCount, node->function(tdbb)->fun_inputs));
+				hasArgs = true;
+				break;
+
+			case blr_invoke_agg_function_filter:
+				predateCheck(node->args, "blr_invoke_agg_function_args", "blr_invoke_agg_function_filter");
+				predateCheck(!hasFilter, "blr_invoke_agg_function_filter", "blr_invoke_agg_function_filter");
+
+				node->dsqlFilter = PAR_parse_boolean(tdbb, csb);
+				hasFilter = true;
+				break;
+
+			default:
+				PAR_error(csb, Arg::Gds(isc_random) << "Invalid blr_invoke_agg_function sub code");
+		}
+	}
+
+	if (!node->function)
+		PAR_error(csb, Arg::Gds(isc_funnotdef) << name.toQuotedString());
+
+	if (!hasArgs)
+		PAR_error(csb, Arg::Gds(isc_random) << "blr_invoke_agg_function_args missing");
+
+	if (argNames && argNames->getCount() > argCount)
+	{
+		blrReader.setPos(argNamesPos);
+		PAR_error(csb,
+			Arg::Gds(isc_random) <<
+			"blr_invoke_agg_function_arg_names count cannot be greater than blr_invoke_agg_function_args");
+	}
+
+	const auto function = node->function(tdbb);
+	Arg::StatusVector mismatchStatus;
+
+	if (!argNames && argCount > function->fun_inputs)
+		mismatchStatus << Arg::Gds(isc_wronumarg);
+	else if (argNames)
+	{
+		const auto positionalArgCount = argCount - argNames->getCount();
+		auto argIt = node->args->items.begin();
+		LeftPooledMap<MetaName, NestConst<ValueExprNode>> argsByName;
+
+		if (positionalArgCount)
+		{
+			if (positionalArgCount > function->fun_inputs)
+				mismatchStatus << Arg::Gds(isc_wronumarg);
+
+			for (auto pos = 0u; pos < positionalArgCount; ++pos)
+			{
+				if (pos < function->fun_inputs)
+				{
+					const auto parameter = function->getInputFields()[pos];
+
+					if (parameter->prm_name.hasData() && argsByName.put(parameter->prm_name, *argIt))
+						mismatchStatus << Arg::Gds(isc_param_multiple_assignments) << parameter->prm_name;
+				}
+
+				++argIt;
+			}
+		}
+
+		for (const auto& argName : *argNames)
+		{
+			if (argsByName.put(argName, *argIt++))
+				mismatchStatus << Arg::Gds(isc_param_multiple_assignments) << argName;
+		}
+
+		node->args->items.resize(function->getInputFields().getCount());
+		argIt = node->args->items.begin();
+
+		for (auto& parameter : function->getInputFields())
+		{
+			NestConst<Jrd::ValueExprNode>* argValue;
+			bool argExists = false;
+
+			if (parameter->prm_name.hasData())
+			{
+				argExists = argsByName.exist(parameter->prm_name);
+				argValue = argsByName.get(parameter->prm_name);
+
+				if (argValue)
+				{
+					*argIt = *argValue;
+					argsByName.remove(parameter->prm_name);
+				}
+			}
+			else
+				argValue = argIt;
+
+			if (!argValue || !*argValue)
+			{
+				if (parameter->prm_default_value)
+					*argIt = CMP_clone_node(tdbb, csb, parameter->prm_default_value);
+				else if (argExists)	// explicit DEFAULT in caller
+				{
+					FieldInfo fieldInfo;
+
+					if (parameter->prm_mechanism != prm_mech_type_of &&
+						!fb_utils::implicit_domain(parameter->prm_field_source.object.c_str()))
+					{
+						const QualifiedNameMetaNamePair entry(parameter->prm_field_source, {});
+
+						if (!csb->csb_map_field_info.get(entry, fieldInfo))
+						{
+							dsc dummyDesc;
+							MET_get_domain(tdbb, csb->csb_pool, parameter->prm_field_source, &dummyDesc, &fieldInfo);
+							csb->csb_map_field_info.put(entry, fieldInfo);
+						}
+					}
+
+					if (fieldInfo.defaultValue)
+						*argIt = CMP_clone_node(tdbb, csb, fieldInfo.defaultValue);
+					else
+						*argIt = NullNode::instance();
+				}
+				else
+					mismatchStatus << Arg::Gds(isc_param_no_default_not_specified) << parameter->prm_name;
+			}
+
+			++argIt;
+		}
+
+		if (argsByName.hasData())
+		{
+			for (const auto& argPair : argsByName)
+				mismatchStatus << Arg::Gds(isc_param_not_exist) << argPair.first;
+		}
+	}
+	else
+	{
+		auto argIt = node->args->items.begin();
+
+		for (unsigned i = 0; i < function->getInputFields().getCount(); ++i, ++argIt)
+		{
+			auto parameter = function->getInputFields()[i];
+
+			if (i < argCount && *argIt)
+				continue;
+
+			if (parameter->prm_default_value)
+				*argIt = CMP_clone_node(tdbb, csb, parameter->prm_default_value);
+			else if (i < argCount)	// explicit DEFAULT in caller
+			{
+				FieldInfo fieldInfo;
+
+				if (parameter->prm_mechanism != prm_mech_type_of &&
+					!fb_utils::implicit_domain(parameter->prm_field_source.object.c_str()))
+				{
+					const QualifiedNameMetaNamePair entry(parameter->prm_field_source, {});
+
+					if (!csb->csb_map_field_info.get(entry, fieldInfo))
+					{
+						dsc dummyDesc;
+						MET_get_domain(tdbb, csb->csb_pool, parameter->prm_field_source, &dummyDesc, &fieldInfo);
+						csb->csb_map_field_info.put(entry, fieldInfo);
+					}
+				}
+
+				if (fieldInfo.defaultValue)
+					*argIt = CMP_clone_node(tdbb, csb, fieldInfo.defaultValue);
+				else
+					*argIt = NullNode::instance();
+			}
+			else
+				mismatchStatus << Arg::Gds(isc_param_no_default_not_specified) << parameter->prm_name;
+		}
+	}
+
+	if (mismatchStatus.hasData())
+		status_exception::raise(Arg::Gds(isc_fun_param_mismatch) << name.toQuotedString() << mismatchStatus);
+
+	if (!node->function.isSubRoutine() && csb->collectingDependencies())
+	{
+		{	// scope
+			Dependency dependency(obj_udf);
+			dependency.function = node->function();
+			csb->addDependency(dependency);
+		}
+
+		if (argNames)
+		{
+			for (const auto& argName : *argNames)
+			{
+				Dependency dependency(obj_udf);
+				dependency.function = node->function();
+				dependency.subName = argName;
+				csb->addDependency(dependency);
+			}
+		}
+	}
+
+	return node;
+}
+
+string CustomAggNode::internalPrint(NodePrinter& printer) const
+{
+	AggNode::internalPrint(printer);
+
+	NODE_PRINT(printer, name);
+	NODE_PRINT(printer, args);
+	NODE_PRINT(printer, dsqlFilter);
+	NODE_PRINT(printer, dsqlArgNames);
+
+	return "CustomAggNode";
+}
+
+bool CustomAggNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const
+{
+	if (!AggNode::dsqlMatch(dsqlScratch, other, ignoreMapCast))
+		return false;
+
+	const auto o = nodeAs<CustomAggNode>(other);
+	fb_assert(o);
+
+	if ((dsqlArgNames && !o->dsqlArgNames) || (!dsqlArgNames && o->dsqlArgNames))
+		return false;
+
+	if (dsqlArgNames && o->dsqlArgNames)
+	{
+		if (dsqlArgNames->getCount() != o->dsqlArgNames->getCount())
+			return false;
+
+		for (auto i = 0u; i < dsqlArgNames->getCount(); ++i)
+		{
+			if ((*dsqlArgNames)[i] != (*o->dsqlArgNames)[i])
+				return false;
+		}
+	}
+
+	return name == o->name &&
+		((!dsqlFilter && !o->dsqlFilter) ||
+			(dsqlFilter && o->dsqlFilter && dsqlFilter->dsqlMatch(dsqlScratch, o->dsqlFilter, ignoreMapCast))) &&
+		((!args && !o->args) || (args && o->args && args->dsqlMatch(dsqlScratch, o->args, ignoreMapCast)));
+}
+
+void CustomAggNode::setParameterName(dsql_par* parameter) const
+{
+	parameter->par_name = parameter->par_alias = dsqlFunction->udf_name.object;
+}
+
+void CustomAggNode::genBlr(DsqlCompilerScratch* dsqlScratch)
+{
+	dsqlScratch->appendUChar(blr_invoke_agg_function);
+
+	dsqlScratch->appendUChar(blr_invoke_agg_function_id);
+
+	if (dsqlFunction->udf_name.schema.hasData())
+	{
+		dsqlScratch->appendUChar(blr_invoke_agg_function_id_schema);
+		dsqlScratch->appendMetaString(dsqlFunction->udf_name.schema.c_str());
+	}
+
+	if (dsqlFunction->udf_name.package.hasData())
+	{
+		dsqlScratch->appendUChar(blr_invoke_agg_function_id_package);
+		dsqlScratch->appendMetaString(dsqlFunction->udf_name.package.c_str());
+	}
+
+	dsqlScratch->appendUChar(blr_invoke_agg_function_id_name);
+	dsqlScratch->appendMetaString(dsqlFunction->udf_name.object.c_str());
+
+	if (dsqlFunction->udf_flags == UDF_subfunc)
+		dsqlScratch->appendUChar(blr_invoke_agg_function_id_sub);
+
+	dsqlScratch->appendUChar(blr_end);
+
+	if (dsqlArgNames && dsqlArgNames->hasData())
+	{
+		dsqlScratch->appendUChar(blr_invoke_agg_function_arg_names);
+		dsqlScratch->appendUShort(dsqlArgNames->getCount());
+
+		for (auto& argName : *dsqlArgNames)
+			dsqlScratch->appendMetaString(argName.c_str());
+	}
+
+	dsqlScratch->appendUChar(blr_invoke_agg_function_args);
+	dsqlScratch->appendUShort(USHORT(args ? args->items.getCount() : 0));
+
+	if (args)
+	{
+		for (auto& argNode : args->items)
+			GEN_arg(dsqlScratch, argNode);
+	}
+
+	if (dsqlFilter)
+	{
+		dsqlScratch->appendUChar(blr_invoke_agg_function_filter);
+		GEN_expr(dsqlScratch, dsqlFilter);
+	}
+
+	dsqlScratch->appendUChar(blr_end);
+}
+
+void CustomAggNode::make(DsqlCompilerScratch* /*dsqlScratch*/, dsc* desc)
+{
+	desc->dsc_dtype = static_cast<UCHAR>(dsqlFunction->udf_dtype);
+	desc->dsc_length = dsqlFunction->udf_length;
+	desc->dsc_scale = static_cast<SCHAR>(dsqlFunction->udf_scale);
+	desc->setNullable(true);
+
+	if (!desc->isText())
+		desc->dsc_sub_type = dsqlFunction->udf_sub_type;
+
+	if (desc->isText() || (desc->isBlob() && desc->getBlobSubType() == isc_blob_text))
+		desc->setTextType(dsqlFunction->udf_character_set_id);
+}
+
+void CustomAggNode::getDesc(thread_db* tdbb, CompilerScratch* /*csb*/, dsc* desc)
+{
+	if (function)
+		*desc = function(tdbb)->getOutputFields()[0]->prm_desc;
+	else
+		desc->clear();
+}
+
+ValueExprNode* CustomAggNode::copy(thread_db* tdbb, NodeCopier& copier) const
+{
+	auto* node = FB_NEW_POOL(*tdbb->getDefaultPool()) CustomAggNode(*tdbb->getDefaultPool(), name);
+	node->args = copier.copy(tdbb, args);
+	node->dsqlFilter = copier.copy(tdbb, dsqlFilter);
+
+	if (function.isSubRoutine())
+		node->function = function;
+	else
+	{
+		auto* func = MetadataCache::getPerm<Cached::Function>(tdbb, name, 0);
+		node->function = copier.csb->csb_resources->functions.registerResource(func);
+	}
+
+	return node;
+}
+
+AggNode* CustomAggNode::pass1(thread_db* tdbb, CompilerScratch* csb)
+{
+	AggNode::pass1(tdbb, csb);
+
+	if (!function.isSubRoutine() && !(csb->csb_g_flags & (csb_internal | csb_ignore_perm)))
+	{
+		SLONG ssRelationId = csb->csb_view() ? csb->csb_view()->rel_id : 0;
+
+		CMP_post_access(tdbb, csb, function()->getSecurityName().schema, ssRelationId,
+			SCL_usage, obj_schemas, QualifiedName(function()->getName().schema));
+
+		if (function()->getName().package.isEmpty())
+		{
+			if (!ssRelationId && csb->csb_parent_relation)
+			{
+				fb_assert(csb->csb_parent_relation(tdbb)->rel_ss_definer.asBool());
+				ssRelationId = csb->csb_parent_relation()->rel_id;
+			}
+
+			CMP_post_access(tdbb, csb, function()->getSecurityName().object, ssRelationId,
+				SCL_execute, obj_functions, function()->getName());
+		}
+		else
+		{
+			CMP_post_access(tdbb, csb, function()->getSecurityName().object, ssRelationId,
+				SCL_execute, obj_packages, function()->getName().getSchemaAndPackage());
+		}
+
+		ExternalAccess temp(ExternalAccess::exa_function, function()->getId());
+		FB_SIZE_T idx;
+		if (!csb->csb_external.find(temp, idx))
+			csb->csb_external.insert(idx, temp);
+	}
+
+	return this;
+}
+
+AggNode* CustomAggNode::pass2(thread_db* tdbb, CompilerScratch* csb)
+{
+	AggNode::pass2(tdbb, csb);
+
+	const auto func = function(tdbb);
+	func->checkReload(tdbb);
+
+	const ULONG inMsgLength = func->getInputFormat() ? func->getInputFormat()->fmt_length : 0;
+	const ULONG outMsgLength = func->getOutputFormat() ? func->getOutputFormat()->fmt_length : 0;
+
+	if (inMsgLength)
+		inputImpure = csb->allocImpure(FB_ALIGNMENT, inMsgLength);
+
+	if (outMsgLength)
+		outputImpure = csb->allocImpure(FB_ALIGNMENT, outMsgLength);
+
+	customImpure = csb->allocImpure<Impure>();
+
+	return this;
+}
+
+void CustomAggNode::aggInit(thread_db* tdbb, Request* request) const
+{
+	auto* const impure = request->getImpure<Impure>(customImpure);
+
+	if (impure->active)
+		aggFinish(tdbb, request);
+
+	AggNode::aggInit(tdbb, request);
+
+	const auto func = function(request->getResources());
+
+	if (func->fun_external_aggregate)
+	{
+		try
+		{
+			impure->externalAggregate = func->fun_external_aggregate->newInstance(tdbb);
+			func->fun_external_aggregate->start(tdbb, impure->externalAggregate);
+			impure->active = true;
+		}
+		catch (const Exception&)
+		{
+			if (impure->externalAggregate)
+			{
+				func->fun_external_aggregate->disposeInstance(tdbb, impure->externalAggregate);
+				impure->externalAggregate = nullptr;
+			}
+
+			throw;
+		}
+
+		return;
+	}
+
+	invoke(tdbb, request, AggregateFunctionPhase::START);
+}
+
+void CustomAggNode::aggFinish(thread_db* tdbb, Request* request) const
+{
+	AggNode::aggFinish(tdbb, request);
+
+	auto* const impure = request->getImpure<Impure>(customImpure);
+
+	if (!impure->active)
+		return;
+
+	const auto func = function(request->getResources());
+
+	if (func->fun_external_aggregate)
+	{
+		try
+		{
+			func->fun_external_aggregate->finish(tdbb, impure->externalAggregate);
+		}
+		catch (const Exception&)
+		{
+			func->fun_external_aggregate->disposeInstance(tdbb, impure->externalAggregate);
+			impure->externalAggregate = nullptr;
+			impure->active = false;
+			throw;
+		}
+
+		func->fun_external_aggregate->disposeInstance(tdbb, impure->externalAggregate);
+		impure->externalAggregate = nullptr;
+		impure->active = false;
+		return;
+	}
+
+	try
+	{
+		invoke(tdbb, request, AggregateFunctionPhase::FINISH);
+	}
+	catch (const Exception&)
+	{
+		cleanupRequest(tdbb, impure);
+		throw;
+	}
+
+	cleanupRequest(tdbb, impure);
+}
+
+void CustomAggNode::aggPass(thread_db* tdbb, Request* request, dsc* /*desc*/) const
+{
+	if (dsqlFilter && dsqlFilter->execute(tdbb, request) != TriState(true))
+		return;
+
+	const auto func = function(request->getResources());
+
+	if (func->fun_external_aggregate)
+	{
+		const ULONG inMsgLength = func->getInputFormat() ? func->getInputFormat()->fmt_length : 0;
+		UCHAR* const inMsg = inMsgLength ? request->getImpure<UCHAR>(inputImpure) : nullptr;
+
+		if (inMsgLength)
+			memset(inMsg, 0, inMsgLength);
+
+		const dsc* fmtDesc = func->getInputFormat() ? func->getInputFormat()->fmt_desc.begin() : nullptr;
+
+		if (func->fun_inputs != 0)
+		{
+			for (auto& source : args->items)
+			{
+				const ULONG argOffset = (IPTR) fmtDesc[0].dsc_address;
+				const ULONG nullOffset = (IPTR) fmtDesc[1].dsc_address;
+
+				dsc argDesc = fmtDesc[0];
+				argDesc.dsc_address = inMsg + argOffset;
+
+				SSHORT* const nullPtr = reinterpret_cast<SSHORT*>(inMsg + nullOffset);
+
+				dsc* const srcDesc = EVL_expr(tdbb, request, source);
+				if (srcDesc)
+				{
+					*nullPtr = 0;
+					MOV_move(tdbb, srcDesc, &argDesc);
+				}
+				else
+					*nullPtr = -1;
+
+				fmtDesc += 2;
+			}
+		}
+
+		auto* const impure = request->getImpure<Impure>(customImpure);
+
+		try
+		{
+			func->fun_external_aggregate->accumulate(tdbb, request, impure->externalAggregate, inMsg);
+		}
+		catch (const Exception&)
+		{
+			cleanupRequest(tdbb, impure);
+			throw;
+		}
+
+		return;
+	}
+
+	invoke(tdbb, request, AggregateFunctionPhase::ACCUMULATE);
+}
+
+dsc* CustomAggNode::aggExecute(thread_db* tdbb, Request* request) const
+{
+	const auto func = function(request->getResources());
+
+	if (func->fun_external_aggregate)
+	{
+		UCHAR* const outMsg = request->getImpure<UCHAR>(outputImpure);
+		auto* const aggregateImpure = request->getImpure<Impure>(customImpure);
+
+		try
+		{
+			if (!func->fun_external_aggregate->group(tdbb, request,
+					aggregateImpure->externalAggregate, outMsg))
+			{
+				return nullptr;
+			}
+		}
+		catch (const Exception&)
+		{
+			cleanupRequest(tdbb, aggregateImpure);
+			throw;
+		}
+
+		const dsc* fmtDesc = func->getOutputFormat()->fmt_desc.begin();
+		const ULONG argOffset = (IPTR) fmtDesc[0].dsc_address;
+		dsc desc = *fmtDesc;
+		desc.dsc_address = outMsg + argOffset;
+		INTL_adjust_text_descriptor(tdbb, &desc);
+		auto* const impure = request->getImpure<impure_value_ex>(impureOffset);
+		EVL_make_value(tdbb, &desc, impure);
+
+		return &impure->vlu_desc;
+	}
+
+	if (!invoke(tdbb, request, AggregateFunctionPhase::GROUP))
+		return nullptr;
+
+	return &request->getImpure<impure_value_ex>(impureOffset)->vlu_desc;
+}
+
+bool CustomAggNode::invoke(thread_db* tdbb, Request* request, AggregateFunctionPhase phase) const
+{
+	const auto attachment = tdbb->getAttachment();
+	const auto func = function(request->getResources());
+	auto* const aggImpure = request->getImpure<Impure>(customImpure);
+
+	if (!func->isImplemented())
+	{
+		status_exception::raise(
+			Arg::Gds(isc_func_pack_not_implemented) <<
+				func->getName().object.toQuotedString() <<
+				func->getName().getSchemaAndPackage().toQuotedString());
+	}
+	else if (!func->isDefined())
+	{
+		status_exception::raise(
+			Arg::Gds(isc_funnotdef) << func->getName().toQuotedString() <<
+			Arg::Gds(isc_modnotfound));
+	}
+
+	if (func->fun_entrypoint || func->fun_external)
+	{
+		status_exception::raise(
+			Arg::Gds(isc_funnotdef) << func->getName().toQuotedString());
+	}
+
+	func->checkReload(tdbb);
+
+	// Replace the effective user according to the function's SQL SECURITY clause,
+	// so that dynamic SQL (EXECUTE STATEMENT) is checked against the proper user
+	const auto invoker = func->invoker ? func->invoker : attachment->att_ss_user;
+	AutoSetRestore<UserId*> userIdHolder(&attachment->att_ss_user, invoker);
+
+	const ULONG inMsgLength = func->getInputFormat() ? func->getInputFormat()->fmt_length : 0;
+	const ULONG outMsgLength = func->getOutputFormat()->fmt_length;
+	UCHAR* const inMsg = inMsgLength ? request->getImpure<UCHAR>(inputImpure) : nullptr;
+	UCHAR* const outMsg = request->getImpure<UCHAR>(outputImpure);
+
+	if (inMsgLength)
+		memset(inMsg, 0, inMsgLength);
+
+	memset(outMsg, 0, outMsgLength);
+
+	const dsc* inputFmtDesc = func->getInputFormat() ? func->getInputFormat()->fmt_desc.begin() : nullptr;
+
+	if (phase == AggregateFunctionPhase::ACCUMULATE && func->fun_inputs != 0)
+	{
+		const dsc* fmtDesc = inputFmtDesc;
+
+		for (auto& source : args->items)
+		{
+			const ULONG argOffset = (IPTR) fmtDesc[0].dsc_address;
+			const ULONG nullOffset = (IPTR) fmtDesc[1].dsc_address;
+
+			dsc argDesc = fmtDesc[0];
+			argDesc.dsc_address = inMsg + argOffset;
+
+			SSHORT* const nullPtr = reinterpret_cast<SSHORT*>(inMsg + nullOffset);
+
+			dsc* const srcDesc = EVL_expr(tdbb, request, source);
+			if (srcDesc)
+			{
+				*nullPtr = 0;
+				MOV_move(tdbb, srcDesc, &argDesc);
+			}
+			else
+				*nullPtr = -1;
+
+			fmtDesc += 2;
+		}
+	}
+
+	jrd_tra* transaction = request->req_transaction;
+	Request* funcRequest = aggImpure->funcRequest;
+
+	try
+	{
+		if (!funcRequest)
+		{
+			funcRequest = func->getStatement()->findRequest(tdbb);
+			aggImpure->funcRequest = funcRequest;
+		}
+
+		Jrd::ContextPoolHolder context(tdbb, funcRequest->req_pool);
+		funcRequest->setGmtTimeStamp(request->getGmtTimeStamp());
+
+		if (!aggImpure->active)
+		{
+			EXE_start(tdbb, funcRequest, transaction);
+			funcRequest->req_flags |= req_proc_select | req_proc_fetch;
+			aggImpure->active = true;
+		}
+
+		USHORT msgNumber = 0;
+
+		switch (phase)
+		{
+			case AggregateFunctionPhase::START:
+				msgNumber = MESSAGE_START;
+				break;
+
+			case AggregateFunctionPhase::ACCUMULATE:
+				msgNumber = MESSAGE_ACCUMULATE;
+				break;
+
+			case AggregateFunctionPhase::GROUP:
+				msgNumber = MESSAGE_GROUP;
+				break;
+
+			case AggregateFunctionPhase::FINISH:
+				msgNumber = MESSAGE_FINISH;
+				break;
+		}
+
+		const ULONG sendMsgLength = (phase == AggregateFunctionPhase::ACCUMULATE) ? inMsgLength : 0;
+		EXE_send(tdbb, funcRequest, msgNumber, sendMsgLength, inMsg);
+		EXE_receive(tdbb, funcRequest, MESSAGE_OUTPUT, outMsgLength, outMsg);
+
+		while ((funcRequest->req_flags & req_active) &&
+			phase != AggregateFunctionPhase::FINISH &&
+			funcRequest->req_operation != Request::req_receive)
+		{
+			if (funcRequest->req_operation == Request::req_send)
+			{
+				status_exception::raise(
+					Arg::Gds(isc_req_sync) <<
+					Arg::Gds(isc_random) << Arg::Str("Aggregate function request expected to receive"));
+			}
+
+			funcRequest->req_flags &= ~req_stall;
+			funcRequest->req_operation = Request::req_sync;
+			EXE_looper(tdbb, funcRequest, funcRequest->req_next);
+		}
+	}
+	catch (const Exception&)
+	{
+		cleanupRequest(tdbb, aggImpure);
+		throw;
+	}
+
+	const dsc* fmtDesc = func->getOutputFormat()->fmt_desc.begin();
+	const ULONG nullOffset = (IPTR) fmtDesc[1].dsc_address;
+	SSHORT* const nullPtr = reinterpret_cast<SSHORT*>(outMsg + nullOffset);
+
+	bool hasValue = false;
+
+	if (!*nullPtr)
+	{
+		const ULONG argOffset = (IPTR) fmtDesc[0].dsc_address;
+		dsc desc = *fmtDesc;
+		desc.dsc_address = outMsg + argOffset;
+		INTL_adjust_text_descriptor(tdbb, &desc);
+		auto* const impure = request->getImpure<impure_value_ex>(impureOffset);
+		EVL_make_value(tdbb, &desc, impure);
+		hasValue = true;
+	}
+
+	return hasValue;
+}
+
+void CustomAggNode::cleanupRequest(thread_db* tdbb, Impure* impure) const
+{
+	if (impure->externalAggregate)
+	{
+		const auto func = function(tdbb);
+		func->fun_external_aggregate->disposeInstance(tdbb, impure->externalAggregate);
+		impure->externalAggregate = nullptr;
+		impure->active = false;
+		return;
+	}
+
+	Request* const funcRequest = impure->funcRequest;
+
+	if (!funcRequest)
+	{
+		impure->active = false;
+		return;
+	}
+
+	EXE_unwind(tdbb, funcRequest);
+	funcRequest->req_attachment = NULL;
+	funcRequest->req_flags &= ~(req_proc_fetch | req_proc_select);
+	funcRequest->invalidateTimeStamp();
+	funcRequest->setUnused();
+
+	impure->funcRequest = nullptr;
+	impure->active = false;
+}
+
+AggNode* CustomAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch)
+{
+	const auto node = FB_NEW_POOL(dsqlScratch->getPool()) CustomAggNode(dsqlScratch->getPool(), name,
+		args ? doDsqlPass(dsqlScratch, args) : nullptr);
+	node->dsqlFilter = doDsqlPass(dsqlScratch, dsqlFilter);
+	node->dsqlArgNames = dsqlArgNames ?
+		FB_NEW_POOL(dsqlScratch->getPool()) ObjectsArray<MetaName>(dsqlScratch->getPool(), *dsqlArgNames) :
+		nullptr;
+	node->dsqlFunction = dsqlFunction;
+	return node;
 }
 
 
@@ -854,6 +1787,20 @@ void AvgAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 	ArithmeticNode::add(tdbb, desc, &impure->vlu_desc, impure, blr_add, dialect1, nodScale, nodFlags);
 }
 
+bool AvgAggNode::supportsAggRemove(bool /*ignoreOrder*/) const
+{
+	// Approximate numerics are not exactly reversible.
+	return !distinct && !dialect1 && !(nodFlags & (FLAG_DOUBLE | FLAG_DECFLOAT));
+}
+
+void AvgAggNode::aggRemove(thread_db* tdbb, Request* request, dsc* desc) const
+{
+	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
+	--impure->vlux_count;
+
+	ArithmeticNode::add(tdbb, desc, &impure->vlu_desc, impure, blr_subtract, dialect1, nodScale, nodFlags);
+}
+
 dsc* AvgAggNode::aggExecute(thread_db* tdbb, Request* request) const
 {
 	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
@@ -1163,16 +2110,13 @@ void PercentileAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	else
 	{
 		DsqlDescMaker::fromNode(dsqlScratch, desc, valueArg, true);
+
 		if (desc->isDecOrInt128())
-		{
 			desc->makeDecimal128();
-			desc->setNullable(true);
-		}
 		else
-		{
 			desc->makeDouble();
-			desc->setNullable(true);
-		}
+
+		desc->setNullable(true);
 	}
 }
 
@@ -1199,15 +2143,11 @@ void PercentileAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc
 	{
 		valueArg->getDesc(tdbb, csb, desc);
 		if (desc->isDecOrInt128())
-		{
 			desc->makeDecimal128();
-			desc->setNullable(true);
-		}
 		else
-		{
 			desc->makeDouble();
-			desc->setNullable(true);
-		}
+
+		desc->setNullable(true);
 	}
 }
 
@@ -1284,7 +2224,6 @@ string PercentileAggNode::internalPrint(NodePrinter& printer) const
 
 	return "PercentileAggNode";
 }
-
 
 void PercentileAggNode::aggInit(thread_db* tdbb, Request* request) const
 {
@@ -1485,17 +2424,534 @@ dsc* PercentileAggNode::aggExecute(thread_db* tdbb, Request* request) const
 
 AggNode* PercentileAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
 {
-	AggNode* node = FB_NEW_POOL(dsqlScratch->getPool()) PercentileAggNode(dsqlScratch->getPool(), type,
-		doDsqlPass(dsqlScratch, arg),
-		doDsqlPass(dsqlScratch, dsqlOrderClause) );
+	PercentileAggNode* node = FB_NEW_POOL(dsqlScratch->getPool()) PercentileAggNode(
+		dsqlScratch->getPool(), type, doDsqlPass(dsqlScratch, arg),
+		doDsqlPass(dsqlScratch, dsqlOrderClause));
 
 	PASS1_set_parameter_type(dsqlScratch, node->arg,
 		[&](dsc* desc) { desc->makeDouble(); },
 		false);
 
+	// The value argument is the same node as the WITHIN GROUP sort expression
+	// (aliased in the constructor). Passing it along with the order clause would
+	// leave it as the very node emitted by GEN_sort, so genBlr() would write the
+	// same sub-select context twice into the BLR and it would fail to parse with
+	// isc_ctxinuse. Pass it separately to get a distinct node with its own context.
+	node->valueArg = doDsqlPass(dsqlScratch, valueArg);
+
 	return node;
 }
 
+//--------------------
+
+
+static AggNode::RegisterFactory1<RankAggNode, RankAggNode::RankType> rankAggInfo(
+	"RANK_AGG", RankAggNode::TYPE_RANK);
+static AggNode::RegisterFactory1<RankAggNode, RankAggNode::RankType> denseRankAggInfo(
+	"DENSE_RANK_AGG", RankAggNode::TYPE_DENSE_RANK);
+static AggNode::RegisterFactory1<RankAggNode, RankAggNode::RankType> percentRankAggInfo(
+	"PERCENT_RANK_AGG", RankAggNode::TYPE_PERCENT_RANK);
+static AggNode::RegisterFactory1<RankAggNode, RankAggNode::RankType> cumeDistAggInfo(
+	"CUME_DIST_AGG", RankAggNode::TYPE_CUME_DIST);
+
+AggNode::RegisterFactory1<RankAggNode, RankAggNode::RankType>& getRankAggInfo(RankAggNode::RankType type)
+{
+	switch (type)
+	{
+		case RankAggNode::TYPE_RANK:
+			return rankAggInfo;
+
+		case RankAggNode::TYPE_DENSE_RANK:
+			return denseRankAggInfo;
+
+		case RankAggNode::TYPE_PERCENT_RANK:
+			return percentRankAggInfo;
+
+		case RankAggNode::TYPE_CUME_DIST:
+		default:
+			return cumeDistAggInfo;
+	}
+}
+
+const char* getRankAggName(RankAggNode::RankType type)
+{
+	switch (type)
+	{
+		case RankAggNode::TYPE_RANK:
+			return "RANK";
+
+		case RankAggNode::TYPE_DENSE_RANK:
+			return "DENSE_RANK";
+
+		case RankAggNode::TYPE_PERCENT_RANK:
+			return "PERCENT_RANK";
+
+		case RankAggNode::TYPE_CUME_DIST:
+		default:
+			return "CUME_DIST";
+	}
+}
+
+RankAggNode::RankAggNode(MemoryPool& pool, RankType aType,
+	ValueListNode* aArgList, ValueListNode* aOrderClause)
+	: AggNode(pool,
+		getRankAggInfo(aType),
+		false, false, nullptr),
+	type(aType),
+	valueListArg(aArgList),
+	dsqlOrderClause(aOrderClause)
+{
+
+}
+
+void RankAggNode::parseArgs(thread_db* tdbb, CompilerScratch* csb, unsigned count)
+{
+	valueListArg = PAR_args(tdbb, csb, count, count);
+
+	if (csb->csb_blr_reader.peekByte() == blr_within_group_order)
+	{
+		csb->csb_blr_reader.getByte(); // skip blr_within_group_order
+		if (const auto count = csb->csb_blr_reader.getByte())
+			sort = PAR_sort_internal(tdbb, csb, true, count);
+	}
+}
+
+bool RankAggNode::dsqlMatch(DsqlCompilerScratch* dsqlScratch, const ExprNode* other, bool ignoreMapCast) const
+{
+	if (!AggNode::dsqlMatch(dsqlScratch, other, ignoreMapCast))
+		return false;
+
+	const RankAggNode* o = nodeAs<RankAggNode>(other);
+	fb_assert(o);
+	return PASS1_node_match(dsqlScratch, dsqlOrderClause, o->dsqlOrderClause, ignoreMapCast);
+}
+
+void RankAggNode::make(DsqlCompilerScratch* /*dsqlScratch*/, dsc* desc)
+{
+	switch (type)
+	{
+		case RankAggNode::TYPE_RANK:
+		case RankAggNode::TYPE_DENSE_RANK:
+			desc->makeInt64(0);
+			break;
+
+		default:
+			desc->makeDouble();
+			break;
+	}
+}
+
+void RankAggNode::genBlr(DsqlCompilerScratch* dsqlScratch)
+{
+	AggNode::genBlr(dsqlScratch);
+
+	if (dsqlOrderClause)
+		GEN_sort(dsqlScratch, blr_within_group_order, dsqlOrderClause);
+}
+
+void RankAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
+{
+	switch (type)
+	{
+		case RankAggNode::TYPE_RANK:
+		case RankAggNode::TYPE_DENSE_RANK:
+			desc->makeInt64(0);
+			break;
+
+		default:
+			desc->makeDouble();
+			break;
+	}
+}
+
+void RankAggNode::makeSortDesc(thread_db*, CompilerScratch*, dsc* desc)
+{
+	desc->makeInt64(0);
+}
+
+ValueExprNode* RankAggNode::copy(thread_db* tdbb, NodeCopier& copier) const
+{
+	RankAggNode* node = FB_NEW_POOL(*tdbb->getDefaultPool()) RankAggNode(*tdbb->getDefaultPool(), type);
+
+	node->nodScale = nodScale;
+	node->valueListArg = copier.copy(tdbb, valueListArg);
+	node->sort = sort->copy(tdbb, copier);
+
+	return node;
+}
+
+AggNode* RankAggNode::pass2(thread_db* tdbb, CompilerScratch* csb)
+{
+	AggNode::pass2(tdbb, csb);
+
+	// impure area for calculate
+	impureArgsOffset = csb->allocImpure<impure_value_ex>();
+	m_impureOrder = csb->allocImpure<Impure>();
+
+	return this;
+}
+
+string RankAggNode::internalPrint(NodePrinter& printer) const
+{
+	AggNode::internalPrint(printer);
+
+	NODE_PRINT(printer, type);
+	NODE_PRINT(printer, valueListArg);
+
+	return "RankAggNode";
+}
+
+bool RankAggNode::dsqlInvalidReferenceFinder(InvalidReferenceFinder& visitor)
+{
+	bool invalid = false;
+
+	if (!visitor.insideOwnMap)
+	{
+		// We are not in an aggregate from the same scope_level so
+		// check for valid fields inside this aggregate
+		invalid |= ExprNode::dsqlInvalidReferenceFinder(visitor);
+	}
+
+	if (!visitor.insideHigherMap)
+	{
+		NodeRefsHolder holder(visitor.dsqlScratch->getPool());
+		getChildren(holder, true);
+
+		for (auto i : holder.refs)
+		{
+			// If there's another aggregate with the same scope_level or
+			// an higher one then it's a invalid aggregate, because
+			// aggregate-functions from the same context can't
+			// be part of each other.
+			if (Aggregate2Finder::find(visitor.dsqlScratch->getPool(), visitor.context->ctx_scope_level,
+				FIELD_MATCH_TYPE_EQUAL, false, *i))
+			{
+				// Nested aggregate functions are not allowed
+				ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+					Arg::Gds(isc_dsql_agg_nested_err));
+			}
+		}
+
+		if (visitor.visit(**holder.refs.begin()))
+		{
+			// The percent argument must be constant within group
+			ERRD_post(Arg::Gds(isc_sqlerr) << Arg::Num(-104) <<
+				Arg::Gds(isc_argmustbe_const_within_group) <<
+				Arg::Str(getRankAggName(type)));
+		}
+	}
+
+	return invalid;
+}
+
+int RankAggNode::lookForChange(thread_db* tdbb, Request* request, UCHAR* data, impure_value* values) const
+{
+	unsigned cnt = 0;
+	for (auto desc : asb->descOrder)
+	{
+		int sortDirection = 1;
+		int nullsPlacement = 1;
+
+		const unsigned index = cnt++;
+
+		if (sort->direction[index] == ORDER_DESC)
+			sortDirection = -1;
+
+		if (sort->getEffectiveNullOrder(index) == NULLS_LAST)
+			nullsPlacement = -1;
+
+		desc.dsc_address = data + (IPTR) desc.dsc_address;
+
+		impure_value* const vtemp = &values[index];
+
+		int n = 0;
+
+		if (!vtemp->vlu_desc.dsc_address)
+			return 1 * nullsPlacement;
+		else if ((n = MOV_compare(tdbb, &desc, &vtemp->vlu_desc)) != 0)
+			return n * sortDirection;
+	}
+
+	return 0;
+}
+
+void RankAggNode::cacheValues(thread_db* tdbb, Request* request, UCHAR* data, impure_value* values) const
+{
+	unsigned cnt = 0;
+	for (auto desc : asb->descOrder)
+	{
+		const unsigned index = cnt++;
+
+		desc.dsc_address = data + (IPTR) desc.dsc_address;
+
+		EVL_make_value(tdbb, &desc, &values[index]);
+	}
+}
+
+void RankAggNode::aggInit(thread_db* tdbb, Request* request) const
+{
+	AggNode::aggInit(tdbb, request);
+
+	Impure* const impureOrder = request->getImpure<Impure>(m_impureOrder);
+	impureOrder->vlux_count = 0;
+	impureOrder->vlux_rank = 0;
+	impureOrder->vlux_dense_rank = 0;
+
+	const unsigned impureCount = sort ? sort->expressions.getCount() : 0;
+	if (!impureOrder->orderValues && impureCount)
+	{
+		impureOrder->orderValues = FB_NEW_POOL(*tdbb->getDefaultPool()) impure_value[impureCount];
+		memset(impureOrder->orderValues, 0, sizeof(impure_value) * impureCount);
+	}
+
+	impure_value_ex* const impure = request->getImpure<impure_value_ex>(impureOffset);
+	switch (type)
+	{
+		case RankAggNode::TYPE_RANK:
+		case RankAggNode::TYPE_DENSE_RANK:
+			impure->make_int64(1);
+			break;
+
+		default:
+			impure->make_double(1);
+			break;
+	}
+	impure->vlux_count = 1;
+
+	impure_value_ex* const impureArgs = request->getImpure<impure_value_ex>(impureArgsOffset);
+	impureArgs->vlu_desc.dsc_dtype = dtype_unknown;
+	impureArgs->vlux_count = 0;
+}
+
+void RankAggNode::aggFinish(thread_db* tdbb, Request* request) const
+{
+	AggNode::aggFinish(tdbb, request);
+	Impure* const impureOrder = request->getImpure<Impure>(m_impureOrder);
+	if (impureOrder->orderValues)
+	{
+		delete[] impureOrder->orderValues;
+		impureOrder->orderValues = nullptr;
+	}
+}
+
+bool RankAggNode::aggPass(thread_db* tdbb, Request* request) const
+{
+	// Put function argument to sort
+	impure_value_ex* const impure = request->getImpure<impure_value_ex>(impureOffset);
+	if (impure->vlux_count == 1 && sort)		// first call to aggPass()
+	{
+		if (valueListArg->items.getCount() != sort->expressions.getCount())
+			ERRD_post(Arg::Gds(isc_hypfun_args_non_equal_sort_item) << Arg::Str(getRankAggName(type)));
+
+		NestConst<ValueExprNode> findArg = MAKE_const_sint64(1, 0);
+		dsc* const findValueDesc = EVL_expr(tdbb, request, findArg);
+		if (!findValueDesc)
+			return false;
+
+		fb_assert(asb);
+		// "Put" the value to sort.
+		impure_agg_sort* const asbImpure = request->getImpure<impure_agg_sort>(asb->impure);
+		UCHAR* data = nullptr;
+		asbImpure->iasb_sort->put(tdbb, reinterpret_cast<ULONG**>(&data));
+
+		MOVE_CLEAR(data, asb->length);
+
+		auto descOrder = asb->descOrder.begin();
+		auto keyItem = asb->keyItems.begin();
+
+		for (auto& nodeArg : valueListArg->items)
+		{
+			dsc toDesc = *(descOrder++);
+			toDesc.dsc_address = data + (IPTR) toDesc.dsc_address;
+			if (const auto fromDsc = EVL_expr(tdbb, request, nodeArg))
+			{
+				if (IS_INTL_DATA(fromDsc))
+				{
+					INTL_string_to_key(tdbb, INTL_TEXT_TO_INDEX(fromDsc->getTextType()),
+						fromDsc, &toDesc, INTL_KEY_UNIQUE);
+				}
+				else
+					MOV_move(tdbb, fromDsc, &toDesc);
+			}
+			else
+				*(data + keyItem->getSkdOffset()) = TRUE;
+
+			// The first key for NULLS FIRST/LAST, the second key for the sorter
+			keyItem += 2;
+		}
+
+		dsc toDesc = asb->desc;
+		toDesc.dsc_address = data + (IPTR) toDesc.dsc_address;
+		MOV_move(tdbb, findValueDesc, &toDesc);
+	}
+
+	// Put WITHIN GROUP arguments to sort
+	NestConst<ValueExprNode> otherArg = MAKE_const_sint64(0, 0);
+	dsc* const desc = EVL_expr(tdbb, request, otherArg);
+	if (!desc)
+		return false;
+
+	if (sort)
+	{
+		impure->vlux_count++;
+
+		fb_assert(asb);
+		// "Put" the value to sort.
+		impure_agg_sort* asbImpure = request->getImpure<impure_agg_sort>(asb->impure);
+		UCHAR* data = nullptr;
+		asbImpure->iasb_sort->put(tdbb, reinterpret_cast<ULONG**>(&data));
+
+		MOVE_CLEAR(data, asb->length);
+
+		auto descOrder = asb->descOrder.begin();
+		auto keyItem = asb->keyItems.begin();
+
+		for (auto& nodeOrder : sort->expressions)
+		{
+			dsc toDesc = *(descOrder++);
+			toDesc.dsc_address = data + (IPTR) toDesc.dsc_address;
+			if (const auto fromDsc = EVL_expr(tdbb, request, nodeOrder))
+			{
+				if (IS_INTL_DATA(fromDsc))
+				{
+					INTL_string_to_key(tdbb, INTL_TEXT_TO_INDEX(fromDsc->getTextType()),
+						fromDsc, &toDesc, INTL_KEY_UNIQUE);
+				}
+				else
+					MOV_move(tdbb, fromDsc, &toDesc);
+			}
+			else
+				*(data + keyItem->getSkdOffset()) = TRUE;
+
+			// The first key for NULLS FIRST/LAST, the second key for the sorter
+			keyItem += 2;
+		}
+
+		dsc toDesc = asb->desc;
+		toDesc.dsc_address = data + (IPTR) toDesc.dsc_address;
+		MOV_move(tdbb, desc, &toDesc);
+
+		return true;
+	}
+
+	return true;
+}
+
+dsc* RankAggNode::execute(thread_db* tdbb, Request* request) const
+{
+	impure_value_ex* const impure = request->getImpure<impure_value_ex>(impureOffset);
+
+	impure_value_ex* const argsImpure = request->getImpure<impure_value_ex>(impureArgsOffset);
+
+	if (sort)
+	{
+		Impure* const impureOrder = request->getImpure<Impure>(m_impureOrder);
+
+		impure_agg_sort* const asbImpure = request->getImpure<impure_agg_sort>(asb->impure);
+		dsc desc = asb->desc;
+
+		// Sort the values already "put" to sort.
+		asbImpure->iasb_sort->sort(tdbb);
+
+		// Now get the sorted/projected values and compute the aggregate.
+		bool found = false;
+		while (true)
+		{
+			UCHAR* data = nullptr;
+			asbImpure->iasb_sort->get(tdbb, reinterpret_cast<ULONG**>(&data));
+
+			if (!data)
+			{
+				// We are done, close the sort.
+				delete asbImpure->iasb_sort;
+				asbImpure->iasb_sort = nullptr;
+				break;
+			}
+
+			if (impureOrder->vlux_count++ == 0)
+			{
+				impureOrder->vlux_dense_rank = 1;
+				impureOrder->vlux_rank = 1;
+				cacheValues(tdbb, request, data, impureOrder->orderValues);
+			}
+			else if (lookForChange(tdbb, request, data, impureOrder->orderValues))
+			{
+				impureOrder->vlux_dense_rank++;
+				impureOrder->vlux_rank = impureOrder->vlux_count;
+				cacheValues(tdbb, request, data, impureOrder->orderValues);
+				found = false;
+			}
+
+			desc.dsc_address = data + (IPTR) asb->desc.dsc_address;
+			EVL_make_value(tdbb, &desc, argsImpure);
+			found = found || (argsImpure->vlu_misc.vlu_int64 == 1);
+
+			if (found)
+				aggPass(tdbb, request, &desc);
+		}
+	}
+
+	return aggExecute(tdbb, request);
+}
+
+void RankAggNode::aggPass(thread_db* tdbb, Request* request, dsc* /* desc */) const
+{
+	impure_value_ex* const impure = request->getImpure<impure_value_ex>(impureOffset);
+	Impure* const impureOrder = request->getImpure<Impure>(m_impureOrder);
+	switch (type)
+	{
+		case RankAggNode::TYPE_RANK:
+			impure->make_int64(impureOrder->vlux_rank);
+			break;
+
+		case RankAggNode::TYPE_DENSE_RANK:
+			impure->make_int64(impureOrder->vlux_dense_rank);
+			break;
+
+		case RankAggNode::TYPE_PERCENT_RANK:
+			impure->make_double(impureOrder->vlux_rank - 1);
+			break;
+
+		case RankAggNode::TYPE_CUME_DIST:
+			impure->make_double(impureOrder->vlux_count);
+			break;
+
+		default:
+			fb_assert(false);
+			break;
+	}
+}
+
+dsc* RankAggNode::aggExecute(thread_db* tdbb, Request* request) const
+{
+	impure_value_ex* const impure = request->getImpure<impure_value_ex>(impureOffset);
+
+	if (!impure->vlux_count || impure->vlu_desc.isUnknown())
+		return nullptr;
+
+	if (type == RankAggNode::TYPE_PERCENT_RANK)
+	{
+		const double percent_rank = (impure->vlux_count > 1) ? impure->vlu_misc.vlu_double / (impure->vlux_count - 1) : 0;
+		impure->make_double(percent_rank);
+	}
+
+	if (type == RankAggNode::TYPE_CUME_DIST)
+	{
+		const double percent_rank = impure->vlu_misc.vlu_double / impure->vlux_count;
+		impure->make_double(percent_rank);
+	}
+
+	return &impure->vlu_desc;
+}
+
+AggNode* RankAggNode::dsqlCopy(DsqlCompilerScratch* dsqlScratch) /*const*/
+{
+	AggNode* node = FB_NEW_POOL(dsqlScratch->getPool()) RankAggNode(dsqlScratch->getPool(), type,
+		doDsqlPass(dsqlScratch, valueListArg),
+		doDsqlPass(dsqlScratch, dsqlOrderClause));
+
+	return node;
+}
 
 //--------------------
 
@@ -1577,6 +3033,21 @@ void CountAggNode::aggPass(thread_db* /*tdbb*/, Request* request, dsc* /*desc*/)
 		++impure->vlu_misc.vlu_long;
 	else
 		++impure->vlu_misc.vlu_int64;
+}
+
+bool CountAggNode::supportsAggRemove(bool /*ignoreOrder*/) const
+{
+	return !distinct;
+}
+
+void CountAggNode::aggRemove(thread_db* /*tdbb*/, Request* request, dsc* /*desc*/) const
+{
+	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
+
+	if (dialect1)
+		--impure->vlu_misc.vlu_long;
+	else
+		--impure->vlu_misc.vlu_int64;
 }
 
 dsc* CountAggNode::aggExecute(thread_db* /*tdbb*/, Request* request) const
@@ -1838,6 +3309,20 @@ void SumAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 	ArithmeticNode::add(tdbb, desc, &impure->vlu_desc, impure, blr_add, dialect1, nodScale, nodFlags);
 }
 
+bool SumAggNode::supportsAggRemove(bool /*ignoreOrder*/) const
+{
+	// Approximate numerics are not exactly reversible.
+	return !distinct && !dialect1 && !(nodFlags & (FLAG_DOUBLE | FLAG_DECFLOAT));
+}
+
+void SumAggNode::aggRemove(thread_db* tdbb, Request* request, dsc* desc) const
+{
+	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
+	--impure->vlux_count;
+
+	ArithmeticNode::add(tdbb, desc, &impure->vlu_desc, impure, blr_subtract, dialect1, nodScale, nodFlags);
+}
+
 dsc* SumAggNode::aggExecute(thread_db* /*tdbb*/, Request* request) const
 {
 	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
@@ -1903,18 +3388,216 @@ string MaxMinAggNode::internalPrint(NodePrinter& printer) const
 	return "MaxMinAggNode";
 }
 
+// Values passed to a MIN/MAX in a sliding window frame that may still become its result when the
+// older ones are removed, in the order they were passed. Each one is better than all the later ones,
+// so the first one is the result. Values are removed in the order they were passed, so it costs
+// amortized O(1) per value.
+class MaxMinAggNode::MonotonicQueue
+{
+private:
+	struct Entry
+	{
+		FB_UINT64 number;
+		impure_value value;
+	};
+
+private:
+	// Memory limit of the queue. Above it, the queue is given up and the window aggregates again.
+	static constexpr FB_SIZE_T MAX_MEMORY = 4 * 1024 * 1024;
+
+public:
+	explicit MonotonicQueue(MemoryPool& aPool)
+		: pool(aPool),
+		  entries(aPool)
+	{
+	}
+
+	~MonotonicQueue()
+	{
+		clear();
+	}
+
+public:
+	void clear()
+	{
+		for (auto i = head; i < entries.getCount(); ++i)
+			releaseString(entries[i].value);
+
+		entries.clear();
+		head = 0;
+		passed = removed = 0;
+		stringBytes = 0;
+	}
+
+	bool isEmpty() const
+	{
+		return head == entries.getCount();
+	}
+
+	// The descriptor of the first value. Entries move in memory, so it's built here.
+	dsc* getFirst()
+	{
+		fb_assert(!isEmpty());
+
+		Entry& entry = entries[head];
+
+		entry.value.vlu_desc.dsc_address = entry.value.vlu_string ?
+			entry.value.vlu_string->str_data : reinterpret_cast<UCHAR*>(&entry.value.vlu_misc);
+
+		return &entry.value.vlu_desc;
+	}
+
+	// Returns false when the memory used passed the limit. The queue is still consistent.
+	bool pass(thread_db* tdbb, const dsc* desc, MaxMinType type)
+	{
+		// Remove the values that cannot become the result anymore.
+		while (!isEmpty())
+		{
+			Entry& last = entries.back();
+
+			dsc lastDesc = last.value.vlu_desc;
+			lastDesc.dsc_address = last.value.vlu_string ?
+				last.value.vlu_string->str_data : reinterpret_cast<UCHAR*>(&last.value.vlu_misc);
+
+			const int result = MOV_compare(tdbb, desc, &lastDesc);
+
+			if (!((type == TYPE_MAX && result > 0) || (type == TYPE_MIN && result < 0)))
+				break;
+
+			releaseString(last.value);
+			entries.shrink(entries.getCount() - 1);
+		}
+
+		// Reclaim the space of the removed entries.
+		if (head >= 64 && head >= entries.getCount() / 2)
+		{
+			entries.removeCount(0, head);
+			head = 0;
+		}
+
+		Entry& entry = entries.add();
+		entry.number = passed++;
+		EVL_make_value(tdbb, desc, &entry.value, &pool);
+
+		if (entry.value.vlu_string)
+			stringBytes += sizeof(VaryingString) + entry.value.vlu_string->str_length;
+
+		return entries.getCapacity() * sizeof(Entry) + stringBytes <= MAX_MEMORY;
+	}
+
+	void remove()
+	{
+		if (!isEmpty() && entries[head].number == removed)
+		{
+			releaseString(entries[head].value);
+			++head;
+		}
+
+		++removed;
+	}
+
+private:
+	void releaseString(impure_value& value)
+	{
+		if (value.vlu_string)
+		{
+			stringBytes -= sizeof(VaryingString) + value.vlu_string->str_length;
+			delete value.vlu_string;
+			value.vlu_string = nullptr;
+		}
+	}
+
+private:
+	MemoryPool& pool;
+	Array<Entry> entries;
+	FB_SIZE_T stringBytes = 0;
+	FB_SIZE_T head = 0;
+	FB_UINT64 passed = 0;
+	FB_UINT64 removed = 0;
+};
+
+void MaxMinAggNode::prepareAggRemove(CompilerScratch* csb)
+{
+	if (!queueImpure)
+		queueImpure = csb->allocImpure<QueueImpure>();
+}
+
 void MaxMinAggNode::aggInit(thread_db* tdbb, Request* request) const
 {
 	AggNode::aggInit(tdbb, request);
 
 	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
 	impure->vlu_desc.dsc_dtype = 0;
+
+	if (queueImpure)
+	{
+		const auto queueImpureValue = request->getImpure<QueueImpure>(queueImpure);
+
+		if (queueImpureValue->queue)
+			queueImpureValue->queue->clear();
+		else if (!queueImpureValue->disabled)
+		{
+			queueImpureValue->queue = FB_NEW_POOL(*tdbb->getDefaultPool())
+				MonotonicQueue(*tdbb->getDefaultPool());
+		}
+	}
+}
+
+void MaxMinAggNode::aggFinish(thread_db* tdbb, Request* request) const
+{
+	AggNode::aggFinish(tdbb, request);
+
+	if (queueImpure)
+	{
+		const auto queueImpureValue = request->getImpure<QueueImpure>(queueImpure);
+		delete queueImpureValue->queue;
+		queueImpureValue->queue = nullptr;
+		queueImpureValue->disabled = false;
+	}
+}
+
+bool MaxMinAggNode::isAggRemoveAvailable(Request* request) const
+{
+	return !queueImpure || !request->getImpure<QueueImpure>(queueImpure)->disabled;
+}
+
+void MaxMinAggNode::aggRemove(thread_db* /*tdbb*/, Request* request, dsc* /*desc*/) const
+{
+	fb_assert(queueImpure);
+
+	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
+	--impure->vlux_count;
+
+	const auto queue = request->getImpure<QueueImpure>(queueImpure)->queue;
+	fb_assert(queue);
+	queue->remove();
 }
 
 void MaxMinAggNode::aggPass(thread_db* tdbb, Request* request, dsc* desc) const
 {
 	impure_value_ex* impure = request->getImpure<impure_value_ex>(impureOffset);
 	++impure->vlux_count;
+
+	if (queueImpure)
+	{
+		const auto queueImpureValue = request->getImpure<QueueImpure>(queueImpure);
+
+		if (const auto queue = queueImpureValue->queue)
+		{
+			if (!queue->pass(tdbb, desc, type))
+			{
+				// The queue uses too much memory. Its first value is the result of the values not
+				// removed yet, so continue as a plain aggregation and make the caller stop removing.
+				EVL_make_value(tdbb, queue->getFirst(), impure);
+
+				delete queue;
+				queueImpureValue->queue = nullptr;
+				queueImpureValue->disabled = true;
+			}
+
+			return;
+		}
+	}
 
 	if (!impure->vlu_desc.dsc_dtype)
 	{
@@ -1934,6 +3617,12 @@ dsc* MaxMinAggNode::aggExecute(thread_db* /*tdbb*/, Request* request) const
 
 	if (!impure->vlux_count)
 		return NULL;
+
+	if (queueImpure)
+	{
+		if (const auto queue = request->getImpure<QueueImpure>(queueImpure)->queue)
+			return queue->getFirst();
+	}
 
 	return &impure->vlu_desc;
 }
@@ -2148,10 +3837,16 @@ void StdDevAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	if (desc->isNull())
 		return;
 
+	// makeDecimal128() and makeDouble() re-create the descriptor and clear its
+	// flags, therefore mark the result as nullable again - the aggregates we
+	// implement here return NULL for a degenerate set of values.
+
 	if (desc->isDecOrInt128())
 		desc->makeDecimal128();
 	else
 		desc->makeDouble();
+
+	desc->setNullable(true);
 }
 
 void StdDevAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
@@ -2290,7 +3985,7 @@ dsc* StdDevAggNode::aggExecute(thread_db* tdbb, Request* request) const
 				dec = impure2->dec.x2.sub(decSt, dec);
 				dec = dec.div(decSt, cnt);
 
-				if (type == TYPE_STDDEV_SAMP)
+				if (type == TYPE_STDDEV_POP)
 					dec = dec.sqrt(decSt);
 			}
 			else
@@ -2356,10 +4051,16 @@ void CorrAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	if (desc->isNull())
 		return;
 
+	// makeDecimal128() and makeDouble() re-create the descriptor and clear its
+	// flags, therefore mark the result as nullable again - the aggregates we
+	// implement here return NULL for a degenerate set of values.
+
 	if (desc->isDecOrInt128())
 		desc->makeDecimal128();
 	else
 		desc->makeDouble();
+
+	desc->setNullable(true);
 }
 
 void CorrAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)
@@ -2632,10 +4333,16 @@ void RegrAggNode::make(DsqlCompilerScratch* dsqlScratch, dsc* desc)
 	if (desc->isNull())
 		return;
 
+	// makeDecimal128() and makeDouble() re-create the descriptor and clear its
+	// flags, therefore mark the result as nullable again - the aggregates we
+	// implement here return NULL for a degenerate set of values.
+
 	if (desc->isDecOrInt128())
 		desc->makeDecimal128();
 	else
 		desc->makeDouble();
+
+	desc->setNullable(true);
 }
 
 void RegrAggNode::getDesc(thread_db* tdbb, CompilerScratch* csb, dsc* desc)

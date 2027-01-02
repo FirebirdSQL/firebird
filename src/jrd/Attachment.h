@@ -36,6 +36,7 @@
 #include "../jrd/RuntimeStatistics.h"
 #include "../jrd/Coercion.h"
 #include "../jrd/LocalTemporaryTable.h"
+#include "../jrd/DataPageNumberCache.h"
 
 #include "../common/classes/ByteChunk.h"
 #include "../common/classes/GenericMap.h"
@@ -166,11 +167,11 @@ inline constexpr ULONG ATT_security_db			= 0x20000L; // Attachment used for secu
 inline constexpr ULONG ATT_mapping				= 0x40000L; // Attachment used for mapping auth block
 inline constexpr ULONG ATT_from_thread			= 0x80000L; // Attachment from internal special thread (sweep, crypt)
 inline constexpr ULONG ATT_monitor_init			= 0x100000L; // Attachment is registered in monitoring
-inline constexpr ULONG ATT_repl_reset			= 0x200000L; // Replication set has been reset
-inline constexpr ULONG ATT_replicating			= 0x400000L; // Replication is active
-inline constexpr ULONG ATT_resetting			= 0x800000L; // Session reset is in progress
-inline constexpr ULONG ATT_worker				= 0x1000000L; // Worker attachment, managed by the engine
-inline constexpr ULONG ATT_gbak_restore_has_schema = 0x2000000L;
+inline constexpr ULONG ATT_replicating			= 0x200000L; // Replication is active
+inline constexpr ULONG ATT_resetting			= 0x400000L; // Session reset is in progress
+inline constexpr ULONG ATT_worker				= 0x800000L; // Worker attachment, managed by the engine
+inline constexpr ULONG ATT_gbak_restore_has_schema = 0x1000000L;
+inline constexpr ULONG ATT_schema_cascade_dropping = 0x2000000L; // DROP SCHEMA CASCADE dropping contained objects
 
 inline constexpr ULONG ATT_NO_CLEANUP			= (ATT_no_cleanup | ATT_notify_gc);
 
@@ -195,7 +196,7 @@ public:
 private:
 	Firebird::SparseBitmap<CommitNumber> m_snapshots;		// List of active snapshots as of the moment of time
 	CommitNumber m_lastCommit;		// CN_ACTIVE here means object is not populated
-	ULONG m_releaseCount;			// Release event counter when list was last updated
+	ULONG m_changeCount;			// Snapshot change counter when list was last updated
 	ULONG m_slots_used;				// Snapshot slots used when list was last updated
 
 	friend class TipCache;
@@ -402,6 +403,8 @@ typedef Firebird::RaiiUnlockGuard<StableAttachmentPart::Sync> AttSyncUnlockGuard
 //
 class Attachment : public pool_alloc<type_att>
 {
+	friend class ProfilerManager;
+
 public:
 	class SyncGuard
 	{
@@ -523,6 +526,7 @@ public:
 private:
 	jrd_tra*	att_sys_transaction;		// system transaction
 	jrd_tra*	att_meta_transaction;		// metadata read transaction
+	TraNumber	att_meta_number = 0;		// Number with which metadata transaction was started
 	StableAttachmentPart* att_stable;
 
 public:
@@ -537,7 +541,7 @@ public:
 	const ULONG	att_lock_owner_id;			// ID for the lock manager
 	SLONG		att_lock_owner_handle;		// Handle for the lock manager
 	ULONG		att_backup_state_counter;	// Counter of backup state locks for attachment
-	SLONG		att_event_session;			// Event session id, if any
+	std::atomic<SLONG>	att_event_session;	// Event session id, if any
 	SecurityClass*	att_security_class;		// security class for database
 	SecurityClassList*	att_security_classes;	// security classes
 	RuntimeStatistics	att_stats;
@@ -566,6 +570,7 @@ public:
 	ISC_TIMESTAMP_TZ	att_timestamp;	    // Connection date and time
 	Firebird::StringMap att_context_vars;	// Context variables for the connection
 	Firebird::Stack<DdlTriggerContext*> ddlTriggersContext;	// Context variables for DDL trigger event
+	Firebird::UCharBuffer att_address_path;	// Full address stack on incoming connection
 	Firebird::string att_network_protocol;	// Network protocol used by client for connection
 	Firebird::PathName att_remote_crypt;	// Name of wire crypt plugin (if any)
 	Firebird::string att_remote_address;	// Protocol-specific address of remote client
@@ -607,6 +612,17 @@ public:
 
 	PageToBufferMap* att_bdb_cache;			// managed in CCH, created in att_pool, freed with it
 
+	// Single per-attachment cache of relation data page numbers, shared by all relations
+	DataPageNumberCache* att_dp_number_cache = nullptr;
+
+	DataPageNumberCache* getDPNumberCache()
+	{
+		if (!att_dp_number_cache)
+			att_dp_number_cache = FB_NEW_POOL(*att_pool) DataPageNumberCache();
+
+		return att_dp_number_cache;
+	}
+
 	Firebird::LeftPooledMap<QualifiedName, LocalTemporaryTable*> att_local_temporary_tables;
 	std::optional<USHORT> att_next_ltt_id;		// Next available LTT relation ID
 
@@ -628,13 +644,12 @@ public:
 	static int blockingAstShutdown(void*);
 	static int blockingAstCancel(void*);
 	static int blockingAstMonitor(void*);
-	static int blockingAstReplSet(void*);
 
 	bool locksmith(thread_db* tdbb, SystemPrivilege sp) const;
 
 	jrd_tra* getSysTransaction() noexcept;
-	void setSysTransaction(jrd_tra* trans) noexcept;		// used only by TRA_init
-	jrd_tra* getMetaTransaction(thread_db* tdbb);			// RORC to read metadata
+	void setSysTransaction(jrd_tra* trans) noexcept;					// used only by TRA_init
+	jrd_tra* getMetaTransaction(thread_db* tdbb, bool noStore = false);	// RORC to read metadata
 	void createMetaTransaction(thread_db* tdbb);
 	void rollbackMetaTransaction(thread_db* tdbb);
 
@@ -781,12 +796,13 @@ public:
 		return att_debug_options;
 	}
 
-	void checkReplSetLock(thread_db* tdbb);
-	void invalidateReplSet(thread_db* tdbb, bool broadcast);
-
 	ProfilerManager* getProfilerManager(thread_db* tdbb);
-	ProfilerManager* getActiveProfilerManagerForNonInternalStatement(thread_db* tdbb);
-	bool isProfilerActive();
+
+	bool isProfilerActive() const noexcept
+	{
+		return att_profiler_active;
+	}
+
 	void releaseProfilerManager(thread_db* tdbb);
 	void purgeTransactions(thread_db* tdbb, const bool force_flag);
 
@@ -815,8 +831,8 @@ private:
 	InitialOptions att_initial_options;	// Initial session options
 	DebugOptions att_debug_options;
 	Firebird::AutoPtr<ProfilerManager> att_profiler_manager;	// ProfilerManager
+	bool att_profiler_active = false;	// att_profiler_manager has an active (not paused) session
 
-	Lock* att_repl_lock;				// Replication set lock
 	JProvider* att_provider;	// Provider which created this attachment
 
 	Firebird::AutoPtr<Firebird::MetaString> att_retUser, att_retRole;

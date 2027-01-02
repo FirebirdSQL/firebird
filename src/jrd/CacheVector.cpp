@@ -117,7 +117,11 @@ void ElementBase::commitErase(thread_db* tdbb)
 }
 
 ElementBase::~ElementBase()
-{ }
+{
+	// The lock object is owned by the element and has to be deleted with it
+	fb_assert(!lock || lock->lck_id == 0);
+	delete lock;
+}
 
 int ElementBase::blockingAst(void* ast_object)
 {
@@ -175,7 +179,7 @@ void ElementBase::pingLock(thread_db* tdbb, ObjectBase::Flag flags, MetaId id, c
 			if (!tran)	// called from system transaction
 				return;
 
-			lock->lck_data = tran;
+			LCK_write_data(tdbb, lock, tran);
 		}
 
 		if (!LCK_lock(tdbb, lock, (flags & CacheFlag::ERASED) ? LCK_EX : LCK_PW, LCK_WAIT))
@@ -204,7 +208,7 @@ void ElementBase::setLock(thread_db* tdbb, MetaId id, const char* family)
 void ElementBase::releaseLock(thread_db* tdbb)
 {
 	bool t = true;
-	if (lock && locked.compare_exchange_strong(t,false))
+	if (lock && locked.compare_exchange_strong(t, false))
 		LCK_release(tdbb, lock);
 }
 

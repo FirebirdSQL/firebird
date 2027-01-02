@@ -55,9 +55,10 @@ DATABASE DB = STATIC FILENAME "yachts.lnk";
 
 typedef Firebird::HalfStaticArray<TEXT, 1024> TextBuffer;
 
-static void get_string(const TEXT**, Firebird::string&);
+static bool get_item(const TEXT**, const TEXT*, const TEXT**, FB_SIZE_T*);
+static bool get_string(const TEXT**, const TEXT*, Firebird::string&);
 static USHORT get_capabilities(ISC_STATUS*);
-static tdr* get_description(ISC_QUAD*);
+static bool get_description(ISC_QUAD*, tdr**);
 static void parse_fullpath(tdr*);
 static bool snarf_blob(ISC_QUAD*, TextBuffer&);
 
@@ -180,6 +181,7 @@ tdr* MET_get_transaction(ISC_STATUS* user_status, isc_db_handle handle, TraNumbe
 	END_ERROR;
 
 	const USHORT capabilities = get_capabilities(user_status);
+	bool valid = true;
 
 	if (capabilities & CAP_transactions)
 	{
@@ -187,7 +189,7 @@ tdr* MET_get_transaction(ISC_STATUS* user_status, isc_db_handle handle, TraNumbe
 		TRA IN RDB$TRANSACTIONS WITH
 			TRA.RDB$TRANSACTION_ID = id AND
 			TRA.RDB$TRANSACTION_DESCRIPTION NOT MISSING
-			trans = get_description(&TRA.RDB$TRANSACTION_DESCRIPTION);
+			valid = get_description(&TRA.RDB$TRANSACTION_DESCRIPTION, &trans);
 		END_FOR
 		ON_ERROR
 			return_error(user_status);
@@ -203,6 +205,11 @@ tdr* MET_get_transaction(ISC_STATUS* user_status, isc_db_handle handle, TraNumbe
 	ON_ERROR
 		return_error(user_status);
 	END_ERROR;
+
+	// Without its description, the transaction would be taken as a single database one, and
+	// then committed or rolled back only here. The error is already reported, so just stop.
+	if (!valid)
+		ALICE_exit(FINI_ERROR, tdgbl);
 
 	if (trans)
 		trans->tdr_db_caps = capabilities;
@@ -240,18 +247,45 @@ void MET_set_capabilities(ISC_STATUS* user_status, tdr* trans)
 
 /*____________________________________________________________
  *
- *		Eat a string with a byte-encoded length.
+ *		Eat an item with a byte-encoded length.
+ *		Return false if it does not fit in the buffer.
  */
 
-static void get_string(const TEXT** ptr, Firebird::string& str)
+static bool get_item(const TEXT** ptr, const TEXT* end, const TEXT** data, FB_SIZE_T* length)
 {
-	AliceGlobals* tdgbl = AliceGlobals::getSpecific();
-
 	const TEXT* p = *ptr;
-	const USHORT length = (USHORT) *p++;
-	*ptr = p + length;
 
-	str.assign(p, length);
+	if (p >= end)
+		return false;
+
+	*length = (UCHAR) *p++;
+
+	if (*length > FB_SIZE_T(end - p))
+		return false;
+
+	*data = p;
+	*ptr = p + *length;
+
+	return true;
+}
+
+
+/*____________________________________________________________
+ *
+ *		Eat a string with a byte-encoded length.
+ *		Return false if it does not fit in the buffer.
+ */
+
+static bool get_string(const TEXT** ptr, const TEXT* end, Firebird::string& str)
+{
+	const TEXT* data;
+	FB_SIZE_T length;
+
+	if (!get_item(ptr, end, &data, &length))
+		return false;
+
+	str.assign(data, length);
+	return true;
 }
 
 
@@ -296,55 +330,66 @@ static USHORT get_capabilities(ISC_STATUS* user_status)
  *		Get the description of a transaction in
  *		limbo, including all associated transactions
  *		in other databases.
+ *		Report the error and return false if it cannot be read or is not valid.
  */
 
-static tdr* get_description(ISC_QUAD* blob_id)
+static bool get_description(ISC_QUAD* blob_id, tdr** description)
 {
 	AliceGlobals* tdgbl = AliceGlobals::getSpecific();
 	TextBuffer buffer;
 
+	*description = NULL;
+
 	if (UserBlob::blobIsNull(*blob_id))
-		return NULL;
+		return true;
 
 	if (!snarf_blob(blob_id, buffer))
 	{
 		ALICE_print_status(true, gds_status);
-		return NULL;
+		return false;
 	}
 
 	if (buffer.getCount() < 2)
-		return NULL;
+		return true;
 
 	tdr* trans = NULL;
 	Firebird::string host_site;
 	Firebird::string database_path;
 
 	const TEXT* p = buffer.begin();
+	// snarf_blob appends a null terminator, which is not part of the description
+	const TEXT* const end = buffer.end() - 1;
 	Firebird::MemoryPool& pool(*tdgbl->getDefaultPool());
 
 	// skip version number
 	++p;
 
 	tdr* ptr = NULL; // silence uninitialized warning
-	SLONG id_length;
+	const TEXT* id_data;
+	FB_SIZE_T id_length;
 	TraNumber id;
+	bool valid = true;
 
-	while (*p)
+	while (p < end && *p)
 	{
 		switch (*p++)
 		{
 		case TDR_HOST_SITE:
-			get_string(&p, host_site);
+			valid = get_string(&p, end, host_site);
 			break;
 
 		case TDR_DATABASE_PATH:
-			get_string(&p, database_path);
+			valid = get_string(&p, end, database_path);
 			break;
 
 		case TDR_TRANSACTION_ID:
-			id_length = *p++;
-			id = isc_portable_integer(reinterpret_cast<const UCHAR*>(p), id_length);
-			p += id_length;
+			if (!get_item(&p, end, &id_data, &id_length) ||
+				id_length == 0 || id_length > sizeof(TraNumber))
+			{
+				valid = false;
+				break;
+			}
+			id = isc_portable_integer(reinterpret_cast<const UCHAR*>(id_data), id_length);
 			if (!trans) {
 				trans = ptr = FB_NEW_POOL(pool) tdr(pool);
 			}
@@ -361,14 +406,21 @@ static tdr* get_description(ISC_QUAD* blob_id)
 			break;
 
 		default:
+			valid = false;
+			break;
+		}
+
+		if (!valid)
+		{
 			ALICE_print(108);
 			// msg 108: Transaction description item unknown.
 
-			return NULL;
+			return false;
 		}
 	}
 
-	return trans;
+	*description = trans;
+	return true;
 }
 
 
