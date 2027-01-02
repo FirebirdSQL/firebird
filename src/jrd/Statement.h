@@ -58,11 +58,12 @@ public:
 	static Statement* makeStatement(thread_db* tdbb, CompilerScratch* csb, bool internalFlag,
 		std::function<void ()> beforeCsbRelease = nullptr);
 
+	// check, if given, runs on the compiled node while the compiler scratch is still complete.
 	static Statement* makeBoolExpression(thread_db* tdbb, BoolExprNode*& node,
-		CompilerScratch* csb, bool internalFlag);
+		CompilerScratch* csb, bool internalFlag, std::function<void (ExprNode*)> check = nullptr);
 
 	static Statement* makeValueExpression(thread_db* tdbb, ValueExprNode*& node, dsc& desc,
-		CompilerScratch* csb, bool internalFlag);
+		CompilerScratch* csb, bool internalFlag, std::function<void (ExprNode*)> check = nullptr);
 
 	static Request* makeRequest(thread_db* tdbb, CompilerScratch* csb, bool internalFlag);
 
