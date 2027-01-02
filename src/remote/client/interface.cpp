@@ -6958,10 +6958,10 @@ int Blob::seekCached(int mode, int offset)
 
 			blob->rbl_length = blob->rbl_data.end() - blob->rbl_ptr;
 
-			if (seg < blob->rbl_info.num_segments)
-				blob->rbl_fragment_length = blob->rbl_info.max_segment - offset % blob->rbl_info.max_segment;
-			else
-				blob->rbl_fragment_length = blob->rbl_length;
+			// Number of segments is how many times the blob was written and may be greater than
+			// the number of segments in the buffer, so don't use it to detect the last one.
+			blob->rbl_fragment_length = MIN(blob->rbl_length,
+				blob->rbl_info.max_segment - offset % blob->rbl_info.max_segment);
 		}
 	}
 

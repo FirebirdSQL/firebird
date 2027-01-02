@@ -428,6 +428,7 @@ public:
 
 	bool isCached() const { return rbl_flags & CACHED; }
 	unsigned getCachedSize() const { return sizeof(Rbl) + rbl_data.getCapacity(); }
+	bool isInlineDataValid() const;
 };
 
 

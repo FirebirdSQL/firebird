@@ -978,6 +978,38 @@ Rbl* Rtr::createInlineBlob()
 	return blb;
 };
 
+// Check that segments of an inline blob match its buffer and its info
+bool Rbl::isInlineDataValid() const
+{
+	if (!rbl_info.valid)
+		return false;
+
+	const UCHAR* ptr = rbl_data.begin();
+	const UCHAR* const end = rbl_data.end();
+	ULONG totalLength = 0;
+
+	while (ptr < end)
+	{
+		if (end - ptr < 2)
+			return false;
+
+		const ULONG length = ptr[0] | (ptr[1] << 8);
+		ptr += 2;
+
+		if (length > ULONG(end - ptr))
+			return false;
+
+		ptr += length;
+		totalLength += length;
+
+		// Seek in a stream blob requires all segments but the last one to be full
+		if (rbl_info.blob_type != 0 && ptr < end && length != rbl_info.max_segment)
+			return false;
+	}
+
+	return totalLength == rbl_info.total_length;
+}
+
 void Rtr::setupInlineBlob(P_INLINE_BLOB* p_blob)
 {
 	fb_assert(p_blob->p_tran_id == this->rtr_id);
@@ -989,15 +1021,10 @@ void Rtr::setupInlineBlob(P_INLINE_BLOB* p_blob)
 	fb_assert(blb->rbl_data.getCount() <= MAX_INLINE_BLOB_SIZE);
 	fb_assert(blb->rbl_data.getCount() <= MAX_USHORT);
 
-	blb->rbl_buffer_length = MIN(MAX_USHORT, blb->rbl_data.getCapacity());
-	const ULONG cachedSize = blb->getCachedSize();
-	if (!rtr_rdb->incBlobCache(cachedSize))
-	{
-		delete blb;
-		return;
-	}
-
 	blb->rbl_blob_id = p_blob->p_blob_id;
+
+	// First handle blobs with the same id. Even if the new blob is not going to be cached,
+	// an old and unused one is stale and should not be found when the blob is opened.
 
 	for (Rbl* old = rtr_blobs.locate(p_blob->p_blob_id);
 		 old && (old->rbl_blob_id == p_blob->p_blob_id);)
@@ -1009,7 +1036,6 @@ void Rtr::setupInlineBlob(P_INLINE_BLOB* p_blob)
 		if (!(old->rbl_flags & Rbl::CACHED) || (old->rbl_flags & Rbl::USED))
 		{
 			delete blb;
-			rtr_rdb->decBlobCache(cachedSize);
 			return;
 		}
 
@@ -1024,9 +1050,25 @@ void Rtr::setupInlineBlob(P_INLINE_BLOB* p_blob)
 		old = next;
 	}
 
-	rtr_blobs.add(blb);
-
 	blb->rbl_info.parseInfo(p_blob->p_blob_info.cstr_length, p_blob->p_blob_info.cstr_address);
+
+	// Older servers may send a transliterated blob with its buffer not completely filled.
+	// Ignore it, so it will be opened in the usual way.
+	if (!blb->isInlineDataValid())
+	{
+		delete blb;
+		return;
+	}
+
+	blb->rbl_buffer_length = MIN(MAX_USHORT, blb->rbl_data.getCapacity());
+	const ULONG cachedSize = blb->getCachedSize();
+	if (!rtr_rdb->incBlobCache(cachedSize))
+	{
+		delete blb;
+		return;
+	}
+
+	rtr_blobs.add(blb);
 
 	blb->rbl_length = blb->rbl_data.getCount();
 	blb->rbl_ptr = blb->rbl_buffer = blb->rbl_data.begin();
