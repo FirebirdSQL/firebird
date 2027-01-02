@@ -6147,6 +6147,16 @@ bool rem_port::sendInlineBlob(PACKET* sendL, Rtr* rtr, SQUAD blobId, ULONG maxSi
 	if (status.getState() & IStatus::STATE_ERRORS)
 		return false;
 
+	// Close the blob on every exit, otherwise resources of its filter (if any) are leaked
+	Cleanup closeBlob([&blob] {
+		LocalStatus closeLs;
+		CheckStatusWrapper closeStatus(&closeLs);
+
+		blob->close(&closeStatus);
+		if (!(closeStatus.getState() & IStatus::STATE_ERRORS))
+			blob.clear();
+	});
+
 	// ask blob info
 	const UCHAR items[] = {
 		isc_info_blob_num_segments,
@@ -6209,28 +6219,137 @@ bool rem_port::sendInlineBlob(PACKET* sendL, Rtr* rtr, SQUAD blobId, ULONG maxSi
 		if (dataLen > maxSize)
 			return true;
 
-		UCHAR* ptr = buff.getBuffer(dataLen);
-		const UCHAR* const end = ptr + dataLen;
+		// If the blob is filtered when opened (i.e. transliterated), its total length, number of
+		// segments and max segment are just estimations. The client relies on exact values, so read
+		// the actual data and, if it doesn't match them, fix the info sent to the client.
 
-		for (; num_segments; num_segments--)
+		// Extra space to detect the end of the blob when the values are exact
+		constexpr ULONG EXTRA_LEN = 8;
+		// A filter may return empty fragments while it waits for the remaining bytes of a character
+		constexpr unsigned MAX_EMPTY_READS = 4;
+
+		UCHAR* const begin = buff.getBuffer(dataLen + EXTRA_LEN);
+		UCHAR* const end = begin + dataLen + EXTRA_LEN;
+
+		// Data of a stream blob is read after the space necessary for the segment lengths
+		UCHAR* ptr = segmented ? begin : begin + num_segments * 2;
+
+		ULONG actualSegments = 0;
+		ULONG actualMaxSegment = 0;
+		ULONG actualLength = 0;
+
+		for (bool eof = false; !eof;)
 		{
-			const unsigned inLen = MIN(end - ptr, max_segment);
-			unsigned outLen;
+			// Read a complete segment or, if the blob is not segmented, all of its data
 
-			const int res = blob->getSegment(&status, inLen, ptr + 2, &outLen);
-			if (res == IStatus::RESULT_ERROR)
-				return false;
+			UCHAR* const lengthPtr = ptr;
+			if (segmented)
+				ptr += 2;
 
-			ptr[0] = (UCHAR) outLen;
-			ptr[1] = (UCHAR) (outLen >> 8);
+			UCHAR* const dataPtr = ptr;
+			unsigned emptyReads = 0;
 
-			ptr += 2 + outLen;
+			while (true)
+			{
+				if (ptr >= end)
+					return true;	// actual data is larger than expected
+
+				unsigned outLen = 0;
+				const int res = blob->getSegment(&status, MIN(end - ptr, MAX_USHORT), ptr, &outLen);
+
+				if (res == IStatus::RESULT_ERROR)
+					return false;
+
+				if (res == IStatus::RESULT_NO_DATA)
+				{
+					eof = true;
+					break;
+				}
+
+				ptr += outLen;
+
+				if (segmented && res == IStatus::RESULT_OK)
+					break;
+
+				if (outLen)
+					emptyReads = 0;
+				else if (++emptyReads > MAX_EMPTY_READS)
+					return true;
+			}
+
+			const ULONG length = ptr - dataPtr;
+
+			if (segmented)
+			{
+				if (eof && !length)
+				{
+					ptr = lengthPtr;
+					break;
+				}
+
+				if (length > MAX_USHORT)
+					return true;
+
+				lengthPtr[0] = (UCHAR) length;
+				lengthPtr[1] = (UCHAR) (length >> 8);
+
+				++actualSegments;
+				actualMaxSegment = MAX(actualMaxSegment, length);
+			}
+
+			actualLength += length;
 		}
-		fb_assert(ptr == end);
-	}
 
-	blob->close(&status);
-	blob.clear();
+		if (!segmented)
+		{
+			// Split the data in segments. All of them but the last one should be full,
+			// as it's necessary to seek in the cached blob.
+
+			if (actualLength > total_length)
+				return true;
+
+			const UCHAR* from = begin + num_segments * 2;
+			ptr = begin;
+
+			for (ULONG remaining = actualLength; remaining; ++actualSegments)
+			{
+				const ULONG length = MIN(remaining, max_segment);
+
+				ptr[0] = (UCHAR) length;
+				ptr[1] = (UCHAR) (length >> 8);
+				memmove(ptr + 2, from, length);
+
+				ptr += 2 + length;
+				from += length;
+				remaining -= length;
+			}
+
+			actualMaxSegment = MIN(actualLength, max_segment);
+		}
+
+		const ULONG actualDataLen = ptr - begin;
+		if (actualDataLen > maxSize)
+			return true;
+
+		buff.shrink(actualDataLen);
+
+		// The number of segments of a stream blob is how many times it was written, so it's normal
+		// to be different than the number of segments sent.
+		if (actualLength != total_length ||
+			(segmented && (actualSegments != num_segments || actualMaxSegment != max_segment)))
+		{
+			const UCHAR* const infoEnd = info + sizeof(info);
+			UCHAR* infoPtr = info;
+
+			infoPtr = fb_utils::putInfoItemInt(isc_info_blob_num_segments, actualSegments, infoPtr, infoEnd);
+			infoPtr = fb_utils::putInfoItemInt(isc_info_blob_max_segment, actualMaxSegment, infoPtr, infoEnd);
+			infoPtr = fb_utils::putInfoItemInt(isc_info_blob_total_length, actualLength, infoPtr, infoEnd);
+			infoPtr = fb_utils::putInfoItemInt(isc_info_blob_type, UCHAR(segmented ? 0 : 1), infoPtr, infoEnd);
+			*infoPtr++ = isc_info_end;
+
+			p_blob->p_blob_info.cstr_length = infoPtr - info;
+		}
+	}
 
 	p_blob->p_blob_info.cstr_address = info;
 	p_blob->p_blob_data = &buff;
