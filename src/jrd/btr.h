@@ -27,6 +27,8 @@
 #ifndef JRD_BTR_H
 #define JRD_BTR_H
 
+#include <atomic>
+
 #include "../jrd/constants.h"
 #include "../common/classes/array.h"
 #include "../include/fb_blk.h"
@@ -363,8 +365,24 @@ struct IndexCreation
 	sort_key_def* key_desc = nullptr;
 	USHORT key_length = 0;
 	USHORT nullIndLen = 0;
-	SINT64 dup_recno = -1;
-	Firebird::AtomicCounter duplicates;
+
+	// The first duplicate record number is also the flag checked by other workers.
+	void reportDuplicate(SINT64 recordNumber) noexcept
+	{
+		fb_assert(recordNumber >= 0);
+		SINT64 expected = BOF_NUMBER;
+		m_duplicateRecord.compare_exchange_strong(expected, recordNumber, std::memory_order_relaxed);
+	}
+
+	SINT64 getDuplicateRecord() const noexcept
+	{
+		return m_duplicateRecord.load(std::memory_order_relaxed);
+	}
+
+	bool hasDuplicate() const noexcept
+	{
+		return getDuplicateRecord() != BOF_NUMBER;
+	}
 
 	bool isConcurrently() const
 	{
@@ -375,6 +393,9 @@ struct IndexCreation
 	IdxCreationHelper* helper = nullptr;
 
 	void lockWrites(SSHORT wait);
+
+private:
+	std::atomic<SINT64> m_duplicateRecord{BOF_NUMBER};
 };
 
 // Class used to report any index related errors

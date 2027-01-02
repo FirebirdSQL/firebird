@@ -30,6 +30,7 @@
  */
 
 #include "firebird.h"
+#include <atomic>
 #include <string.h>
 #include "../jrd/jrd.h"
 #include "../jrd/val.h"
@@ -657,17 +658,13 @@ public:
 	};
 
 private:
-	void setError(IStatus* status, bool stopTask)
+	void setError(IStatus* status)
 	{
-		const bool copyStatus = (m_status.isSuccess() && status && status->getState() == IStatus::STATE_ERRORS);
-		if (!copyStatus && (!stopTask || m_stop))
-			return;
-
 		MutexLockGuard guard(m_mutex, FB_FUNCTION);
-		if (m_status.isSuccess() && copyStatus)
+		if (m_status.isSuccess() && status && (status->getState() & IStatus::STATE_ERRORS))
 			m_status.save(status);
-		if (stopTask)
-			m_stop = true;
+
+		m_stop = true;
 	}
 
 	MemoryPool* m_pool;
@@ -682,7 +679,7 @@ private:
 	HalfStaticArray<Item*, 8> m_items;
 	StatusHolder m_status;
 
-	volatile bool m_stop;
+	std::atomic<bool> m_stop;
 	ULONG m_countPP;
 	ULONG m_nextPP;
 	// The creator's session settings, which the workers build their keys with
@@ -699,7 +696,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 
 	if (!item->init(tdbb))
 	{
-		setError(tdbb->tdbb_status_vector, true);
+		setError(tdbb->tdbb_status_vector);
 		return false;
 	}
 
@@ -734,15 +731,15 @@ bool IndexCreateTask::handler(WorkItem& _item)
 	{
 		//fb_assert((scb->scb_flags & scb_sorted) == 0);
 
-		if (!m_stop && m_creation->duplicates.value() == 0)
+		if (!m_stop && !m_creation->hasDuplicate())
 			scb->sort(tdbb);
 
-		if (!m_stop && m_creation->duplicates.value() > 0)
+		const auto duplicateRecord = m_creation->getDuplicateRecord();
+		if (!m_stop && duplicateRecord != BOF_NUMBER)
 		{
 			AutoPtr<Record> error_record;
 			primary.rpb_record = NULL;
-			fb_assert(m_creation->dup_recno >= 0);
-			primary.rpb_number.setValue(m_creation->dup_recno);
+			primary.rpb_number.setValue(duplicateRecord);
 
 			if (DPM_get(tdbb, &primary, LCK_read))
 			{
@@ -975,7 +972,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 
 			// try to catch duplicates early
 
-			if (m_creation->duplicates.value() > 0)
+			if (m_creation->hasDuplicate())
 				break;
 
 			if (m_creation->nullIndLen)
@@ -1007,7 +1004,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 		if (m_stop)
 			break;
 
-		if (m_creation->duplicates.value() > 0)
+		if (m_creation->hasDuplicate())
 			break;
 
 		JRD_reschedule(tdbb);
@@ -1016,7 +1013,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 	catch (const Exception& ex)
 	{
 		ex.stuffException(tdbb->tdbb_status_vector);
-		setError(tdbb->tdbb_status_vector, true);
+		setError(tdbb->tdbb_status_vector);
 		return false;
 	}
 
@@ -1061,6 +1058,8 @@ bool IndexCreateTask::getWorkItem(WorkItem** pItem)
 
 bool IndexCreateTask::getResult(IStatus* status)
 {
+	MutexLockGuard guard(m_mutex, FB_FUNCTION);
+
 	if (status)
 	{
 		status->init();
@@ -1153,8 +1152,6 @@ void IDX_create_index(thread_db* tdbb,
 	creation.sort = nullptr;
 	creation.key_length = key_length;
 	creation.nullIndLen = nullIndLen;
-	creation.dup_recno = -1;
-	creation.duplicates.setValue(0);
 
 	IdxCreationHelper helper(tdbb, creation);
 
@@ -1218,17 +1215,17 @@ void IDX_create_index(thread_db* tdbb,
 
 	sort.buildMergeTree();
 
-	if (creation.duplicates.value() == 0)
+	if (!creation.hasDuplicate())
 		BTR_create(tdbb, creation, selectivity);
 
-	if (creation.duplicates.value() > 0)
+	const auto duplicateRecord = creation.getDuplicateRecord();
+	if (duplicateRecord != BOF_NUMBER)
 	{
 		AutoPtr<Record> error_record;
 		record_param primary;
 		primary.rpb_relation = relation;
 		primary.rpb_record = NULL;
-		fb_assert(creation.dup_recno >= 0);
-		primary.rpb_number.setValue(creation.dup_recno);
+		primary.rpb_number.setValue(duplicateRecord);
 
 		if (DPM_get(tdbb, &primary, LCK_read))
 		{
@@ -2377,8 +2374,7 @@ static bool duplicate_key(const UCHAR* record1, const UCHAR* record2, void* ifl_
  **************************************
  *
  * Functional description
- *	Callback routine for duplicate keys during index creation.  Just
- *	bump a counter.
+ *	Remember the first duplicate found by any sort worker.
  *
  **************************************/
 	IndexCreation* ifl_data = static_cast<IndexCreation*>(ifl_void);
@@ -2388,8 +2384,7 @@ static bool duplicate_key(const UCHAR* record1, const UCHAR* record2, void* ifl_
 	if (!(rec1->isr_flags & (ISR_secondary | ISR_null)) &&
 		!(rec2->isr_flags & (ISR_secondary | ISR_null)))
 	{
-		if (ifl_data->duplicates.exchangeAdd(1) == 0)
-			ifl_data->dup_recno = rec2->isr_record_number;
+		ifl_data->reportDuplicate(rec2->isr_record_number);
 	}
 
 	return false;
