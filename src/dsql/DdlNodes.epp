@@ -9872,16 +9872,11 @@ void CreateRelationNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScrat
 			{
 				REL.RDB$PACKAGE_NAME.NULL = FALSE;
 				strcpy(REL.RDB$PACKAGE_NAME, name.package.c_str());
-
-				REL.RDB$PRIVATE_FLAG.NULL = FALSE;
-				REL.RDB$PRIVATE_FLAG = packagePrivate ? 1 : 0;
 			}
 			else
-			{
 				REL.RDB$PACKAGE_NAME.NULL = TRUE;
-				REL.RDB$PRIVATE_FLAG.NULL = TRUE;
-			}
 
+			REL.RDB$PRIVATE_FLAG = packagePrivate ? 1 : 0;
 			REL.RDB$SYSTEM_FLAG = 0;
 			REL.RDB$FLAGS = REL_sql;
 			REL.RDB$RELATION_TYPE = relationType;
@@ -12494,6 +12489,7 @@ void CreateAlterViewNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlScra
 			REL.RDB$SYSTEM_FLAG = 0;
 			REL.RDB$FLAGS = REL_sql;
 			REL.RDB$RELATION_TYPE = SSHORT(rel_view);
+			REL.RDB$PRIVATE_FLAG = 0;
 
 			attachment->storeMetaDataBlob(tdbb, transaction, &REL.RDB$VIEW_SOURCE, source);
 			attachment->storeBinaryBlob(tdbb, transaction, &REL.RDB$VIEW_BLR, dsqlScratch->getBlrData());

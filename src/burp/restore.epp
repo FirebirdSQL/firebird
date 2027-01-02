@@ -8374,8 +8374,7 @@ bool get_relation(BurpGlobals* tdgbl, Coordinator* coord, RestoreRelationTask* t
 				ext_desc_null = true;
 	FB_BOOLEAN	sql_security = FB_FALSE;
 	bool		sql_security_null = true;
-	USHORT		private_flag = 0;
-	bool		private_flag_null = true;
+	USHORT		private_flag = 0;	// value when the backup does not have it
 
 	BASED_ON RDB$RELATIONS.RDB$SECURITY_CLASS sec_class;
 	sec_class[0] = '\0';
@@ -8516,7 +8515,6 @@ bool get_relation(BurpGlobals* tdgbl, Coordinator* coord, RestoreRelationTask* t
 			break;
 
 		case att_relation_private_flag:
-			private_flag_null = false;
 			private_flag = (USHORT) get_int32(tdgbl);
 			break;
 
@@ -8575,7 +8573,7 @@ bool get_relation(BurpGlobals* tdgbl, Coordinator* coord, RestoreRelationTask* t
 			X.RDB$RELATION_TYPE.NULL = FALSE;
 			X.RDB$SQL_SECURITY.NULL = sql_security_null;
 			X.RDB$PACKAGE_NAME.NULL = TRUE;
-			X.RDB$PRIVATE_FLAG.NULL = private_flag_null;
+			X.RDB$PRIVATE_FLAG.NULL = FALSE;
 			X.RDB$TABLESPACE_NAME.NULL = TRUE;
 
 			X.RDB$SYSTEM_FLAG = (USHORT) sys_flag;

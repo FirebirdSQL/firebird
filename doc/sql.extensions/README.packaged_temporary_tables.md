@@ -137,6 +137,8 @@ Tools that inspect metadata should use these columns when present.
 | `RDB$INDEX_SEGMENTS` | `RDB$PACKAGE_NAME` | Owning package of the packaged table index segments               |
 | `MON$TABLE_STATS`    | `MON$PACKAGE_NAME` | Owning package reported in runtime table statistics               |
 
+`RDB$RELATIONS.RDB$PRIVATE_FLAG` is also `0` for tables and views that do not belong to a package.
+
 In monitoring, packaged temporary tables are reported as `GLOBAL TEMPORARY` in `MON$TABLE_STATS.MON$TABLE_TYPE`.
 
 ## Example

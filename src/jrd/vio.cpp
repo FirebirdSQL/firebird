@@ -184,6 +184,7 @@ static void purge(thread_db*, record_param*);
 static void replace_record(thread_db*, record_param*, PageStack*, const jrd_tra*);
 static void refresh_changed_fields(thread_db*, Record*, record_param*, record_param*);
 static SSHORT set_metadata_id(thread_db*, Record*, USHORT, drq_type_t, const char*);
+static void set_flag_if_null(thread_db*, Record*, USHORT);
 static void set_nbackup_id(thread_db*, Record*, USHORT, drq_type_t, const char*);
 static void set_owner_name(thread_db*, Record*, USHORT);
 static bool set_security_class(thread_db*, Record*, USHORT);
@@ -4472,6 +4473,8 @@ void VIO_store(thread_db* tdbb, record_param* rpb, jrd_tra* transaction)
 				MOV_get_metaname(tdbb, &desc2, object_name.package);
 			DFW_post_work(transaction, dfw_create_relation, &desc, &schemaDesc, 0, object_name.package);
 			set_system_flag(tdbb, rpb->rpb_record, f_rel_sys_flag);
+			// Old gbak versions do not store it
+			set_flag_if_null(tdbb, rpb->rpb_record, f_rel_private_flag);
 			set_owner_name(tdbb, rpb->rpb_record, f_rel_owner);
 
 			if (object_name.package.isEmpty())
@@ -7348,6 +7351,22 @@ static SSHORT set_metadata_id(thread_db* tdbb, Record* record, USHORT field_id, 
 }
 
 
+// Set a flag field to zero if its value was not provided
+static void set_flag_if_null(thread_db* tdbb, Record* record, USHORT field_id)
+{
+	dsc desc1;
+
+	if (!EVL_field(0, record, field_id, &desc1))
+	{
+		SSHORT flag = 0;
+		dsc desc2;
+		desc2.makeShort(0, &flag);
+		MOV_move(tdbb, &desc2, &desc1);
+		record->clearNull(field_id);
+	}
+}
+
+
 // Assign the 31-bit auto generated ID to a particular field
 static void set_nbackup_id(thread_db* tdbb, Record* record, USHORT field_id, drq_type_t dyn_id,
 	const char* name)
@@ -7438,19 +7457,10 @@ static void set_system_flag(thread_db* tdbb, Record* record, USHORT field_id)
  **************************************
  *
  * Functional description
- *	Set the value of a particular field to a known binary value.
+ *	Set the system flag to zero if it was not provided.
  *
  **************************************/
-	dsc desc1;
-
-	if (!EVL_field(0, record, field_id, &desc1))
-	{
-		SSHORT flag = 0;
-		dsc desc2;
-		desc2.makeShort(0, &flag);
-		MOV_move(tdbb, &desc2, &desc1);
-		record->clearNull(field_id);
-	}
+	set_flag_if_null(tdbb, record, field_id);
 }
 
 
