@@ -690,6 +690,61 @@ private:
 	const DecimalStatus m_decStatus;
 };
 
+
+struct IndexKeyScanContext
+{
+	thread_db* const tdbb;
+	jrd_rel* const relation;
+	index_desc* const idx;
+	jrd_tra* const transaction;
+	const volatile bool& stop;
+};
+
+
+// Scan one pointer page, visiting qualifying versions of each record oldest first.
+// The sink may filter versions before key composition. The record and key passed
+// to handleKey are borrowed until it returns. finishRecord returns false to stop.
+struct IndexKeyScanner
+{
+	const IndexKeyScanContext& context;
+	IndexErrorContext& errorContext;
+
+	template <typename Sink>
+	void scan(ULONG ppSequence, bool largeScan, Sink& sink) const;
+};
+
+
+class IndexBuildSink
+{
+public:
+	IndexBuildSink(const IndexKeyScanContext& context, IndexCreation* creation, Sort* sort)
+		: m_context(context),
+		  m_creation(creation),
+		  m_sort(sort),
+		  m_keys(*context.transaction->tra_pool),
+		  m_pad((context.idx->idx_flags & idx_descending) ? -1 : 0)
+	{
+		if (context.idx->idx_flags & idx_foreign)
+		{
+			m_partnerRelation = MetadataCache::getVersioned<Cached::Relation>(context.tdbb,
+				context.idx->idx_primary_relation, CacheFlag::AUTOCREATE);
+		}
+	}
+
+	bool skipVersion(TraNumber recTran) const;
+	idx_e handleKey(Record* record, IndexKey& key, bool secondary);
+	bool finishRecord(const RecordNumber& recordNumber);
+
+private:
+	const IndexKeyScanContext& m_context;
+	IndexCreation* const m_creation;
+	Sort* const m_sort;
+	IndexKeySet m_keys;
+	const UCHAR m_pad;
+	jrd_rel* m_partnerRelation = nullptr;
+};
+
+
 bool IndexCreateTask::handler(WorkItem& _item)
 {
 	Item* item = reinterpret_cast<Item*>(&_item);
@@ -721,13 +776,7 @@ bool IndexCreateTask::handler(WorkItem& _item)
 	jrd_tra* transaction = item->m_tra ? item->m_tra : m_creation->transaction;
 	Sort* scb = item->m_sort;
 
-	record_param primary, secondary;
-	secondary.rpb_relation = relation;
-	primary.rpb_relation   = relation;
-	primary.rpb_number.setValue(BOF_NUMBER);
-	//primary.getWindow(tdbb).win_flags = secondary.getWindow(tdbb).win_flags = 0; redundant
-
-	IndexErrorContext context(relation, idx, m_creation->index_name);
+	IndexErrorContext errorContext(relation, idx, m_creation->index_name);
 
 	// If scan is finished, do final sort pass over own sort
 	if (item->m_ppSequence == m_countPP)
@@ -740,6 +789,8 @@ bool IndexCreateTask::handler(WorkItem& _item)
 		if (!m_stop && m_creation->duplicates.value() > 0)
 		{
 			AutoPtr<Record> error_record;
+			record_param primary;
+			primary.rpb_relation = relation;
 			primary.rpb_record = NULL;
 			fb_assert(m_creation->dup_recno >= 0);
 			primary.rpb_number.setValue(m_creation->dup_recno);
@@ -755,20 +806,14 @@ bool IndexCreateTask::handler(WorkItem& _item)
 				}
 			}
 
-			context.raise(tdbb, idx_e_duplicate, error_record);
+			errorContext.raise(tdbb, idx_e_duplicate, error_record);
 		}
 
 		return true;
 	}
 
-	jrd_rel* partner_relation = 0;
-	USHORT partner_index_id = 0;
-	if (idx->idx_flags & idx_foreign)
-	{
-		partner_relation = MetadataCache::getVersioned<Cached::Relation>(tdbb, idx->idx_primary_relation,
-			CacheFlag::AUTOCREATE);
-		partner_index_id = idx->idx_primary_index;
-	}
+	const IndexKeyScanContext scanContext{tdbb, relation, idx, transaction, m_stop};
+	IndexBuildSink sink(scanContext, m_creation, scb);
 
 	if ((idx->idx_flags & idx_expression) && (idx->idx_expression_node == NULL))
 	{
@@ -796,9 +841,37 @@ bool IndexCreateTask::handler(WorkItem& _item)
 		delete csb;
 	}
 
+	// Let GC identify the complementary index during a concurrent build.
+	AutoSetRestore tdbbCreation(&tdbb->tdbb_indexCreation, m_creation->isConcurrently() ? m_creation : nullptr);
+	const IndexKeyScanner scanner{scanContext, errorContext};
+	scanner.scan(item->m_ppSequence, (m_flags & IS_LARGE_SCAN) != 0, sink);
+	}
+	catch (const Exception& ex)
+	{
+		ex.stuffException(tdbb->tdbb_status_vector);
+		setError(tdbb->tdbb_status_vector, true);
+		return false;
+	}
+
+	return true;
+}
+
+
+template <typename Sink>
+void IndexKeyScanner::scan(ULONG ppSequence, bool largeScan, Sink& sink) const
+{
+	const auto tdbb = context.tdbb;
+	const auto relation = context.relation;
+	const auto transaction = context.transaction;
+	const auto dbb = tdbb->getDatabase();
+	const auto attachment = tdbb->getAttachment();
+
+	record_param primary, secondary;
+	primary.rpb_relation = secondary.rpb_relation = relation;
+
 	RecordStack stack(*transaction->tra_pool), free(*transaction->tra_pool);
 
-	if (m_flags & IS_LARGE_SCAN)
+	if (largeScan)
 	{
 		primary.getWindow(tdbb).win_flags = secondary.getWindow(tdbb).win_flags = WIN_large_scan;
 		primary.rpb_org_scans = secondary.rpb_org_scans = relation->getPermanent()->rel_scan_count++;
@@ -812,30 +885,32 @@ bool IndexCreateTask::handler(WorkItem& _item)
 		while (free.hasData())
 			delete free.pop();
 
-		if (m_flags & IS_LARGE_SCAN)
+		if (largeScan)
 			--relation->getPermanent()->rel_scan_count;
 	});
 
-	const bool isDescending = (idx->idx_flags & idx_descending);
-	const bool isPrimary = (idx->idx_flags & idx_primary);
-	const bool isForeign = (idx->idx_flags & idx_foreign);
-	const UCHAR pad = isDescending ? -1 : 0;
-
-	primary.rpb_number.compose(dbb->dbb_max_records, dbb->dbb_dp_per_pp, 0, 0, item->m_ppSequence);
+	primary.rpb_number.compose(dbb->dbb_max_records, dbb->dbb_dp_per_pp, 0, 0, ppSequence);
 	primary.rpb_number.decrement();
 
 	RecordNumber lastRecNo;
-	lastRecNo.compose(dbb->dbb_max_records, dbb->dbb_dp_per_pp, 0, 0, item->m_ppSequence + 1);
+	lastRecNo.compose(dbb->dbb_max_records, dbb->dbb_dp_per_pp, 0, 0, ppSequence + 1);
 	lastRecNo.decrement();
 
-	IndexKey key(tdbb, relation, idx);
-	IndexCondition condition(tdbb, idx);
-	IndexKeySet keySet(*transaction->tra_pool);
+	IndexKey key(tdbb, relation, context.idx);
+	IndexCondition condition(tdbb, context.idx);
 
-	// Used by GC in new (complementary) index by scan below
-	AutoSetRestore tdbbCreation(&tdbb->tdbb_indexCreation, m_creation->isConcurrently() ? m_creation : nullptr);
+	const auto readVersion = [&](record_param& rpb)
+	{
+		// Even a skipped version may be needed to reconstruct a back version from a delta.
+		rpb.rpb_record = free.hasData() ? free.pop() : nullptr;
+		VIO_data(tdbb, &rpb, relation->rel_pool);
 
-	// Loop thru the relation computing index keys.  If there are old versions, find them, too.
+		if (sink.skipVersion(rpb.rpb_transaction_nr))
+			free.push(rpb.rpb_record);
+		else
+			stack.push(rpb.rpb_record);
+	};
+
 	while (DPM_next(tdbb, &primary, LCK_read, DPM_next_pointer_page))
 	{
 		if (primary.rpb_number >= lastRecNo)
@@ -860,56 +935,27 @@ bool IndexCreateTask::handler(WorkItem& _item)
 			}
 		}
 
-		// concurrent index creation should ignore records inserted after prepare phase
-		auto skipRecord = [&](TraNumber recTran)
-		{
-			if (!m_creation->isConcurrently())
-				return false;
-
-			if (recTran == transaction->tra_number)
-				return false;
-
-			const auto cnRec = dbb->dbb_tip_cache->cacheState(recTran);
-			if (cnRec > 0 && cnRec <= m_creation->helper->getSnapNumber())
-				return false;	// committed
-
-			return true;
-		};
-
 		const bool deleted = primary.rpb_flags & rpb_deleted;
 		if (deleted)
 			CCH_RELEASE(tdbb, &primary.getWindow(tdbb));
 		else
-		{
-			primary.rpb_record = free.hasData() ? free.pop() : nullptr;
-			VIO_data(tdbb, &primary, relation->rel_pool);
-			if (skipRecord(primary.rpb_transaction_nr))
-				free.push(primary.rpb_record);
-			else
-				stack.push(primary.rpb_record);
-		}
+			readVersion(primary);
 
 		secondary.rpb_page = primary.rpb_b_page;
 		secondary.rpb_line = primary.rpb_b_line;
 		secondary.rpb_prior = primary.rpb_prior;
 
-		while (!m_stop && secondary.rpb_page)
+		while (!context.stop && secondary.rpb_page)
 		{
 			if (!DPM_fetch(tdbb, &secondary, LCK_read))
 				break;			// must be garbage collected
 
-			secondary.rpb_record = free.hasData() ? free.pop() : nullptr;
-			VIO_data(tdbb, &secondary, relation->rel_pool);
-			if (skipRecord(secondary.rpb_transaction_nr))
-				free.push(secondary.rpb_record);
-			else
-				stack.push(secondary.rpb_record);
+			readVersion(secondary);
 			secondary.rpb_page = secondary.rpb_b_page;
 			secondary.rpb_line = secondary.rpb_b_line;
 		}
 
-		keySet.clear();
-		while (!m_stop && stack.hasData())
+		while (!context.stop && stack.hasData())
 		{
 			Record* record = stack.pop();
 			free.push(record);
@@ -927,101 +973,113 @@ bool IndexCreateTask::handler(WorkItem& _item)
 				result = key.compose(record);
 
 				if (result == idx_e_ok)
-				{
-					if (isPrimary && key->key_nulls != 0)
-					{
-						const auto key_null_segment = key.getNullSegment();
-						fb_assert(key_null_segment < idx->idx_count);
-						const auto bad_id = idx->idx_rpt[key_null_segment].idx_field;
-						const jrd_fld *bad_fld = MET_get_field(relation, bad_id);
-
-						ERR_post(Arg::Gds(isc_not_valid) << Arg::Str(bad_fld->fld_name) <<
-															Arg::Str(NULL_STRING_MARK));
-					}
-
-					// If foreign key index is being defined, make sure foreign
-					// key definition will not be violated
-
-					if (isForeign && key->key_nulls == 0)
-					{
-						result = check_partner_index(tdbb, relation, record, transaction, idx,
-													 partner_relation, partner_index_id);
-					}
-				}
+					result = sink.handleKey(record, key, stack.hasData() || deleted);
 			}
-
-			if ((result == idx_e_ok) && (key->key_length > m_creation->key_length))
-				result = idx_e_keytoobig;
 
 			if (result != idx_e_ok)
-				context.raise(tdbb, result, record);
-
-			const bool secondary = (stack.hasData() || deleted);
-
-			IndexKeySet::key* k = nullptr;
-			if (keySet.put(key, &k))
-				k->m_flags |= secondary ? key_secondary : 0;
-			else if (!secondary)
-				k->m_flags &= ~key_secondary;
+				errorContext.raise(tdbb, result, record);
 		}
 
-		for (const auto& k : keySet)
-		{
-			if (m_stop)
-				break;
-
-			UCHAR* p;
-			scb->put(tdbb, reinterpret_cast<ULONG**>(&p));
-
-			// try to catch duplicates early
-
-			if (m_creation->duplicates.value() > 0)
-				break;
-
-			if (m_creation->nullIndLen)
-				*p++ = (k.m_length == 0) ? 0 : 1;
-
-			if (k.m_length > 0)
-			{
-				memcpy(p, k.m_data, k.m_length);
-				p += k.m_length;
-			}
-
-			int l = int(m_creation->key_length) - m_creation->nullIndLen - k.m_length;	// must be signed
-
-			if (l > 0)
-			{
-				memset(p, pad, l);
-				p += l;
-			}
-
-			index_sort_record* isr = (index_sort_record*) p;
-			isr->isr_record_number = primary.rpb_number.getValue();
-			isr->isr_key_length = k.m_length;
-			isr->isr_flags = (k.m_flags & key_secondary) ? ISR_secondary : 0;
-
-			if (k.m_nulls == (1 << idx->idx_count) - 1)
-				isr->isr_flags |= ISR_null;
-		}
-
-		if (m_stop)
-			break;
-
-		if (m_creation->duplicates.value() > 0)
+		if (context.stop || !sink.finishRecord(primary.rpb_number))
 			break;
 
 		JRD_reschedule(tdbb);
 	}
-	}
-	catch (const Exception& ex)
-	{
-		ex.stuffException(tdbb->tdbb_status_vector);
-		setError(tdbb->tdbb_status_vector, true);
+}
+
+
+bool IndexBuildSink::skipVersion(TraNumber recTran) const
+{
+	// Concurrent index creation ignores versions inserted after the prepare phase.
+	if (!m_creation->isConcurrently() || recTran == m_context.transaction->tra_number)
 		return false;
+
+	const auto cnRec = m_context.tdbb->getDatabase()->dbb_tip_cache->cacheState(recTran);
+	return !(cnRec > 0 && cnRec <= m_creation->helper->getSnapNumber());
+}
+
+
+idx_e IndexBuildSink::handleKey(Record* record, IndexKey& key, bool secondary)
+{
+	const auto idx = m_context.idx;
+	if ((idx->idx_flags & idx_primary) && key->key_nulls != 0)
+	{
+		const auto key_null_segment = key.getNullSegment();
+		fb_assert(key_null_segment < idx->idx_count);
+		const auto bad_id = idx->idx_rpt[key_null_segment].idx_field;
+		const jrd_fld* bad_fld = MET_get_field(m_context.relation, bad_id);
+
+		ERR_post(Arg::Gds(isc_not_valid) << Arg::Str(bad_fld->fld_name) <<
+			Arg::Str(NULL_STRING_MARK));
 	}
 
-	return true;
+	if ((idx->idx_flags & idx_foreign) && key->key_nulls == 0)
+	{
+		const auto result = check_partner_index(m_context.tdbb, m_context.relation, record,
+			m_context.transaction, idx, m_partnerRelation, idx->idx_primary_index);
+
+		if (result != idx_e_ok)
+			return result;
+	}
+
+	if (key->key_length > m_creation->key_length)
+		return idx_e_keytoobig;
+
+	// Keep one entry per distinct key. The current version takes precedence.
+	IndexKeySet::key* k = nullptr;
+	if (m_keys.put(key, &k))
+		k->m_flags |= secondary ? key_secondary : 0;
+	else if (!secondary)
+		k->m_flags &= ~key_secondary;
+
+	return idx_e_ok;
 }
+
+
+bool IndexBuildSink::finishRecord(const RecordNumber& recordNumber)
+{
+	for (const auto& k : m_keys)
+	{
+		if (m_context.stop)
+			return false;
+
+		UCHAR* p;
+		m_sort->put(m_context.tdbb, reinterpret_cast<ULONG**>(&p));
+
+		// The sort callback may have found a duplicate.
+		if (m_creation->duplicates.value() > 0)
+			return false;
+
+		if (m_creation->nullIndLen)
+			*p++ = (k.m_length == 0) ? 0 : 1;
+
+		if (k.m_length > 0)
+		{
+			memcpy(p, k.m_data, k.m_length);
+			p += k.m_length;
+		}
+
+		const int padding = int(m_creation->key_length) - m_creation->nullIndLen - k.m_length;
+
+		if (padding > 0)
+		{
+			memset(p, m_pad, padding);
+			p += padding;
+		}
+
+		auto* isr = reinterpret_cast<index_sort_record*>(p);
+		isr->isr_record_number = recordNumber.getValue();
+		isr->isr_key_length = k.m_length;
+		isr->isr_flags = (k.m_flags & key_secondary) ? ISR_secondary : 0;
+
+		if (k.m_nulls == (1 << m_context.idx->idx_count) - 1)
+			isr->isr_flags |= ISR_null;
+	}
+
+	m_keys.clear();
+	return !m_context.stop && m_creation->duplicates.value() == 0;
+}
+
 
 bool IndexCreateTask::getWorkItem(WorkItem** pItem)
 {
