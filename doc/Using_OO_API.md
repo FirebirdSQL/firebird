@@ -1202,6 +1202,8 @@ execution.
   creating the batch execution will be stopped after first error, in MULTIERROR mode an unlimited number of errors can
   happen, after an error execution is continued from the next message. This function returns BatchCompletionState
   interface that contains all requested nformation about the results of batch execution.
+  Output of the statement (single-row RETURNING, output parameters of a procedure) is ignored. Statements that return
+  their output through a cursor (for example searched UPDATE ... RETURNING) can't be used in a batch.
 - void cancel(StatusType* status) – clear messages and blobs buffers, return batch to a state it had right after
   creation. Notice – being reference counted interface batch does not contain any special function to close it, please
   use release() for this purposes.

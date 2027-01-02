@@ -29,7 +29,9 @@
 #include "../jrd/tra.h"
 #include "../jrd/status.h"
 #include "../jrd/exe_proto.h"
+#include "../jrd/Statement.h"
 #include "../dsql/dsql.h"
+#include "../dsql/StmtNodes.h"
 #include "../dsql/errd_proto.h"
 #include "../common/classes/ClumpletWriter.h"
 #include "../common/classes/auto.h"
@@ -660,8 +662,11 @@ private:
 	// prepare completion interface
 	AutoPtr<BatchCompletionState, SimpleDispose> completionState
 		(FB_NEW BatchCompletionState(m_flags & (1 << IBatch::TAG_RECORD_COUNTS), m_detailed));
-	AutoSetRestore<bool> batchFlag(&req->req_batch_mode, true);
 	const dsql_msg* sendMessage = dStmt->getSendMsg();
+	const dsql_msg* receiveMessage = dStmt->getReceiveMsg();
+	// In batch mode the request returns to its RECEIVE verb without executing what follows the output message,
+	// so a statement with output runs in normal mode and is restarted for every message.
+	AutoSetRestore<bool> batchFlag(&req->req_batch_mode, !receiveMessage);
 	// map message to internal engine format
 	// Do it one time only to avoid parsing its metadata for every message
 	m_dsqlRequest->metadataToFormat(m_meta, sendMessage);
@@ -669,8 +674,23 @@ private:
 	m_dsqlRequest->mapCursorKey(tdbb);
 	bool startRequest = true;
 
-	bool isExecBlock = dStmt->getType() == DsqlStatement::TYPE_EXEC_BLOCK;
-	const dsql_msg* receiveMessage = isExecBlock ? dStmt->getReceiveMsg() : nullptr;
+	const bool restartAlways = receiveMessage || dStmt->getType() == DsqlStatement::TYPE_EXEC_BLOCK;
+	ULONG receiveLength = 0;
+
+	if (receiveMessage)
+	{
+		// The output is discarded, so don't let a format set by a previous execute() with its own output metadata
+		// make a message fail. Go back to the native format of the statement.
+		MessageNode* const receiveNode = dStmt->getStatement()->getMessage(receiveMessage->msg_number);
+		const Format* const nativeFormat = receiveNode->getFormat(nullptr);
+
+		Format* const receiveFormat = Format::newFormat(*req->req_pool, nativeFormat->fmt_count);
+		receiveFormat->fmt_length = nativeFormat->fmt_length;
+		receiveFormat->fmt_desc = nativeFormat->fmt_desc;
+		receiveNode->setFormat(req, receiveFormat);
+
+		receiveLength = receiveFormat->fmt_length;
+	}
 
 	// process messages
 	ULONG remains;
@@ -693,13 +713,6 @@ private:
 				remains -= (alignedData - data);
 				data = alignedData;
 				continue;
-			}
-
-			if (startRequest)
-			{
-				EXE_unwind(tdbb, req);
-				EXE_start(tdbb, req, transaction);
-				startRequest = isExecBlock;
 			}
 
 			// translate blob IDs
@@ -730,16 +743,26 @@ private:
 
 			try
 			{
+				if (startRequest)
+				{
+					EXE_unwind(tdbb, req);
+					EXE_start(tdbb, req, transaction);
+					startRequest = restartAlways;
+				}
+
 				// runsend data to request and collect stats
 				ULONG before = req->req_records_inserted + req->req_records_updated +
 					req->req_records_deleted;
 				EXE_send(tdbb, req, sendMessage->msg_number, m_messageSize, data);
+
+				// The statement with output is executed only when its output is received. We don't care about the
+				// returned record.
+				if (receiveMessage && (req->req_flags & req_active))
+					EXE_receive(tdbb, req, receiveMessage->msg_number, receiveLength, nullptr);
+
 				ULONG after = req->req_records_inserted + req->req_records_updated +
 					req->req_records_deleted;
 				completionState->regUpdate(after - before);
-
-				if (receiveMessage)
-					EXE_receive(tdbb, req, receiveMessage->msg_number, receiveMessage->msg_length, nullptr); // We don't care about returned record
 			}
 			catch (const Exception& ex)
 			{
