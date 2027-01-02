@@ -382,10 +382,10 @@ public:
 	// Create new version of object in cache (if not exists)
 
 	template <typename C>
-	static C* newVersion(thread_db* tdbb, MetaId id)
+	static C* newVersion(thread_db* tdbb, MetaId id, bool ownStatement = false)
 	{
 		auto& vector = Vector<C>::get(getCache(tdbb));
-		return vector.newVersion(tdbb, id);
+		return vector.newVersion(tdbb, id, ownStatement);
 	}
 
 	// Upgrade object in cache from requested version
