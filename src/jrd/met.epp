@@ -614,7 +614,8 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 				&thread_db::setTransaction,
 				transaction);
 
-			calcFieldRelation = MetadataCache::newVersion<Cached::Relation>(tdbb, R.RDB$RELATION_ID);
+			MetadataCache::newVersion<Cached::Relation>(tdbb, R.RDB$RELATION_ID);
+			calcFieldRelation = MetadataCache::getPerm<Cached::Relation>(tdbb, R.RDB$RELATION_ID, CacheFlag::NEW_VERSION);
 		}
 
 		DFW_post_work(transaction, dfw_commit_relation, nullptr, nullptr, R.RDB$RELATION_ID);
@@ -857,7 +858,8 @@ Cached::Relation* MET_change_fields(thread_db* tdbb, jrd_tra* transaction, const
 		{
 			const auto id = PKG.RDB$PACKAGE_ID;
 
-			package = MetadataCache::newVersion<Cached::Package>(tdbb, id)->getVersioned(tdbb, 0);
+			MetadataCache::newVersion<Cached::Package>(tdbb, id);
+			package = MetadataCache::getVersioned<Cached::Package>(tdbb, id, CacheFlag::NEW_VERSION);
 			fb_assert(package);
 		}
 
@@ -2244,99 +2246,172 @@ ElementBase::ReturnedId MetadataCache::lookup_index_name(thread_db* tdbb, const 
 }
 
 
-void IndexPermanent::refreshIndexCode(thread_db* tdbb, Cached::Relation* relation, index_desc* idx,
+IndexCode* IndexPermanent::refreshIndexCode(thread_db* tdbb, RelationPermanent* relation,
 	const Ods::index_root_page::irt_repeat* irt_desc)
 {
-/***********************************************
-*
-*	M E T _ l o o k u p _ i n d e x _ c o d e
-*
-************************************************
-*
-* Functional description
-*	Lookup information about an index.
-*
-**************************************/
 	SET_TDBB(tdbb);
+	Attachment* attachment = tdbb->getAttachment();
+	IndexCode* code = nullptr;
+	fb_assert(irt_desc);
 
 	MutexLockGuard g(idp_code_mutex, FB_FUNCTION);
 
+	if (idp_latest_code)
+	{
+		if ((getState() == Ods::irt_unused) &&			// permanent index block in cache just created
+			(getTraNum() == 0))							// recheck just created fact
+		{
+			idp_state = irt_desc->getState();
+			idp_tranum = irt_desc->getTransaction();
+
+			return idp_latest_code;
+		}
+	}
+
+	bool codeOk = true;
+
 	if ((irt_desc->getState() != idp_state) || (irt_desc->getTransaction() != idp_tranum))
 	{
-		Database* dbb = tdbb->getDatabase();
-		Attachment* attachment = tdbb->getAttachment();
-
-		bid expression, condition;
-		expression.clear();
-		condition.clear();
-
-		MetaId relId = relation->getId();
-
-		Jrd::ContextPoolHolder context(tdbb, dbb->dbb_permanent);
-
-		AUTO_HANDLE(handle);
-		FOR(REQUEST_HANDLE handle)		// Use system transaction
-			IND IN RDB$INDICES
-			CROSS REL IN RDB$RELATIONS
-			WITH IND.RDB$INDEX_ID EQ getId() + 1 AND
-				 REL.RDB$RELATION_ID EQ relId AND
-				 REL.RDB$SCHEMA_NAME EQ IND.RDB$SCHEMA_NAME AND
-				 REL.RDB$PACKAGE_NAME EQUIV IND.RDB$PACKAGE_NAME AND
-				 REL.RDB$RELATION_NAME EQ IND.RDB$RELATION_NAME
+		if (idp_latest_code)
 		{
-			if (!IND.RDB$EXPRESSION_BLR.NULL)
-				expression = IND.RDB$EXPRESSION_BLR;
-			if (!IND.RDB$CONDITION_BLR.NULL)
-				condition = IND.RDB$CONDITION_BLR;
-		}
-		END_FOR
-
-		releaseStatements(tdbb);
-
-		idp_expression_bid = expression;
-		idp_condition_bid = condition;
-
-		if (expression.hasData())
-		{
-			MemoryPool* stmtPool = dbb->createPool();
 			try
 			{
-				Jrd::ContextPoolHolder context(tdbb, stmtPool);
-
-				CompilerScratch* csb = nullptr;
-				Cleanup cc([csb]() {delete csb;});
-				MET_parse_blob(tdbb, &relation->getName().schema, relation, &expression, &csb, nullptr, false, false);
-				idp_expression_statement = Statement::makeValueExpression(tdbb, idp_expression, idp_expression_desc, csb, false);
+				auto versStatus = relation->newIndexVersion(tdbb, getId());
+				if (versStatus == NewVersion::Created)
+				{
+					auto* index = relation->lookupIndex(tdbb, getId(), 0);
+					index->commit(tdbb);
+					index->getVersioned(tdbb, getId(), 0);		// force cache fill
+				}
 			}
-			catch (const Exception&)
+			catch(const Exception&)
 			{
-				dbb->deletePool(stmtPool);
-				throw;
+				// Ignore busy version: idp_latest_code, loaded by another transaction, is OK for us
+				// TODO: Add check for appropriate error code & pass other exceptions !!!!!!!!!!!!
 			}
 		}
-
-		if (condition.hasData())
+		else	// idp_latest_code should be set, may be problems loading index to cache?
 		{
-			MemoryPool* stmtPool = dbb->createPool();
-			try
-			{
-				Jrd::ContextPoolHolder context(tdbb, stmtPool);
+			bid expression, condition;
+			expression.clear();
+			condition.clear();
 
-				CompilerScratch* csb = nullptr;
-				Cleanup cc([csb]() {delete csb;});
-				MET_parse_blob(tdbb, &relation->getName().schema, relation, &condition, &csb, nullptr, false, false);
-				idp_condition_statement = Statement::makeBoolExpression(tdbb, idp_condition, csb, false);
-			}
-			catch (const Exception&)
+			MetaId relId = relation->getId();
+
+			AUTO_HANDLE(handle);
+			FOR(REQUEST_HANDLE handle TRANSACTION_HANDLE attachment->getMetaTransaction(tdbb))
+				IND IN RDB$INDICES
+				CROSS REL IN RDB$RELATIONS
+				WITH IND.RDB$INDEX_ID EQ getId() + 1 AND
+					 REL.RDB$RELATION_ID EQ relId AND
+					 REL.RDB$SCHEMA_NAME EQ IND.RDB$SCHEMA_NAME AND
+					 REL.RDB$PACKAGE_NAME EQUIV IND.RDB$PACKAGE_NAME AND
+					 REL.RDB$RELATION_NAME EQ IND.RDB$RELATION_NAME
 			{
-				dbb->deletePool(stmtPool);
-				throw;
+				if (!IND.RDB$EXPRESSION_BLR.NULL)
+					expression = IND.RDB$EXPRESSION_BLR;
+				if (!IND.RDB$CONDITION_BLR.NULL)
+					condition = IND.RDB$CONDITION_BLR;
 			}
+			END_FOR
+
+			codeOk = createIndexCode(tdbb, relation, expression, condition);
 		}
-
-		idp_state = irt_desc->getState();
-		idp_tranum = irt_desc->getTransaction();
 	}
+
+	idp_state = irt_desc->getState();
+	idp_tranum = irt_desc->getTransaction();
+
+	return codeOk ? idp_latest_code : nullptr;
+}
+
+
+//	Create new block of IndexCode in idp_latest_code. Return false if that IndexCode is incomplete.
+
+bool IndexPermanent::createIndexCode(thread_db* tdbb, RelationPermanent* relation, bid& expression, bid& condition)
+{
+	if (!(expression.hasData() || condition.hasData()))
+		return true;
+
+	SET_TDBB(tdbb);
+	Database* dbb = tdbb->getDatabase();
+
+	Jrd::ContextPoolHolder context(tdbb, dbb->dbb_permanent);
+	auto* code = FB_NEW_POOL(*dbb->dbb_permanent) IndexCode;
+	code->expression_bid = expression;
+	code->condition_bid = condition;
+	auto rc = loadIndexCode(tdbb, relation, code);
+
+	auto* old_code = idp_latest_code;
+	idp_latest_code = code;
+	IndexCode::release(tdbb, old_code);
+
+	return rc;
+}
+
+
+//	Load passed IndexCode.
+//	Return value:
+//		true - reload complete
+//		false - next reload needed
+
+bool IndexPermanent::loadIndexCode(thread_db* tdbb, RelationPermanent* relPermanent, IndexCode* code)
+{
+	if (!code)
+		return true;
+
+	SET_TDBB(tdbb);
+	bool rc = true;
+	Database* dbb = tdbb->getDatabase();
+	auto* relation = MetadataCache::getPerm<Cached::Relation>(tdbb, relPermanent->getId(), 0);
+
+	Jrd::ContextPoolHolder context(tdbb, dbb->dbb_permanent);
+
+	// Check csb_reload flag - if code was compiled while the indexed relation is being scanned
+	// reject compiled code and ask metadata cache to repeat index scan before use.
+	// An idea was suggested by Tomasz Dubiel <tkdubiel@gmail.com> and AI.
+
+	if (code->expression_bid.hasData() && !code->expression_statement)
+	{
+		CompilerScratch* csb = nullptr;
+		MemoryPool* stmtPool = dbb->createPool();
+		Cleanup cleanup([&] {
+			delete csb;
+			if (!code->expression_statement)
+			{
+				dbb->deletePool(stmtPool);
+				rc = false;
+			}
+		} );
+
+		Jrd::ContextPoolHolder context(tdbb, stmtPool);
+		MET_parse_blob(tdbb, &relation->getName().schema, relation, &code->expression_bid, &csb, nullptr, false, false);
+		auto* expr = Statement::makeValueExpression(tdbb, code->expression, code->expression_desc, csb, false);
+		if (csb && !(csb->csb_g_flags & csb_reload))
+			code->expression_statement = expr;
+	}
+
+	if (code->condition_bid.hasData() && !code->condition_statement)
+	{
+		CompilerScratch* csb = nullptr;
+		MemoryPool* stmtPool = dbb->createPool();
+		Cleanup cleanup([&] {
+			delete csb;
+			if (!code->condition_statement)
+			{
+				dbb->deletePool(stmtPool);
+				rc = false;
+			}
+		} );
+
+		Jrd::ContextPoolHolder context(tdbb, stmtPool);
+		MET_parse_blob(tdbb, &relation->getName().schema, relation, &code->condition_bid, &csb, nullptr, false, false);
+		auto* cond = Statement::makeBoolExpression(tdbb, code->condition, csb, false);
+		if (csb && !(csb->csb_g_flags & csb_reload))
+			code->condition_statement = cond;
+	}
+
+	return rc;
 }
 
 
@@ -5116,6 +5191,12 @@ void MetadataCache::CleanupQueue::enqueue(TraNumber traNum, ElementBase* toClean
 		cq_traNum = traNum;
 		fb_assert(cq_pos == 0);
 	}
+
+#ifdef DEV_BUILD
+	for (auto cq : cq_data)
+		fb_assert(cq.c != toClean);
+#endif
+
 	cq_data.push(Stored(traNum, toClean));
 }
 
@@ -5157,7 +5238,14 @@ void MetadataCache::objectCleanup(TraNumber traNum, ElementBase* toClean)
 	mdc_cleanup_queue.enqueue(traNum, toClean);
 }
 
-ScanResult IndexVersion::scan(thread_db* tdbb, ObjectBase::Flag flags)
+ScanResult IndexVersion::reload(thread_db* tdbb, ObjectBase::Flag)
+{
+	fb_assert(perm->getCode());
+	return perm->loadIndexCode(tdbb, getPermanent()->getRelation(), perm->getCode()) ?
+		ScanResult::COMPLETE : ScanResult::REPEAT;
+}
+
+ScanResult IndexVersion::scan(thread_db* tdbb, ObjectBase::Flag)
 {
 	SET_TDBB(tdbb);
 
@@ -5168,8 +5256,11 @@ ScanResult IndexVersion::scan(thread_db* tdbb, ObjectBase::Flag flags)
 	Database* dbb = tdbb->getDatabase();
 	jrd_tra* transaction = attachment->getMetaTransaction(tdbb);
 
-	MetaId relId = getPermanent()->getRelation()->getId();
+	auto* relation = getPermanent()->getRelation();
 	bool found = false;
+	bid expression, condition;
+	expression.clear();
+	condition.clear();
 
 	Jrd::ContextPoolHolder context(tdbb, dbb->dbb_permanent);
 
@@ -5178,7 +5269,7 @@ ScanResult IndexVersion::scan(thread_db* tdbb, ObjectBase::Flag flags)
 		IND IN RDB$INDICES
 		CROSS REL IN RDB$RELATIONS
 		WITH IND.RDB$INDEX_ID EQ getId() + 1 AND
-			 REL.RDB$RELATION_ID EQ relId AND
+			 REL.RDB$RELATION_ID EQ relation->getId() AND
 			 REL.RDB$SCHEMA_NAME EQ IND.RDB$SCHEMA_NAME AND
 			 REL.RDB$PACKAGE_NAME EQUIV IND.RDB$PACKAGE_NAME AND
 			 REL.RDB$RELATION_NAME EQ IND.RDB$RELATION_NAME
@@ -5192,17 +5283,24 @@ ScanResult IndexVersion::scan(thread_db* tdbb, ObjectBase::Flag flags)
 		idv_foreignKey = QualifiedName(IND.RDB$FOREIGN_KEY, IND.RDB$FOREIGN_KEY_SCHEMA_NAME);
 
 		idv_active = MetadataCache::getIndexStatus(IND.RDB$INDEX_INACTIVE.NULL, IND.RDB$INDEX_INACTIVE);
+
+		if (!IND.RDB$EXPRESSION_BLR.NULL)
+			expression = IND.RDB$EXPRESSION_BLR;
+		if (!IND.RDB$CONDITION_BLR.NULL)
+			condition = IND.RDB$CONDITION_BLR;
 	}
 	END_FOR
 
-	if (idv_name.isEmpty())
+	if (idv_name.isEmpty() || !found)
 	{
 		idv_active = MET_index_inactive;
 		return ScanResult::MISS;
 	}
 
+	auto rc = perm->createIndexCode(tdbb, relation, expression, condition);
+	replaceCodeConditional(tdbb, perm->getCode());
 
-	return found ? ScanResult::COMPLETE : ScanResult::MISS;
+	return rc ? ScanResult::COMPLETE : ScanResult::REPEAT;
 }
 
 void IndexVersion::setLtt(thread_db* tdbb, const QualifiedName& name, bool unique, bool descending,
@@ -5894,3 +5992,138 @@ jrd_rel* MetadataCache::getLtt(thread_db* tdbb, const QualifiedName& name)
 
 	return nullptr;
 }
+
+
+void ElementBase::scanDeps(thread_db* tdbb, bool forceRecompile)
+{
+	auto* attachment = tdbb->getAttachment();
+	auto* metaTransaction = attachment->getMetaTransaction(tdbb);
+	auto* transaction = tdbb->getTransaction();
+
+	ObjectType objType = getObjectType();
+	QualifiedName name;
+	getObjectName(name);
+
+	MetaName object = name.object;
+	if (name.package.hasData())
+	{
+		objType = obj_package_header;
+		object = name.package;
+	}
+
+	AUTO_HANDLE(hndl);
+
+	FOR (REQUEST_HANDLE hndl TRANSACTION_HANDLE metaTransaction)
+		D IN RDB$DEPENDENCIES
+		WITH D.RDB$DEPENDED_ON_TYPE EQ objType
+		 AND D.RDB$DEPENDED_ON_SCHEMA_NAME EQ name.schema.c_str()
+		 AND D.RDB$DEPENDED_ON_NAME EQ object.c_str()
+		REDUCED TO D.RDB$DEPENDENT_TYPE, D.RDB$DEPENDENT_SCHEMA_NAME, D.RDB$PACKAGE_NAME, D.RDB$DEPENDENT_NAME
+	{
+		ElementBase* element = nullptr;
+		AutoRequest request;
+
+		QualifiedName name;
+		name.schema = D.RDB$DEPENDENT_SCHEMA_NAME;
+		if (!D.RDB$PACKAGE_NAME.NULL)
+			name.package = D.RDB$PACKAGE_NAME;
+		name.object = D.RDB$DEPENDENT_NAME;
+
+		switch (D.RDB$DEPENDENT_TYPE)
+		{
+		case obj_procedure:
+			element = MetadataCache::getPerm<Cached::Procedure>(tdbb, name, CacheFlag::AUTOCREATE);
+			break;
+
+		case obj_udf:
+			element = MetadataCache::getPerm<Cached::Function>(tdbb, name, CacheFlag::AUTOCREATE);
+			break;
+
+		case obj_relation:
+		case obj_view:
+			element = MetadataCache::getPerm<Cached::Relation>(tdbb, name, CacheFlag::AUTOCREATE);
+			break;
+
+		case obj_trigger:
+			{
+				// distinguish between triggers on table and database-wide
+
+				FOR (REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+					TRG IN RDB$TRIGGERS
+					WITH TRG.RDB$SCHEMA_NAME EQ D.RDB$DEPENDENT_SCHEMA_NAME AND
+						 TRG.RDB$TRIGGER_NAME EQ D.RDB$DEPENDENT_NAME
+				{
+					if (TRG.RDB$RELATION_NAME.NULL)
+						element = MetadataCache::get(tdbb)->getTriggersSet(tdbb, TRG.RDB$TRIGGER_TYPE);
+					else
+					{
+						name.object = TRG.RDB$RELATION_NAME;
+						name.schema = TRG.RDB$SCHEMA_NAME;
+						name.package = "";
+						element = MetadataCache::getPerm<Cached::Relation>(tdbb, name, CacheFlag::AUTOCREATE);
+					}
+				}
+				END_FOR
+			}
+			break;
+
+		case obj_computed:
+			{
+				// should refresh relations that have such computed fields
+
+				FOR (REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+					FLD IN RDB$RELATION_FIELDS
+					WITH FLD.RDB$FIELD_SOURCE EQ D.RDB$DEPENDENT_NAME
+					 AND FLD.RDB$FIELD_SOURCE_SCHEMA_NAME EQ D.RDB$DEPENDENT_SCHEMA_NAME
+				{
+					name.object = FLD.RDB$RELATION_NAME;
+					name.schema = FLD.RDB$SCHEMA_NAME;
+					name.package = "";
+					auto e = MetadataCache::getPerm<Cached::Relation>(tdbb, name, CacheFlag::AUTOCREATE);
+					if (e)
+						transaction->storeUpdate(e, forceRecompile);
+				}
+				END_FOR
+			}
+			break;
+
+		case obj_index_expression:
+		case obj_index_condition:
+			{
+				// should reload that index
+
+				// skip dependencies from relation - they are expected to be processed during DdlNode stage
+				if (D.RDB$DEPENDED_ON_TYPE == obj_relation)
+					break;
+
+				FOR (REQUEST_HANDLE request TRANSACTION_HANDLE metaTransaction)
+					IND IN RDB$INDICES
+					WITH IND.RDB$INDEX_NAME EQ D.RDB$DEPENDENT_NAME
+					 AND IND.RDB$SCHEMA_NAME EQ D.RDB$DEPENDENT_SCHEMA_NAME
+					 AND IND.RDB$PACKAGE_NAME EQUIV NULLIF(D.RDB$PACKAGE_NAME, "")
+				{
+					name.object = IND.RDB$RELATION_NAME;
+					name.schema = IND.RDB$SCHEMA_NAME;
+					name.package = IND.RDB$PACKAGE_NAME.NULL ? "" : IND.RDB$PACKAGE_NAME;
+					auto rel = MetadataCache::getPerm<Cached::Relation>(tdbb, name, CacheFlag::AUTOCREATE);
+					if (rel)
+					{
+						fb_assert(IND.RDB$INDEX_ID > 0);
+						auto index = rel->lookupIndex(tdbb, IND.RDB$INDEX_ID - 1, CacheFlag::AUTOCREATE);
+						transaction->storeUpdate(index, forceRecompile);
+					}
+				}
+				END_FOR
+			}
+			break;
+
+		default:
+			break;
+		}
+
+		if (element)
+			transaction->storeUpdate(element, forceRecompile);
+	}
+	END_FOR
+}
+

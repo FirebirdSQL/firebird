@@ -2293,6 +2293,7 @@ protected:
 
 public:
 	bool silent = false;
+	bool freshIndexCode = false;
 
 private:
 	MetaId idxId = MAX_META_ID;

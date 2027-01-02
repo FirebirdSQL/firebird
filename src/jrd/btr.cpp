@@ -545,12 +545,12 @@ IndexCondition::IndexCondition(thread_db* tdbb, index_desc* idx)
 	if (!(idx->idx_flags & idx_condition))
 		return;
 
-	fb_assert(idx->idx_condition_node);
-	m_condition = idx->idx_condition_node;
+	fb_assert(idx->idx_code && idx->idx_code->condition);
+	m_condition = idx->idx_code->condition;
 
-	fb_assert(idx->idx_condition_statement);
+	fb_assert(idx->idx_code->condition_statement);
 	const auto orgRequest = tdbb->getRequest();
-	m_request = idx->idx_condition_statement->findRequest(tdbb, true);
+	m_request = idx->idx_code->condition_statement->findRequest(tdbb, true);
 
 	if (!m_request)
 		ERR_post(Arg::Gds(isc_random) << "Attempt to evaluate index condition recursively");
@@ -648,12 +648,12 @@ IndexExpression::IndexExpression(thread_db* tdbb, index_desc* idx)
 	if (!(idx->idx_flags & idx_expression))
 		return;
 
-	fb_assert(idx->idx_expression_node);
-	m_expression = idx->idx_expression_node;
+	fb_assert(idx->idx_code->expression);
+	m_expression = idx->idx_code->expression;
 
-	fb_assert(idx->idx_expression_statement);
+	fb_assert(idx->idx_code->expression_statement);
 	const auto orgRequest = tdbb->getRequest();
-	m_request = idx->idx_expression_statement->findRequest(tdbb, true);
+	m_request = idx->idx_code->expression_statement->findRequest(tdbb, true);
 
 	if (!m_request)
 		ERR_post(Arg::Gds(isc_random) << "Attempt to evaluate index expression recursively");
@@ -734,35 +734,37 @@ idx_e IndexKey::compose(Record* record, bool skipNewFormat)
 
 	auto tail = m_index->idx_rpt;
 
-	if ((m_index->idx_state == Ods::irt_drop) && skipNewFormat)
+/*
+ *	Uncomment this block to enable column type check for non-expression indices
+ *
+	if ((m_index->idx_state == Ods::irt_drop || m_index->idx_state == Ods::irt_commit) && skipNewFormat)
 	{
-		// Treat expression/condition BLR as black boxes now.
-		// May be later using dependencies...
-		if (m_index->idx_expression_node || m_index->idx_condition_node)
-			return idx_e_skip;
-
 		auto* format = record->getFormat();
-		if (!(format))
+		if (!format)
 			return idx_e_skip;
-		auto& desc = format->fmt_desc;
 
-		for (USHORT n = 0; n < m_index->idx_count; ++n)
+		if (!(m_index->idx_code && m_index->idx_code->expression))
 		{
-			const auto fldNum = tail[n].idx_field;
-			if (fldNum >= desc.getCount())
-				return idx_e_skip;
+			auto& desc = format->fmt_desc;
 
-			auto& dsc = desc[fldNum];
-			if (dsc.dsc_dtype == dtype_unknown)
-				return idx_e_skip;
+			for (USHORT n = 0; n < m_index->idx_count; ++n)
+			{
+				const auto fldNum = tail[n].idx_field;
+				if (fldNum >= desc.getCount())
+					return idx_e_skip;
 
-			auto iType = DFW_assign_index_type(m_tdbb, QualifiedName("index for composed key"),
-				dsc.dsc_dtype, dsc.isText() ? dsc.getTextType() : ttype_none);
-			if (tail[n].idx_itype != iType)
-				return idx_e_skip;
+				auto& dsc = desc[fldNum];
+				if (dsc.dsc_dtype == dtype_unknown)
+					return idx_e_skip;
+
+				auto iType = DFW_assign_index_type(m_tdbb, QualifiedName("index for composed key"),
+					dsc.dsc_dtype, dsc.isText() ? dsc.getTextType() : ttype_none);
+				if (tail[n].idx_itype != iType)
+					return idx_e_skip;
+			}
 		}
 	}
-
+ */
 	const auto dbb = m_tdbb->getDatabase();
 	const auto maxKeyLength = dbb->getMaxIndexKeyLength();
 
@@ -903,12 +905,19 @@ idx_e IndexKey::compose(Record* record, bool skipNewFormat)
 				  error.value()[1] == isc_expression_eval_index))
 			{
 				QualifiedName indexName;
-				auto* idv = m_relation->getPermanent()->lookup_index(m_tdbb, m_index->idx_id, CacheFlag::AUTOCREATE);
+				auto* idv = m_relation->getPermanent()->lookup_index(m_tdbb, m_index->idx_id,
+					CacheFlag::AUTOCREATE | CacheFlag::NOERASED);
 				if (idv)
 					indexName = idv->getName();
 
 				if (indexName.object.isEmpty())
 					indexName.object = "***unknown***";
+				else if ((m_index->idx_state == Ods::irt_drop || m_index->idx_state == Ods::irt_commit) &&
+					skipNewFormat)
+				{
+					m_tdbb->tdbb_status_vector->init();
+					return idx_e_skip;
+				}
 
 				error.prepend(Arg::Gds(isc_expression_eval_index) <<
 					indexName.toQuotedString() <<
@@ -1297,7 +1306,7 @@ bool IndexDuplicateScanner::checkRecord(thread_db* tdbb, record_param* rpb)
 }
 
 
-void BTR_all(thread_db* tdbb, jrd_rel* relation, IndexDescList& idxList, bool sysRq)
+bool BTR_all(thread_db* tdbb, jrd_rel* relation, IndexDescList& idxList, bool sysRq)
 {
 /**************************************
  *
@@ -1317,7 +1326,7 @@ void BTR_all(thread_db* tdbb, jrd_rel* relation, IndexDescList& idxList, bool sy
 
 	const auto rootPage = relation->getIndexRootPage(tdbb);
 	if (!rootPage)
-		return;
+		return true;
 
 	WIN window(rootPage.value());
 	const index_root_page* const root = BTR_fetch_root(FB_FUNCTION, tdbb, &window);
@@ -1328,6 +1337,7 @@ void BTR_all(thread_db* tdbb, jrd_rel* relation, IndexDescList& idxList, bool sy
 	});
 
 	const auto relPerm = relation->getPermanent();
+	bool reload = false;
 
 	for (MetaId id = 0; id < root->irt_count; id++)
 	{
@@ -1370,6 +1380,8 @@ void BTR_all(thread_db* tdbb, jrd_rel* relation, IndexDescList& idxList, bool sy
 		{
 			idxList.add(idx);
 		}
+		else if ((idx.idx_flags & (idx_expression | idx_condition)) && !idx.idx_code)
+			reload = true;
 	}
 
 	CCH_RELEASE(tdbb, &window);
@@ -1382,6 +1394,8 @@ void BTR_all(thread_db* tdbb, jrd_rel* relation, IndexDescList& idxList, bool sy
 		else
 			++n;
 	}
+
+	return !reload;
 }
 
 
@@ -1779,6 +1793,14 @@ bool BTR_description(thread_db* tdbb, Cached::Relation* relation, const index_ro
 	SET_TDBB(tdbb);
 	bool sysRq = flags & BTR_DESCRIBE_SYSTEM_RQ;
 
+	idx->idx_flags = 0;
+	idx->idx_runtime_flags = 0;
+	idx->idx_foreign_dep.clear();
+	idx->idx_primary_relation = 0;
+	idx->idx_primary_index = 0;
+	idx->idx_code = nullptr;
+	idx->idx_fraction = 1.0;
+
 	if (id >= root->irt_count)
 		return false;
 
@@ -1800,15 +1822,6 @@ bool BTR_description(thread_db* tdbb, Cached::Relation* relation, const index_ro
 	idx->idx_pg_space_id = pageSpaceId;
 	idx->idx_count = irt_desc->irt_keys;
 	idx->idx_flags = irt_desc->irt_flags;
-	idx->idx_runtime_flags = 0;
-	idx->idx_foreign_dep.clear();
-	idx->idx_primary_relation = 0;
-	idx->idx_primary_index = 0;
-	idx->idx_expression_node = nullptr;
-	idx->idx_expression_statement = nullptr;
-	idx->idx_condition_node = nullptr;
-	idx->idx_condition_statement = nullptr;
-	idx->idx_fraction = 1.0;
 	idx->idx_state = irt_desc->getState();
 
 	// pick up field ids and type descriptions for each of the fields
@@ -1828,11 +1841,17 @@ bool BTR_description(thread_db* tdbb, Cached::Relation* relation, const index_ro
 	ISC_STATUS error = 0;
 	if (idx->idx_flags & (idx_expression | idx_condition))
 	{
-		auto* idp = relation->ensureIndex(tdbb, idx->idx_id);
-		if (idp)
-			idp->lookupIndexCode(tdbb, relation, idx, irt_desc);
+		auto* idv = relation->lookup_index(tdbb, idx->idx_id, CacheFlag::AUTOCREATE | CacheFlag::NOERASED);
+		if (idv)
+			idx->idx_code = idv->lookupIndexCode(tdbb, relation, irt_desc);
+		else
+		{
+			auto* idp = relation->ensureIndex(tdbb, idx->idx_id);
+			fb_assert(idp);
+			idx->idx_code = idp->refreshIndexCode(tdbb, relation, irt_desc);
+		}
 
-		if (idx->idx_flags & idx_expression && !idx->idx_expression_node)
+		if (idx->idx_flags & idx_expression && !(idx->idx_code && idx->idx_code->expression))
 		{
 			if (tdbb->tdbb_flags & TDBB_sweeper)
 				return false;
@@ -1840,7 +1859,7 @@ bool BTR_description(thread_db* tdbb, Cached::Relation* relation, const index_ro
 			// Definition of index expression is not found for index @1
 			error = isc_idx_expr_not_found;
 		}
-		else if (idx->idx_flags & idx_condition && !idx->idx_condition_node)
+		else if (idx->idx_flags & idx_condition && !(idx->idx_code && idx->idx_code->condition))
 		{
 			if (tdbb->tdbb_flags & TDBB_sweeper)
 				return false;
@@ -2537,8 +2556,8 @@ USHORT BTR_key_length(thread_db* tdbb, jrd_rel* relation, index_desc* idx)
 	{
 		if (idx->idx_flags & idx_expression)
 		{
-			fb_assert(idx->idx_expression_node);
-			length = getSegmentLength(tail, &idx->idx_expression_desc);
+			fb_assert(idx->idx_code->expression);
+			length = getSegmentLength(tail, &idx->idx_code->expression_desc);
 		}
 		else
 			length = getSegmentLength(tail, &format->fmt_desc[tail->idx_field]);

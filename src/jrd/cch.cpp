@@ -2202,6 +2202,13 @@ void CCH_release(thread_db* tdbb, WIN* window, const bool release_tail)
 }
 
 
+Window::~Window()
+{
+	if (win_bdb)
+		CCH_RELEASE(m_tdbb, this);
+}
+
+
 void CCH_release_exclusive(thread_db* tdbb)
 {
 /**************************************

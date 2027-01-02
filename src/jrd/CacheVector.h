@@ -40,6 +40,7 @@
 #include "../jrd/constants.h"
 #include "../jrd/tra_proto.h"
 #include "../jrd/QualifiedName.h"
+#include "../jrd/obj.h"
 
 namespace Jrd {
 
@@ -52,6 +53,10 @@ class ObjectBase
 {
 public:
 	typedef unsigned Flag;
+
+public:
+	virtual ~ObjectBase()
+	{ }
 };
 
 
@@ -87,6 +92,13 @@ public:
 
 	virtual ~ElementBase();
 	virtual void cleanup(thread_db* tdbb) = 0;
+	virtual ObjectType getObjectType() = 0;
+	virtual void getObjectName(QualifiedName& name) = 0;
+	virtual bool newVersion(thread_db* tdbb) = 0;
+	virtual void makeVersion(thread_db* tdbb) = 0;
+	virtual void makeRequests(thread_db* tdbb) = 0;
+	virtual void commit(thread_db* tdbb, TraNumber curNumber = 0) = 0;
+	virtual MdcVersion getVersion(thread_db* tdbb) = 0;
 
 public:
 	[[noreturn]] void busyError(thread_db* tdbb, MetaId id, const char* family);
@@ -98,6 +110,9 @@ public:
 	{
 		return locked;
 	}
+
+	// fill dependencies info
+	void scanDeps(thread_db* tdbb, bool forceRecompile);
 
 private:
 	Lock* lock = nullptr;
@@ -123,6 +138,7 @@ namespace CacheFlag
 	static constexpr ObjectBase::Flag TAG_FOR_UPDATE = NOCOMMIT | MINISCAN | DB_VERSION;
 	static constexpr ObjectBase::Flag OLD_DROP = MINISCAN | AUTOCREATE;
 	static constexpr ObjectBase::Flag OLD_ALTER = MINISCAN | AUTOCREATE | DEPENDS;
+	static constexpr ObjectBase::Flag NEW_VERSION = NOCOMMIT | MINISCAN;
 }
 
 
@@ -163,11 +179,17 @@ class ListEntry : public HazardObject
 public:
 	enum State { INITIAL, RELOAD, SCANNING, READY };
 
-	ListEntry(Versioned* object, TraNumber traNumber, ObjectBase::Flag fl, ListEntry* link = nullptr)
+	ListEntry(thread_db* tdbb, Versioned* object, TraNumber traNumber, ObjectBase::Flag fl, ListEntry* link = nullptr)
 		: object(object), traNumber(traNumber), cacheFlags(fl), state(INITIAL)
 	{
 		if (fl & CacheFlag::ERASED)
 			fb_assert(!object);
+
+		// Handle front & back versions of MDC
+		VersionIncr incr(tdbb);
+		version = incr.getVersion();
+
+		// Add to linked list
 		if (link)
 			next.store(link);
 	}
@@ -252,12 +274,27 @@ public:
 		return HazardPtr<ListEntry>(nullptr);	// object created (not by us) and not committed yet
 	}
 
+	static bool getNext(HazardPtr<ListEntry>& listEntry)
+	{
+		if (listEntry)
+		{
+			listEntry.set(listEntry->next);
+			return true;
+		}
+		return false;
+	}
+
+
 	bool isBusy(TraNumber currentTrans, TraNumber* number = nullptr) const noexcept
 	{
-		bool busy = !((getFlags() & CacheFlag::COMMITTED) || (traNumber == currentTrans));
-		if (busy && number)
+		if (getFlags() & CacheFlag::COMMITTED)
+			return false;
+		if (traNumber == currentTrans)
+			return false;
+
+		if (number)
 			*number = traNumber;
-		return busy;
+		return true;
 	}
 
 	ObjectBase::Flag getFlags() const noexcept
@@ -268,31 +305,6 @@ public:
 	Versioned* getVersioned()
 	{
 		return object;
-	}
-
-	// add new entry to the list
-	static bool add(thread_db* tdbb, std::atomic<ListEntry*>& list, ListEntry* newVal)
-	{
-		HazardPtr<ListEntry> oldVal(list);
-
-		do
-		{
-			while(oldVal && oldVal->isBusy(newVal->traNumber))
-			{
-				// modified in transaction oldVal->traNumber
-				if (TransactionNumber::isNotActive(tdbb, oldVal->traNumber))
-				{
-					rollback(tdbb, list, oldVal->traNumber);
-					oldVal = list;
-				}
-				else
-					return false;
-			}
-
-			newVal->next.store(oldVal.getPointer());
-		} while (!oldVal.replace(list, newVal));
-
-		return true;
 	}
 
 	// insert newVal in the beginning of a list provided there is still oldVal at the top of the list
@@ -548,19 +560,9 @@ public:
 		return state == READY ? false : (thd == Thread::getCurrentThreadId()) && (state == SCANNING);
 	}
 
-	static bool upgradable(HazardPtr<ListEntry>& listEntry, const Versioned* from)
+	MdcVersion getVersion()
 	{
-		for (; listEntry; listEntry.set(listEntry->next))
-		{
-			if (listEntry->object == from)
-				return false;		// not found upgrade version
-
-			if (listEntry->getFlags() & CacheFlag::COMMITTED)
-				return true;		// already upgraded by someone else
-		}
-
-		fb_assert(false);
-		return false;				// miss from what to upgrade
+		return version;
 	}
 
 private:
@@ -580,7 +582,6 @@ private:
 	TraNumber traNumber;		// when COMMITTED not set - stores transaction that created this list element
 								// when COMMITTED is set - stores transaction after which older elements are not needed
 								// traNumber to be changed BEFORE setting COMMITTED
-
 	MdcVersion version = 0;		// version of metadata cache when object was added
 	ThreadId thd = 0;			// thread that performs object scan()
 	std::atomic<ObjectBase::Flag> cacheFlags;
@@ -681,6 +682,13 @@ public:
 		return getVersioned(tdbb, TransactionNumber::current(tdbb), fl);
 	}
 
+	void makeVersion(thread_db* tdbb) override
+	{
+		newVersion(tdbb);
+		auto rc = getVersioned(tdbb, 0);
+		fb_assert(rc);
+	}
+
 	bool isReady(thread_db* tdbb)
 	{
 		auto entry = getEntry(tdbb, TransactionNumber::current(tdbb), CacheFlag::NOSCAN | CacheFlag::NOCOMMIT);
@@ -703,19 +711,19 @@ public:
 			if (!entry)
 				return MISSING;
 
-			TraNumber temp;
-			if (entry->isBusy(TransactionNumber::current(tdbb), &temp))
+			TraNumber conflicting;
+			if (entry->isBusy(TransactionNumber::current(tdbb), &conflicting))
 			{
 				// modified in transaction entry->traNumber
-				if (TransactionNumber::isNotActive(tdbb, temp))
+				if (TransactionNumber::isNotActive(tdbb, conflicting))
 				{
-					ListEntry<Versioned>::rollback(tdbb, list, temp);
+					ListEntry<Versioned>::rollback(tdbb, list, conflicting);
 					entry = list;
 					continue;
 				}
 
 				if (number)
-					*number = temp;
+					*number = conflicting;
 				return OCCUPIED;
 			}
 
@@ -752,7 +760,7 @@ public:
 			ListEntry<Versioned>* newEntry = nullptr;
 			try
 			{
-				newEntry = FB_NEW ListEntry<Versioned>(obj, traNum, fl & ~CacheFlag::ERASED);
+				newEntry = FB_NEW ListEntry<Versioned>(tdbb, obj, traNum, fl & ~CacheFlag::ERASED);
 			}
 			catch (const Firebird::Exception&)
 			{
@@ -780,6 +788,7 @@ public:
 					return listEntry;	// nullptr
 				}
 
+				toUpdatedList(tdbb, fl);
 				return HazardPtr<ListEntry<Versioned>>(newEntry);
 			}
 
@@ -788,7 +797,9 @@ public:
 			fb_assert(list.load());
 			listEntry = list;
 		}
+
 		fl &= ~CacheFlag::AUTOCREATE;
+		toUpdatedList(tdbb, fl);
 		return ListEntry<Versioned>::getEntry(tdbb, listEntry, traNum, fl, this);
 	}
 
@@ -807,7 +818,8 @@ public:
 		return list || hasLock();
 	}
 
-	StoreResult storeObject(thread_db* tdbb, Versioned* obj, ObjectBase::Flag fl, TraNumber cur = 0)
+	StoreResult storeObject(thread_db* tdbb, Versioned* obj, ObjectBase::Flag fl,
+		const HazardPtr<ListEntry<Versioned>>* existing = nullptr, TraNumber cur = 0)
 	{
 		TraNumber oldest = TransactionNumber::oldestActive(tdbb);
 		TraNumber oldResetAt = resetAt.load(atomics::memory_order_acquire);
@@ -816,8 +828,10 @@ public:
 
 		if (!cur)
 			cur = TransactionNumber::current(tdbb);
-		ListEntry<Versioned>* newEntry = FB_NEW ListEntry<Versioned>(obj, cur, fl);
-		if (!ListEntry<Versioned>::add(tdbb, list, newEntry))
+		ListEntry<Versioned>* newEntry = FB_NEW ListEntry<Versioned>(tdbb, obj, cur, fl);
+
+		// if existing is not passed we may use plain (no Hazard) list pointer - conflicts not expected
+		if (!ListEntry<Versioned>::insert(list, newEntry, existing ? existing->getPointer() : list.load()))
 		{
 			newEntry->cleanup(tdbb, false);
 			delete newEntry;
@@ -874,20 +888,26 @@ public:
 		return nullptr;
 	}
 
-	void commit(thread_db* tdbb, TraNumber cur = 0)
+	void commit(thread_db* tdbb, TraNumber curNumber = 0) override
 	{
 		HazardPtr<ListEntry<Versioned>> current(list);
 		if (current)
 		{
-			if (!cur)
-				cur = TransactionNumber::current(tdbb);
+			if (!curNumber)
+				curNumber = TransactionNumber::current(tdbb);
 
-			auto flags = current->commit(tdbb, cur, TransactionNumber::next(tdbb));
+			auto flags = current->commit(tdbb, curNumber, TransactionNumber::next(tdbb));
+			if (flags & CacheFlag::ERASED && ListEntry<Versioned>::getNext(current))
+			{
+				// May be we should commit not erased entry for same object
+				fb_assert(!(current->getFlags() & CacheFlag::ERASED));
+				current->commit(tdbb, curNumber, TransactionNumber::next(tdbb));
+			}
 
 			if (flags & CacheFlag::NOCOMMIT)	// Committed newly created version in cache
 				pingLock(tdbb, flags, this->getId(), Versioned::objectFamily(this));
 
-			if (flags & CacheFlag::ERASED)
+			if (flags & CacheFlag::ERASED && !(flags& CacheFlag::COMMITTED))
 				commitErase(tdbb);
 		}
 	}
@@ -916,7 +936,7 @@ private:
 	// called by AST handler
 	void reset(thread_db* tdbb, TraNumber tran, bool erase) override
 	{
-		storeObject(tdbb, nullptr, erase ? CacheFlag::ERASED : 0, tran);
+		storeObject(tdbb, nullptr, erase ? CacheFlag::ERASED : 0, nullptr, tran);
 		Permanent::reloadAst(tdbb, tran, erase);
 	}
 
@@ -928,13 +948,7 @@ public:
 		if (!l)
 			return nullptr;
 
-		if (storeObject(tdbb, nullptr, CacheFlag::ERASED | CacheFlag::NOCOMMIT) == StoreResult::DUP)
-		{
-			Versioned* oldObj = getVersioned(tdbb, 0);
-			busyError(tdbb, this->getId(), V::objectFamily(this));
-		}
-
-		return this;
+		return newVersion(tdbb, CacheFlag::ERASED | CacheFlag::NOCOMMIT) ? this : nullptr;
 	}
 
 	bool isDropped() const
@@ -952,65 +966,19 @@ public:
 		return listEntry->scanInProgress();
 	}
 
-	static int getObjectType()
+	ObjectType getObjectType() override
 	{
 		return Versioned::objectType();
 	}
 
-	void newVersion(thread_db* tdbb)
+	void getObjectName(QualifiedName& name) override
 	{
-		TraNumber traNum;
-
-		switch (isAvailable(tdbb, &traNum))
-		{
-		case OCCUPIED:
-			if (ConsistencyCheck::commitNumber(tdbb))
-				newVersionBusy(tdbb, this->getId(), Versioned::objectFamily(this), traNum);
-			break;
-
-		case MODIFIED:
-			break;
-
-		case MISSING:
-		case READY:
-			if (scanInProgress())
-				newVersionScan(tdbb, this->getId(), Versioned::objectFamily(this));
-
-			storeObject(tdbb, nullptr, CacheFlag::TAG_FOR_UPDATE);
-			break;
-		}
+		name = this->getName();
 	}
 
-	bool upgrade(thread_db* tdbb, const Versioned* from)
+	bool newVersion(thread_db* tdbb) override
 	{
-		HazardPtr<ListEntry<Versioned>> l(list);
-
-		// list of versions should be present
-		fb_assert(l);
-		if (!l)
-			return false;
-
-		// if there is another version at the top nothing to be added
-		if (l->getVersioned() != from)
-			return ListEntry<Versioned>::upgradable(l, from);
-
-		// we have candidate for upgrade - make sure it's not half-done
-		fb_assert(l->getFlags() & CacheFlag::COMMITTED);
-		if (!(l->getFlags() & CacheFlag::COMMITTED))
-			return false;
-
-		// Try to upgrade
-		ListEntry<Versioned>* newEntry = FB_NEW ListEntry<Versioned>(nullptr, TransactionNumber::current(tdbb),
-			CacheFlag::COMMITTED | CacheFlag::MINISCAN | CacheFlag::DB_VERSION, l.getPointer());
-		if (l.replace(list, newEntry))
-			return true;
-
-		// undo changes
-		delete newEntry;
-
-		// Someone already added entry - see is it OK for us
-		l.set(list);
-		return ListEntry<Versioned>::upgradable(l, from);
+		return newVersion(tdbb, CacheFlag::TAG_FOR_UPDATE);
 	}
 
 	bool nameIs(const QualifiedName& name)
@@ -1018,11 +986,67 @@ public:
 		return this->getName() == name;
 	}
 
+	// This is needed to check correctness of statements present in current object's version
+	void makeRequests(thread_db* tdbb) override
+	{
+		Versioned* v = getVersioned(tdbb, CacheFlag::AUTOCREATE);
+		if (!v)
+			return;
+
+		v->makeRequests(tdbb);
+	}
+
+	MdcVersion getVersion(thread_db* tdbb) override
+	{
+		auto entry = getEntry(tdbb, TransactionNumber::current(tdbb), CacheFlag::NOSCAN | CacheFlag::NOCOMMIT);
+		return entry ? entry->getVersion() : 0;
+	}
+
 private:
+	bool newVersion(thread_db* tdbb, ObjectBase::Flag flags)
+	{
+		TraNumber traNum;
+		for(;;)
+		{
+			HazardPtr<ListEntry<Versioned>> current(list);
+
+			// isAvailable() can modify list value (rollback unneeded entries)
+			// that's normal case - loop will be repeated
+			switch (isAvailable(tdbb, &traNum))
+			{
+			case OCCUPIED:
+				if (ConsistencyCheck::commitNumber(tdbb))
+					newVersionBusy(tdbb, this->getId(), Versioned::objectFamily(this), traNum);
+				return false;
+
+			case MODIFIED:
+				if (!(flags & CacheFlag::ERASED))
+					return false;
+				[[fallthrough]];
+
+			case MISSING:
+			case READY:
+				if (scanInProgress())
+					newVersionScan(tdbb, this->getId(), Versioned::objectFamily(this));
+
+				if (storeObject(tdbb, nullptr, flags, &current) == StoreResult::DUP)
+					continue;
+				return true;
+			}
+		}
+	}
+
 	void setNewResetAt(TraNumber oldVal, TraNumber newVal)
 	{
 		resetAt.compare_exchange_strong(oldVal, newVal,
 			atomics::memory_order_release, atomics::memory_order_relaxed);
+	}
+
+	// Check flags and may be fill dependencies info
+	void toUpdatedList(thread_db* tdbb, ObjectBase::Flag fl)
+	{
+		if (fl & CacheFlag::DEPENDS)
+			ElementBase::scanDeps(tdbb, true);
 	}
 
 private:
@@ -1050,6 +1074,11 @@ struct ExName
 
 	const QualifiedName& name;
 	EXTEND ex = EXTEND();
+};
+
+enum class NewVersion {
+	Created,
+	Existed
 };
 
 template <class StoredElement, unsigned SUBARRAY_SHIFT = 8, typename EXTEND = NoData>
@@ -1204,7 +1233,7 @@ public:
 		return data->makeObject(tdbb, fl);
 	}
 
-	StoredElement* newVersion(thread_db* tdbb, MetaId id)
+	NewVersion newVersion(thread_db* tdbb, MetaId id)
 	{
 		if (id < getCount())
 		{
@@ -1213,38 +1242,12 @@ public:
 			{
 				StoredElement* data = ptr->load(atomics::memory_order_acquire);
 				if (data)
-				{
-					data->newVersion(tdbb);
-					return data;
-				}
+					return data->newVersion(tdbb) ? NewVersion::Created : NewVersion::Existed;
 			}
 		}
 
 		StoredElement* data = ensurePermanent(tdbb, id);
-		data->newVersion(tdbb);
-		return data;
-	}
-
-	bool upgrade(thread_db* tdbb, MetaId id, const Versioned* from)
-	{
-		fb_assert(id < getCount());
-
-		if (id < getCount())
-		{
-			auto ptr = getDataPointer(id);
-			fb_assert(ptr);
-
-			if (ptr)
-			{
-				StoredElement* data = ptr->load(atomics::memory_order_acquire);
-				fb_assert(data);
-
-				if (data)
-					return data->upgrade(tdbb, from);
-			}
-		}
-
-		return false;
+		return data->newVersion(tdbb) ? NewVersion::Created : NewVersion::Existed;
 	}
 
 	bool lookup(thread_db* tdbb, const QualifiedName& name, ObjectBase::Flag fl,

@@ -1045,7 +1045,6 @@ void CreateAlterPackageNode::executeCreate(thread_db* tdbb, DsqlCompilerScratch*
 	static const CachedRequestId requestId;
 	AutoCacheRequest requestHandle(tdbb, drq_s_pkg, DYN_REQUESTS);
 
-	Cached::Package* package = nullptr;
 	ULONG faults = 0;
 	while (true)
 	{
@@ -1103,8 +1102,10 @@ void CreateAlterPackageNode::executeCreate(thread_db* tdbb, DsqlCompilerScratch*
 
 	owner = ownerName;
 
-	package = MetadataCache::newVersion<Cached::Package>(tdbb, id);
-	executeItems(tdbb, dsqlScratch, transaction, package->getVersioned(tdbb, CacheFlag::AUTOCREATE));
+	MetadataCache::newVersion<Cached::Package>(tdbb, id);
+	auto* package = MetadataCache::getVersioned<Cached::Package>(tdbb, id, CacheFlag::NOCOMMIT);
+	fb_assert(package);
+	executeItems(tdbb, dsqlScratch, transaction, package);
 
 	executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_AFTER, DDL_TRIGGER_CREATE_PACKAGE, name, {});
 }
@@ -1167,8 +1168,10 @@ bool CreateAlterPackageNode::executeAlter(thread_db* tdbb, DsqlCompilerScratch* 
 
 	if (modified)
 	{
-		auto package = MetadataCache::newVersion<Cached::Package>(tdbb, id);
-		executeItems(tdbb, dsqlScratch, transaction, package->getVersioned(tdbb, CacheFlag::AUTOCREATE));
+		MetadataCache::newVersion<Cached::Package>(tdbb, id);
+		auto* package = MetadataCache::getVersioned<Cached::Package>(tdbb, id, CacheFlag::NOCOMMIT);
+		fb_assert(package);
+		executeItems(tdbb, dsqlScratch, transaction, package);
 
 		executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_AFTER, DDL_TRIGGER_ALTER_PACKAGE, name, {});
 	}
@@ -1502,7 +1505,9 @@ void CreatePackageBodyNode::execute(thread_db* tdbb, DsqlCompilerScratch* dsqlSc
 				Arg::Gds(isc_dyn_package_body_exists) << name.toQuotedString());
 		}
 
-		package = MetadataCache::newVersion<Cached::Package>(tdbb, PKG.RDB$PACKAGE_ID)->getVersioned(tdbb, CacheFlag::AUTOCREATE);
+		MetadataCache::newVersion<Cached::Package>(tdbb, PKG.RDB$PACKAGE_ID);
+		package = MetadataCache::getVersioned<Cached::Package>(tdbb, PKG.RDB$PACKAGE_ID, CacheFlag::NOCOMMIT);
+		fb_assert(package);
 		executeDdlTrigger(tdbb, dsqlScratch, transaction, DTW_BEFORE, DDL_TRIGGER_CREATE_PACKAGE_BODY, name, {});
 
 		MODIFY PKG
